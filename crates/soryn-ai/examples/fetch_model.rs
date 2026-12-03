@@ -16,10 +16,10 @@
 //! download-free. Without the feature the example still compiles (the
 //! workspace test suite builds examples) and points at the right flag.
 
-use std::path::PathBuf;
-
 #[cfg(feature = "download")]
 fn run() -> i32 {
+    use std::path::PathBuf;
+
     use soryn_ai::{install_model, manifest_from_path, HttpFetcher};
 
     fn parse_args() -> Result<(PathBuf, String, PathBuf), String> {

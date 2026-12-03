@@ -5,10 +5,15 @@
 //! all: CI stays offline-safe and fast, and the runtime cost is paid only
 //! by the machines that will actually run a model.
 //!
-//! Model contract: a small instruction-tuned LLM from local safetensors
-//! plus a JSON config — Qwen2-class (the blueprint's planning default)
-//! or Llama-class, selected by the `model_type` field of `config.json`.
-//! Model files are user-supplied; nothing here ever touches a network.
+//! Model contract: a small instruction-tuned LLM from local files —
+//! unquantized safetensors plus a JSON config (Qwen2-class, Llama-class,
+//! or Phi-3-class, selected by the `model_type` field of `config.json`),
+//! or a llama.cpp GGUF container (currently the Phi-3 quantized family,
+//! selected by the GGUF `general.architecture` metadata). GGUF carries
+//! its architecture in container metadata, but candle has no GGUF
+//! tokenizer reader (the same constraint candle-examples lives with),
+//! so a GGUF directory still needs a `tokenizer.json` — the original
+//! HF repo's tokenizer, pinned in `docs/models/soryn-models.json`.
 //! When the model files are absent the backend reports `Unavailable` and
 //! the caller degrades; device selection follows the fallback chain GPU
 //! (CUDA/Metal, when Candle is built with the `gpu` passthrough) → CPU →
@@ -27,10 +32,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
+use candle_core::quantized::gguf_file;
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::generation::LogitsProcessor;
-use candle_transformers::models::{llama, qwen2};
+use candle_transformers::models::{llama, phi3, quantized_phi3, qwen2};
 use tokenizers::Tokenizer;
 
 use crate::backend::{model_exists, BackendInfo, BackendStatus, ChatBackend, ChatDelta};
@@ -80,7 +86,15 @@ pub struct GenerationStats {
     pub device: String,
 }
 
-/// The loaded model, whichever family `config.json` declared.
+/// Where the weights live. Safetensors ships one file (or a shard
+/// family) plus a `config.json`; GGUF ships one self-describing
+/// container whose architecture lives in its metadata.
+enum ModelSource {
+    Safetensors(Vec<PathBuf>),
+    Gguf(PathBuf),
+}
+
+/// The loaded model, whichever family the model directory declared.
 enum ChatModel {
     /// Qwen2 keeps its KV cache inside the model (`clear_kv_cache`
     /// between completions).
@@ -89,6 +103,12 @@ enum ChatModel {
     /// is kept so the cache can be rebuilt between completions (0.9 has
     /// no in-place reset).
     Llama(llama::Llama, llama::Config),
+    /// Phi-3 safetensors — same shape as Qwen2 (in-model cache).
+    Phi3(phi3::Model),
+    /// Phi-3 GGUF (quantized). The container's KvCache resets itself
+    /// when a pass starts at offset 0, which every completion's prompt
+    /// pass does — no explicit clear is needed or exposed.
+    QuantizedPhi3(quantized_phi3::ModelWeights),
 }
 
 impl ChatModel {
@@ -111,6 +131,12 @@ impl ChatModel {
                     .forward(&input, offset, &mut cache)
                     .map_err(|e| AiError::Inference(e.to_string()))
             }
+            ChatModel::Phi3(model) => model
+                .forward(&input, offset)
+                .map_err(|e| AiError::Inference(e.to_string())),
+            ChatModel::QuantizedPhi3(model) => model
+                .forward(&input, offset)
+                .map_err(|e| AiError::Inference(e.to_string())),
         }
     }
 
@@ -118,9 +144,11 @@ impl ChatModel {
     fn clear_cache(&mut self) {
         match self {
             ChatModel::Qwen2(model) => model.clear_kv_cache(),
-            // Llama's cache is rebuilt per forward above; nothing lives
-            // across completions.
-            ChatModel::Llama(_, _) => {}
+            ChatModel::Phi3(model) => model.clear_kv_cache(),
+            // Llama's cache is rebuilt per forward above; the quantized
+            // Phi-3 cache resets itself at the prompt pass (offset 0).
+            // Nothing lives across completions on either path.
+            ChatModel::Llama(_, _) | ChatModel::QuantizedPhi3(_) => {}
         }
     }
 }
@@ -151,13 +179,14 @@ impl CandleChatBackend {
         }
     }
 
-    /// The weights file (or the shard family) this backend expects.
-    fn weights_paths(&self) -> AiResult<Vec<PathBuf>> {
+    /// The weights file (or the shard family, or the GGUF container)
+    /// this backend expects.
+    fn weights_source(&self) -> AiResult<ModelSource> {
         let single = self.config.model_dir.join("model.safetensors");
         if model_exists(&single) {
-            return Ok(vec![single]);
+            return Ok(ModelSource::Safetensors(vec![single]));
         }
-        let mut shards: Vec<PathBuf> = std::fs::read_dir(&self.config.model_dir)
+        let entries: Vec<PathBuf> = std::fs::read_dir(&self.config.model_dir)
             .map_err(|e| {
                 AiError::BackendUnavailable(format!(
                     "chat model directory unreadable: {} ({e})",
@@ -166,20 +195,39 @@ impl CandleChatBackend {
             })?
             .filter_map(Result::ok)
             .map(|entry| entry.path())
+            .collect();
+        let mut shards: Vec<PathBuf> = entries
+            .iter()
             .filter(|path| {
                 path.file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with("model-") && n.ends_with(".safetensors"))
             })
+            .cloned()
             .collect();
         shards.sort();
-        if shards.is_empty() {
-            return Err(AiError::BackendUnavailable(format!(
-                "chat model weights not found: {} (model.safetensors or model-*.safetensors)",
-                self.config.model_dir.display()
-            )));
+        if !shards.is_empty() {
+            return Ok(ModelSource::Safetensors(shards));
         }
-        Ok(shards)
+        let mut ggufs: Vec<PathBuf> = entries
+            .iter()
+            .filter(|path| {
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            })
+            .cloned()
+            .collect();
+        ggufs.sort();
+        // One container per directory is the layout llama.cpp and the
+        // acquisition manifest produce; pick it deterministically.
+        if let Some(container) = ggufs.into_iter().next() {
+            return Ok(ModelSource::Gguf(container));
+        }
+        Err(AiError::BackendUnavailable(format!(
+            "chat model weights not found: {} (model.safetensors, model-*.safetensors, or *.gguf)",
+            self.config.model_dir.display()
+        )))
     }
 
     fn config_json_path(&self) -> PathBuf {
@@ -190,10 +238,13 @@ impl CandleChatBackend {
         self.config.model_dir.join("tokenizer.json")
     }
 
-    /// Probe the model directory; `Ok(())` means loadable.
+    /// Probe the model directory; `Ok(())` means loadable. Safetensors
+    /// needs a `config.json` beside the weights; GGUF reads its
+    /// architecture from container metadata. Both need a `tokenizer.json`
+    /// — candle has no GGUF tokenizer reader.
     fn probe(&self) -> AiResult<()> {
-        self.weights_paths()?;
-        if !self.config_json_path().is_file() {
+        let source = self.weights_source()?;
+        if matches!(source, ModelSource::Safetensors(_)) && !self.config_json_path().is_file() {
             return Err(AiError::BackendUnavailable(format!(
                 "chat model config.json not found: {}",
                 self.config_json_path().display()
@@ -236,71 +287,135 @@ impl CandleChatBackend {
 
     /// Load weights, config, and tokenizer onto one specific device.
     fn load_on(&self, device: &Device, label: &str) -> AiResult<LoadedModel> {
-        let config_text = std::fs::read_to_string(self.config_json_path())
-            .map_err(|e| AiError::Inference(format!("config.json unreadable: {e}")))?;
-        let config_json: serde_json::Value = serde_json::from_str(&config_text)
-            .map_err(|e| AiError::Inference(format!("config.json invalid: {e}")))?;
-        let model_type = config_json["model_type"].as_str().unwrap_or_default();
-        let eos_token_id = config_json["eos_token_id"].as_u64().map(|id| id as u32);
-        let max_context = config_json["max_position_embeddings"]
-            .as_u64()
-            .map(|n| n as usize)
-            .unwrap_or(usize::MAX);
+        let source = self.weights_source()?;
+        let (model, eos_token_id, max_context) = match &source {
+            ModelSource::Safetensors(paths) => {
+                let config_text = std::fs::read_to_string(self.config_json_path())
+                    .map_err(|e| AiError::Inference(format!("config.json unreadable: {e}")))?;
+                let config_json: serde_json::Value = serde_json::from_str(&config_text)
+                    .map_err(|e| AiError::Inference(format!("config.json invalid: {e}")))?;
+                let model_type = config_json["model_type"].as_str().unwrap_or_default();
+                let eos_token_id = config_json["eos_token_id"].as_u64().map(|id| id as u32);
+                let max_context = config_json["max_position_embeddings"]
+                    .as_u64()
+                    .map(|n| n as usize)
+                    .unwrap_or(usize::MAX);
 
-        let paths = self.weights_paths()?;
-        let path_refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-        // Safety: every path just passed `model_exists`/read_dir, and the
-        // mapping is read-only; this is the standard candle load path
-        // (mmap keeps multi-GB weights out of a second RAM copy).
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&path_refs, DType::F32, device) }
-            .map_err(|e| AiError::Inference(format!("safetensors load failed: {e}")))?;
+                let path_refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+                // Safety: every path just passed `model_exists`/read_dir,
+                // and the mapping is read-only; this is the standard
+                // candle load path (mmap keeps multi-GB weights out of a
+                // second RAM copy).
+                let vb =
+                    unsafe { VarBuilder::from_mmaped_safetensors(&path_refs, DType::F32, device) }
+                        .map_err(|e| AiError::Inference(format!("safetensors load failed: {e}")))?;
 
-        let model = match model_type {
-            "qwen2" => {
-                let cfg: qwen2::Config = serde_json::from_str(&config_text)
-                    .map_err(|e| AiError::Inference(format!("qwen2 config invalid: {e}")))?;
-                ChatModel::Qwen2(
-                    qwen2::ModelForCausalLM::new(&cfg, vb)
-                        .map_err(|e| AiError::Inference(format!("qwen2 load failed: {e}")))?,
-                )
-            }
-            "llama" => {
-                // 0.9's llama::Config does not derive Deserialize — build
-                // it from the JSON fields a HF config.json actually carries.
-                let cfg = llama::Config {
-                    hidden_size: json_u64(&config_json, "hidden_size", 4096)? as usize,
-                    intermediate_size: json_u64(&config_json, "intermediate_size", 11008)? as usize,
-                    vocab_size: json_u64(&config_json, "vocab_size", 32000)? as usize,
-                    num_hidden_layers: json_u64(&config_json, "num_hidden_layers", 32)? as usize,
-                    num_attention_heads: json_u64(&config_json, "num_attention_heads", 32)?
-                        as usize,
-                    num_key_value_heads: json_u64(&config_json, "num_key_value_heads", 32)?
-                        as usize,
-                    use_flash_attn: config_json["use_flash_attn"].as_bool().unwrap_or(false),
-                    rms_norm_eps: config_json["rms_norm_eps"].as_f64().unwrap_or(1e-5),
-                    rope_theta: config_json["rope_theta"].as_f64().unwrap_or(10_000.0) as f32,
-                    bos_token_id: config_json["bos_token_id"].as_u64().map(|v| v as u32),
-                    eos_token_id: config_json["eos_token_id"]
-                        .as_u64()
-                        .map(|v| llama::LlamaEosToks::Single(v as u32)),
-                    rope_scaling: None,
-                    max_position_embeddings: json_u64(
-                        &config_json,
-                        "max_position_embeddings",
-                        4096,
-                    )? as usize,
-                    tie_word_embeddings: config_json["tie_word_embeddings"]
-                        .as_bool()
-                        .unwrap_or(false),
+                let model = match model_type {
+                    "qwen2" => {
+                        let cfg: qwen2::Config =
+                            serde_json::from_str(&config_text).map_err(|e| {
+                                AiError::Inference(format!("qwen2 config invalid: {e}"))
+                            })?;
+                        ChatModel::Qwen2(
+                            qwen2::ModelForCausalLM::new(&cfg, vb).map_err(|e| {
+                                AiError::Inference(format!("qwen2 load failed: {e}"))
+                            })?,
+                        )
+                    }
+                    "llama" => {
+                        // 0.9's llama::Config does not derive Deserialize — build
+                        // it from the JSON fields a HF config.json actually carries.
+                        let cfg = llama::Config {
+                            hidden_size: json_u64(&config_json, "hidden_size", 4096)? as usize,
+                            intermediate_size: json_u64(&config_json, "intermediate_size", 11008)?
+                                as usize,
+                            vocab_size: json_u64(&config_json, "vocab_size", 32000)? as usize,
+                            num_hidden_layers: json_u64(&config_json, "num_hidden_layers", 32)?
+                                as usize,
+                            num_attention_heads: json_u64(&config_json, "num_attention_heads", 32)?
+                                as usize,
+                            num_key_value_heads: json_u64(&config_json, "num_key_value_heads", 32)?
+                                as usize,
+                            use_flash_attn: config_json["use_flash_attn"]
+                                .as_bool()
+                                .unwrap_or(false),
+                            rms_norm_eps: config_json["rms_norm_eps"].as_f64().unwrap_or(1e-5),
+                            rope_theta: config_json["rope_theta"].as_f64().unwrap_or(10_000.0)
+                                as f32,
+                            bos_token_id: config_json["bos_token_id"].as_u64().map(|v| v as u32),
+                            eos_token_id: config_json["eos_token_id"]
+                                .as_u64()
+                                .map(|v| llama::LlamaEosToks::Single(v as u32)),
+                            rope_scaling: None,
+                            max_position_embeddings: json_u64(
+                                &config_json,
+                                "max_position_embeddings",
+                                4096,
+                            )? as usize,
+                            tie_word_embeddings: config_json["tie_word_embeddings"]
+                                .as_bool()
+                                .unwrap_or(false),
+                        };
+                        let model = llama::Llama::load(vb, &cfg)
+                            .map_err(|e| AiError::Inference(format!("llama load failed: {e}")))?;
+                        ChatModel::Llama(model, cfg)
+                    }
+                    "phi3" => {
+                        let cfg: phi3::Config = serde_json::from_str(&config_text)
+                            .map_err(|e| AiError::Inference(format!("phi3 config invalid: {e}")))?;
+                        ChatModel::Phi3(
+                            phi3::Model::new(&cfg, vb).map_err(|e| {
+                                AiError::Inference(format!("phi3 load failed: {e}"))
+                            })?,
+                        )
+                    }
+                    other => {
+                        return Err(AiError::BackendUnavailable(format!(
+                            "unsupported chat model_type `{other}` (supported: qwen2, llama, phi3)"
+                        )))
+                    }
                 };
-                let model = llama::Llama::load(vb, &cfg)
-                    .map_err(|e| AiError::Inference(format!("llama load failed: {e}")))?;
-                ChatModel::Llama(model, cfg)
+                (model, eos_token_id, max_context)
             }
-            other => {
-                return Err(AiError::BackendUnavailable(format!(
-                    "unsupported chat model_type `{other}` (supported: qwen2, llama)"
-                )))
+            ModelSource::Gguf(container) => {
+                let mut file = std::fs::File::open(container)
+                    .map_err(|e| AiError::Inference(format!("gguf open failed: {e}")))?;
+                let content = gguf_file::Content::read(&mut file)
+                    .map_err(|e| AiError::Inference(format!("gguf read failed: {e}")))?;
+                let architecture = content
+                    .metadata
+                    .get("general.architecture")
+                    .and_then(|v| v.to_string().ok())
+                    .cloned()
+                    .unwrap_or_default();
+                // Generation bounds and stop token live in the container
+                // metadata llama.cpp writes; absent keys degrade the way
+                // an unbounded config.json would. Read before `content`
+                // moves into the loader.
+                let eos_token_id = content
+                    .metadata
+                    .get("tokenizer.ggml.eos_token_id")
+                    .and_then(|v| v.to_u32().ok());
+                let max_context = content
+                    .metadata
+                    .get("phi3.context_length")
+                    .and_then(|v| v.to_u32().ok())
+                    .map(|n| n as usize)
+                    .unwrap_or(usize::MAX);
+                let model = match architecture.as_str() {
+                    "phi3" => ChatModel::QuantizedPhi3(
+                        quantized_phi3::ModelWeights::from_gguf(false, content, &mut file, device)
+                            .map_err(|e| {
+                                AiError::Inference(format!("quantized phi3 load failed: {e}"))
+                            })?,
+                    ),
+                    other => {
+                        return Err(AiError::BackendUnavailable(format!(
+                            "unsupported GGUF architecture `{other}` (supported: phi3)"
+                        )))
+                    }
+                };
+                (model, eos_token_id, max_context)
             }
         };
 
@@ -471,11 +586,25 @@ impl ChatBackend for CandleChatBackend {
 }
 
 /// Sanity check used by tests and by the shell's config screen: does this
-/// model directory look loadable? (weights + config + tokenizer)
+/// model directory look loadable? (GGUF or safetensors weights + tokenizer)
 pub fn looks_like_model_dir(dir: &Path) -> bool {
-    dir.join("config.json").is_file()
-        && dir.join("tokenizer.json").is_file()
-        && dir.join("model.safetensors").is_file()
+    if !dir.join("tokenizer.json").is_file() {
+        return false;
+    }
+    if dir.join("model.safetensors").is_file() {
+        return true;
+    }
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            })
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -645,15 +774,22 @@ mod tests {
     }
 
     #[test]
-    fn looks_like_model_dir_needs_config_tokenizer_and_weights() {
+    fn looks_like_model_dir_needs_tokenizer_and_weights() {
         assert!(!looks_like_model_dir(Path::new("/definitely/not/here")));
         let dir = std::env::temp_dir().join("soryn-ai-chat-cfg-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
-        std::fs::write(dir.join("config.json"), b"{}").expect("write");
         assert!(!looks_like_model_dir(&dir));
         std::fs::write(dir.join("tokenizer.json"), b"{}").expect("write");
+        // tokenizer alone is not enough on either layout.
+        assert!(!looks_like_model_dir(&dir));
+        // Safetensors layout: weights + tokenizer suffice (config.json is
+        // only demanded on load for safetensors dirs).
         std::fs::write(dir.join("model.safetensors"), b"stub").expect("write");
+        assert!(looks_like_model_dir(&dir));
+        // GGUF layout: any .gguf container + tokenizer.
+        std::fs::remove_file(dir.join("model.safetensors")).expect("rm");
+        std::fs::write(dir.join("Phi-3-mini-q4.gguf"), b"stub").expect("write");
         assert!(looks_like_model_dir(&dir));
         std::fs::remove_dir_all(dir).ok();
     }
@@ -754,9 +890,267 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A tiny Phi-3 model built in-process (zero weights → deterministic
+    /// argmax of id 0) so the `phi3` safetensors branch runs on real
+    /// Candle code in CI. Phi-3 fuses attention into `qkv_proj` and the
+    /// MLP into `gate_up_proj`, with tied word embeddings.
+    fn tiny_phi3_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("soryn-ai-chat-tiny-phi3-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let (vocab, hidden, inter, layers, heads, kv_heads) =
+            (32usize, 8usize, 16usize, 1usize, 2usize, 2usize);
+        let head_dim = hidden / heads;
+        let device = Device::Cpu;
+        let zeros =
+            |shape: (usize, usize)| Tensor::zeros(shape, DType::F32, &device).expect("zeros");
+        let zeros1 = |n: usize| Tensor::zeros((n,), DType::F32, &device).expect("zeros1");
+        let mut tensors: HashMap<String, Tensor> = HashMap::new();
+        tensors.insert(
+            "model.embed_tokens.weight".to_owned(),
+            zeros((vocab, hidden)),
+        );
+        for l in 0..layers {
+            let p = |name: String| format!("model.layers.{l}.{name}");
+            let qkv_out = heads * head_dim + 2 * kv_heads * head_dim;
+            tensors.insert(
+                p("self_attn.qkv_proj.weight".to_owned()),
+                zeros((qkv_out, hidden)),
+            );
+            tensors.insert(
+                p("self_attn.o_proj.weight".to_owned()),
+                zeros((hidden, heads * head_dim)),
+            );
+            tensors.insert(
+                p("mlp.gate_up_proj.weight".to_owned()),
+                zeros((2 * inter, hidden)),
+            );
+            tensors.insert(p("mlp.down_proj.weight".to_owned()), zeros((hidden, inter)));
+            tensors.insert(p("input_layernorm.weight".to_owned()), zeros1(hidden));
+            tensors.insert(
+                p("post_attention_layernorm.weight".to_owned()),
+                zeros1(hidden),
+            );
+        }
+        tensors.insert("model.norm.weight".to_owned(), zeros1(hidden));
+        // tie_word_embeddings: true ⇒ lm_head borrows the embedding.
+        candle_core::safetensors::save(&tensors, dir.join("model.safetensors")).expect("save");
+
+        std::fs::write(
+            dir.join("config.json"),
+            format!(
+                r#"{{"model_type":"phi3","vocab_size":{vocab},"hidden_act":"silu",
+                "hidden_size":{hidden},"intermediate_size":{inter},
+                "num_hidden_layers":{layers},"num_attention_heads":{heads},
+                "num_key_value_heads":{kv_heads},"rms_norm_eps":1e-05,
+                "rope_theta":10000.0,"bos_token_id":1,"eos_token_id":1,
+                "max_position_embeddings":256,"tie_word_embeddings":true}}"#
+            ),
+        )
+        .expect("write config");
+        write_wordlevel_tokenizer(&dir, vocab);
+        dir
+    }
+
+    /// A tiny Phi-3 GGUF container written with candle's own gguf writer,
+    /// F32 tensors (QMatMul dequantizes F32 natively), so the quantized
+    /// `from_gguf` load path — metadata parsing, tensor names, dequantize,
+    /// forward — runs end to end in CI without a download.
+    fn tiny_phi3_gguf_dir(tag: &str) -> PathBuf {
+        use candle_core::quantized::{gguf_file, GgmlDType, QTensor};
+
+        let dir = std::env::temp_dir().join(format!("soryn-ai-chat-tiny-phi3-gguf-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let (vocab, hidden, inter, layers, heads, kv_heads) =
+            (32usize, 8usize, 16usize, 1usize, 2usize, 2usize);
+        let head_dim = hidden / heads;
+        let device = Device::Cpu;
+        let qtensor = |shape: (usize, usize)| -> QTensor {
+            let t = Tensor::zeros(shape, DType::F32, &device).expect("zeros");
+            QTensor::quantize(&t, GgmlDType::F32).expect("quantize")
+        };
+        let qtensor1 = |n: usize| -> QTensor {
+            let t = Tensor::zeros((n,), DType::F32, &device).expect("zeros1");
+            QTensor::quantize(&t, GgmlDType::F32).expect("quantize")
+        };
+        let g = |v: u32| gguf_file::Value::U32(v);
+        let metadata = [
+            (
+                "general.architecture",
+                gguf_file::Value::String("phi3".to_owned()),
+            ),
+            ("phi3.attention.head_count", g(heads as u32)),
+            ("phi3.attention.head_count_kv", g(kv_heads as u32)),
+            ("phi3.block_count", g(layers as u32)),
+            ("phi3.embedding_length", g(hidden as u32)),
+            ("phi3.context_length", g(256)),
+            ("phi3.feed_forward_length", g(inter as u32)),
+            ("phi3.rope.dimension_count", g(head_dim as u32)),
+            (
+                "phi3.attention.layer_norm_rms_epsilon",
+                gguf_file::Value::F32(1e-5),
+            ),
+            ("tokenizer.ggml.eos_token_id", g(1)),
+        ];
+        let mut tensors: Vec<(String, QTensor)> = vec![
+            ("token_embd.weight".to_owned(), qtensor((vocab, hidden))),
+            ("output_norm.weight".to_owned(), qtensor1(hidden)),
+            ("output.weight".to_owned(), qtensor((vocab, hidden))),
+        ];
+        for l in 0..layers {
+            let p = |name: &str| format!("blk.{l}.{name}");
+            let qkv_out = heads * head_dim + 2 * kv_heads * head_dim;
+            tensors.push((p("attn_qkv.weight"), qtensor((qkv_out, hidden))));
+            tensors.push((p("attn_output.weight"), qtensor((hidden, hidden))));
+            tensors.push((p("attn_norm.weight"), qtensor1(hidden)));
+            tensors.push((p("ffn_norm.weight"), qtensor1(hidden)));
+            tensors.push((p("ffn_up.weight"), qtensor((2 * inter, hidden))));
+            tensors.push((p("ffn_down.weight"), qtensor((hidden, inter))));
+        }
+        let tensor_refs: Vec<(&str, &QTensor)> =
+            tensors.iter().map(|(name, t)| (name.as_str(), t)).collect();
+        let meta_refs: Vec<(&str, &gguf_file::Value)> =
+            metadata.iter().map(|(k, v)| (*k, v)).collect();
+        let mut file = std::fs::File::create(dir.join("phi-3-mini-q4.gguf")).expect("create gguf");
+        gguf_file::write(&mut file, &meta_refs, &tensor_refs).expect("write gguf");
+
+        write_wordlevel_tokenizer(&dir, vocab);
+        dir
+    }
+
+    /// A WordLevel tokenizer over a plain 0..vocab id space; unknown ids
+    /// decode back as "[UNK]", which is exactly what the zero-weight
+    /// argmax produces every step. Shared by the tiny model builders.
+    fn write_wordlevel_tokenizer(dir: &Path, vocab: usize) {
+        let vocab_map: std::collections::HashMap<String, u32> = (0..vocab as u32)
+            .map(|id| {
+                let token = if id == 0 {
+                    "[UNK]".to_owned()
+                } else {
+                    format!("t{id}")
+                };
+                (token, id)
+            })
+            .collect();
+        let model = tokenizers::models::wordlevel::WordLevelBuilder::default()
+            .vocab(vocab_map.into_iter().collect())
+            .unk_token("[UNK]".to_owned())
+            .build()
+            .expect("wordlevel build");
+        let tokenizer = tokenizers::Tokenizer::new(model);
+        tokenizer
+            .save(dir.join("tokenizer.json"), false)
+            .expect("save tokenizer");
+    }
+
+    /// The phi3 safetensors branch: real load path, streaming, stats.
+    #[test]
+    fn tiny_phi3_generates_and_streams() {
+        let dir = tiny_phi3_dir("generate");
+        let backend = CandleChatBackend::new(CandleChatConfig {
+            model_dir: dir.clone(),
+            max_tokens: 4,
+            temperature: 0.0,
+            ..Default::default()
+        });
+        assert_eq!(backend.status(), BackendStatus::Ready);
+        let mut deltas = Vec::new();
+        let (text, stats) = backend
+            .generate_with_stats("hello world", &mut |delta| deltas.push(delta))
+            .expect("phi3 generation must succeed on the tiny model");
+        assert_eq!(stats.tokens_generated, 4);
+        assert_eq!(deltas.len(), 4);
+        assert!(text.contains("[UNK]"));
+        assert!(stats.tokens_per_sec > 0.0);
+        // A second completion must reset the KV cache and reproduce the
+        // deterministic output exactly.
+        let (text2, _) = backend
+            .generate_with_stats("hello world", &mut |_| {})
+            .expect("second phi3 turn");
+        assert_eq!(text, text2);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The quantized GGUF branch: a real candle GGUF container loads
+    /// through `quantized_phi3::ModelWeights::from_gguf`, with eos and
+    /// context bounds read from container metadata, and the token loop
+    /// streams exactly as on the safetensors paths.
+    #[test]
+    fn tiny_phi3_gguf_loads_generates_and_streams() {
+        let dir = tiny_phi3_gguf_dir("generate");
+        let backend = CandleChatBackend::new(CandleChatConfig {
+            model_dir: dir.clone(),
+            max_tokens: 4,
+            temperature: 0.0,
+            ..Default::default()
+        });
+        // GGUF dirs have no config.json — the probe must accept them.
+        assert_eq!(backend.status(), BackendStatus::Ready);
+        let mut deltas = Vec::new();
+        let (text, stats) = backend
+            .generate_with_stats("hello world", &mut |delta| deltas.push(delta))
+            .expect("quantized phi3 generation must succeed");
+        assert_eq!(stats.tokens_generated, 4);
+        assert_eq!(deltas.len(), 4);
+        assert!(text.contains("[UNK]"));
+        assert!(stats.tokens_per_sec > 0.0);
+        // The cache resets at each completion's prompt pass (offset 0),
+        // so a second turn reproduces the first exactly.
+        let (text2, _) = backend
+            .generate_with_stats("hello world", &mut |_| {})
+            .expect("second GGUF turn");
+        assert_eq!(text, text2);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A GGUF container for an architecture we do not implement fails
+    /// typed, naming the architecture — never a panic or a silent path.
+    #[test]
+    fn unsupported_gguf_architecture_is_typed() {
+        let dir = tiny_phi3_gguf_dir("arch");
+        // Rewrite the container with an unknown architecture tag.
+        let gguf_path = dir.join("phi-3-mini-q4.gguf");
+        std::fs::remove_file(&gguf_path).expect("remove gguf");
+        use candle_core::quantized::{gguf_file, GgmlDType, QTensor};
+        let metadata = [(
+            "general.architecture",
+            gguf_file::Value::String("gpt-95".to_owned()),
+        )];
+        let t = QTensor::quantize(
+            &Tensor::zeros((8, 8), DType::F32, &Device::Cpu).expect("zeros"),
+            GgmlDType::F32,
+        )
+        .expect("quantize");
+        let mut file = std::fs::File::create(&gguf_path).expect("create gguf");
+        let meta_refs: Vec<(&str, &gguf_file::Value)> =
+            metadata.iter().map(|(k, v)| (*k, v)).collect();
+        gguf_file::write(&mut file, &meta_refs, &[("x.weight", &t)]).expect("write gguf");
+
+        let backend = CandleChatBackend::new(CandleChatConfig {
+            model_dir: dir.clone(),
+            max_tokens: 2,
+            ..Default::default()
+        });
+        let err = backend
+            .generate("hi", &mut |_| {})
+            .expect_err("unknown GGUF architecture must fail typed");
+        match err {
+            AiError::BackendUnavailable(reason) => {
+                assert!(reason.contains("gpt-95"), "{reason}");
+            }
+            other => panic!("expected BackendUnavailable, got {other:?}"),
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// Real-model integration: set SORYN_CHAT_MODEL_DIR to an
-    /// instruction-tuned Qwen2/Llama-class directory (safetensors +
-    /// config.json + tokenizer.json) and run
+    /// instruction-tuned model directory — Qwen2/Llama/Phi-3 safetensors
+    /// (config.json + tokenizer.json) or a Phi-3 GGUF directory (GGUF
+    /// container + tokenizer.json, e.g. `phi-3-mini-4k-instruct-q4`
+    /// from the acquisition manifest) — and run
     /// `cargo test -p soryn-ai --features chat -- --ignored --nocapture`.
     /// Prints the tokens/sec line the stage-5 measurement report records.
     #[test]

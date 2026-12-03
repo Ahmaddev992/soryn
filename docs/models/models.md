@@ -14,13 +14,13 @@ export from [`microsoft/Phi-3-mini-4k-instruct-gguf`]
 **2.2 GiB** to download (2,393,231,072 bytes).
 
 **Load-path status (read before downloading).** SORYN's `CandleChatBackend`
-currently loads **unquantized safetensors** and supports the
-`model_type` values `qwen2` and `llama` in `config.json`. The 4-bit GGUF
-load path (Candle's quantized models) and the `phi3` architecture are not
-implemented yet — a directory holding the GGUF file reports
-`BackendStatus::Unavailable` typed ("unsupported chat model_type") until
-that lands. The acquisition entry below is kept in the manifest so the
-verified download is one command once it does.
+loads **unquantized safetensors** (`model_type` values `qwen2`, `llama`,
+and `phi3` in `config.json`) **and the 4-bit GGUF export** (the phi-3
+family, selected by the container's `general.architecture` metadata).
+One extra file rides along: candle has no GGUF tokenizer reader, so the
+directory also carries the original model repo's `tokenizer.json` —
+the manifest below pins it, and `fetch_model` installs both files
+side by side.
 
 **Loadable today:** an instruction-tuned Qwen2-class model in
 safetensors. The tested layout is
@@ -54,8 +54,8 @@ cargo run -p soryn-ai --features download --example fetch_model -- \
     --model qwen2.5-3b-instruct \
     --out models/chat
 
-# The confirmed 4-bit default (~2.2 GiB) — requires the GGUF load path
-# above before it can serve generation:
+# The confirmed 4-bit default (~2.2 GiB) — installs the GGUF container
+# plus the tokenizer.json the load path needs:
 cargo run -p soryn-ai --features download --example fetch_model -- \
     --manifest docs/models/soryn-models.json \
     --model phi-3-mini-4k-instruct-q4 \
@@ -117,8 +117,10 @@ startup error naming the path.
   and `tokenizer.json` loads.
 - **Llama-class (safetensors)** — same file set with
   `model_type: "llama"`; supported through the same backend.
-- **Phi-class 4-bit (GGUF)** — the confirmed default, pending the
-  quantized load path (see the load-path status above).
+- **Phi-class 4-bit (GGUF)** — the confirmed default: a
+  `phi3`-architecture GGUF container plus `tokenizer.json` in the same
+  directory (the file set the acquisition manifest installs) loads
+  through the quantized backend.
 
 Per-feature file layouts for embeddings, Whisper, and vision are
 documented in [`crates/soryn-ai/README.md`]
