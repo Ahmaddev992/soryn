@@ -1,0 +1,302 @@
+//! BM25 lexical index — an in-crate Okapi BM25 implementation.
+//!
+//! Tantivy was considered, but stage 0 needs incremental add/remove over a
+//! tiny corpus surface, offline determinism, and zero C toolchain risk in
+//! CI; a documented, unit-tested BM25 here is smaller than the binding.
+//! Swapping in an engine behind the same [`crate::hybrid::Scorer`] trait is
+//! a drop-in change when the corpus outgrows this one.
+//!
+//! Tokenization is deliberately simple (lowercased alphanumeric runs):
+//! the embedding path carries the semantic load, BM25 carries exact
+//! matches — filenames, error codes, invoice numbers.
+
+use std::collections::HashMap;
+
+use crate::hybrid::{ScoredHit, Scorer};
+use crate::AiResult;
+
+/// Default Okapi k1 term-frequency saturation constant.
+pub const DEFAULT_K1: f64 = 1.2;
+/// Default Okapi `b` length-normalization strength.
+pub const DEFAULT_B: f64 = 0.75;
+
+/// A token-frequency entry for one indexed document.
+#[derive(Debug, Default, Clone)]
+struct DocEntry {
+    /// term -> term frequency inside this document
+    term_freqs: HashMap<String, u32>,
+    /// total token count (used for length normalization)
+    length: u32,
+}
+
+/// In-memory BM25 index with incremental add/remove and a scored query API.
+#[derive(Debug, Clone)]
+pub struct Bm25Index {
+    k1: f64,
+    b: f64,
+    docs: HashMap<String, DocEntry>,
+    /// term -> (doc id -> term frequency); a doc is removed from every
+    /// posting list it appears in when [`Bm25Index::remove_document`] runs.
+    postings: HashMap<String, HashMap<String, u32>>,
+    total_length: u64,
+}
+
+impl Default for Bm25Index {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Bm25Index {
+    pub fn new() -> Self {
+        Self::with_params(DEFAULT_K1, DEFAULT_B)
+    }
+
+    /// Custom Okapi parameters (`k1` term saturation, `b` length norm).
+    pub fn with_params(k1: f64, b: f64) -> Self {
+        Self {
+            k1,
+            b,
+            docs: HashMap::new(),
+            postings: HashMap::new(),
+            total_length: 0,
+        }
+    }
+
+    /// Number of indexed documents.
+    pub fn len(&self) -> usize {
+        self.docs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+    }
+
+    /// True when a document with this id is currently indexed.
+    pub fn contains(&self, doc_id: &str) -> bool {
+        self.docs.contains_key(doc_id)
+    }
+
+    /// Add (or replace) a document. Re-adding an id replaces the old
+    /// content exactly — index statistics never double-count.
+    pub fn add_document(&mut self, doc_id: impl Into<String>, text: &str) {
+        let doc_id = doc_id.into();
+        let term_freqs = term_frequencies(text);
+        // Replace = remove first, so postings and total length stay exact.
+        if self.docs.contains_key(&doc_id) {
+            self.remove_document(&doc_id);
+        }
+        let length: u32 = term_freqs.values().sum();
+        self.total_length += u64::from(length);
+        for (term, tf) in &term_freqs {
+            self.postings
+                .entry(term.clone())
+                .or_default()
+                .insert(doc_id.clone(), *tf);
+        }
+        self.docs.insert(doc_id, DocEntry { term_freqs, length });
+    }
+
+    /// Remove a document; unknown ids are a no-op. Returns whether the
+    /// document was present.
+    pub fn remove_document(&mut self, doc_id: &str) -> bool {
+        let Some(entry) = self.docs.remove(doc_id) else {
+            return false;
+        };
+        for term in entry.term_freqs.keys() {
+            if let Some(postings) = self.postings.get_mut(term) {
+                postings.remove(doc_id);
+                if postings.is_empty() {
+                    self.postings.remove(term);
+                }
+            }
+        }
+        self.total_length -= u64::from(entry.length);
+        true
+    }
+
+    /// Query the index, returning up to `limit` hits, best first.
+    /// An empty index or a query with no indexed terms returns no hits —
+    /// never an error.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<ScoredHit> {
+        let doc_count = self.docs.len();
+        if doc_count == 0 {
+            return Vec::new();
+        }
+        let avg_len = self.total_length as f64 / doc_count as f64;
+
+        let mut scores: HashMap<&str, f64> = HashMap::new();
+        for (term, _query_tf) in term_frequencies(query) {
+            let Some(postings) = self.postings.get(&term) else {
+                continue;
+            };
+            let df = postings.len() as f64;
+            let idf = (1.0 + (doc_count as f64 - df + 0.5) / (df + 0.5)).ln();
+            for (doc_id, tf) in postings {
+                let length = self.docs[&**doc_id].length as f64;
+                let norm = self.k1 * (1.0 - self.b + self.b * length / avg_len);
+                let tf = *tf as f64;
+                let contribution = idf * (tf * (self.k1 + 1.0)) / (tf + norm);
+                *scores.entry(&**doc_id).or_insert(0.0) += contribution;
+            }
+        }
+
+        let mut hits: Vec<ScoredHit> = scores
+            .into_iter()
+            .map(|(doc_id, score)| ScoredHit {
+                doc_id: doc_id.to_owned(),
+                score: score as f32,
+            })
+            .collect();
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
+        hits.truncate(limit);
+        hits
+    }
+}
+
+impl Scorer for Bm25Index {
+    fn name(&self) -> &str {
+        "bm25"
+    }
+
+    fn search(&self, query: &str, limit: usize) -> AiResult<Vec<ScoredHit>> {
+        Ok(Bm25Index::search(self, query, limit))
+    }
+}
+
+/// Tokenize into lowercase alphanumeric runs.
+fn tokenize(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_lowercase)
+}
+
+/// Term frequencies for a text, in deterministic (first-seen) order is not
+/// required — HashMap order is fine because scoring is order-independent.
+fn term_frequencies(text: &str) -> HashMap<String, u32> {
+    let mut freqs: HashMap<String, u32> = HashMap::new();
+    for token in tokenize(text) {
+        *freqs.entry(token).or_insert(0) += 1;
+    }
+    freqs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_and_search_finds_terms() {
+        let mut index = Bm25Index::new();
+        index.add_document("doc1", "the quick brown fox");
+        index.add_document("doc2", "lazy dogs sleep all day");
+
+        let hits = index.search("quick fox", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_id, "doc1");
+        assert!(hits[0].score > 0.0);
+    }
+
+    #[test]
+    fn empty_query_or_index_yields_no_hits() {
+        let mut index = Bm25Index::new();
+        assert!(index.search("anything", 10).is_empty());
+        index.add_document("doc1", "some content");
+        assert!(index.search("", 10).is_empty());
+    }
+
+    #[test]
+    fn shorter_documents_score_higher_for_same_term() {
+        let mut index = Bm25Index::new();
+        // Equal term frequency: only length normalization can separate
+        // them. (With unequal TF, saturation correctly lets the higher-
+        // frequency doc win even when longer.)
+        index.add_document("long", "invoice payment terms record fiscal year summary");
+        index.add_document("short", "invoice record");
+
+        let hits = index.search("invoice", 10);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].doc_id, "short");
+        assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn term_frequency_saturates_but_still_ranks_up() {
+        let mut index = Bm25Index::new();
+        index.add_document(
+            "long",
+            "invoice invoice invoice invoice payment terms record",
+        );
+        index.add_document("short", "invoice record");
+
+        // Saturation: TF 4 beats TF 1 despite the longer document.
+        let hits = index.search("invoice", 10);
+        assert_eq!(hits[0].doc_id, "long");
+    }
+
+    #[test]
+    fn rarer_terms_score_higher_idf() {
+        let mut index = Bm25Index::new();
+        index.add_document("a", "common common rare");
+        index.add_document("b", "common word here");
+        index.add_document("c", "common another word");
+
+        let hits = index.search("rare", 10);
+        assert_eq!(hits[0].doc_id, "a");
+
+        let common_hits = index.search("common", 10);
+        // all three match, none dominates on the generic term
+        assert_eq!(common_hits.len(), 3);
+    }
+
+    #[test]
+    fn replace_document_does_not_double_count() {
+        let mut index = Bm25Index::new();
+        index.add_document("doc", "alpha beta");
+        index.add_document("doc", "gamma");
+
+        assert_eq!(index.len(), 1);
+        assert!(index.search("alpha", 10).is_empty());
+        let hits = index.search("gamma", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_id, "doc");
+    }
+
+    #[test]
+    fn remove_document_clears_hits_and_postings() {
+        let mut index = Bm25Index::new();
+        index.add_document("doc1", "unique term");
+        index.add_document("doc2", "other content");
+
+        assert!(index.remove_document("doc1"));
+        assert!(!index.remove_document("doc1")); // second remove is a no-op
+        assert!(index.search("unique", 10).is_empty());
+        assert!(index.contains("doc2"));
+        assert_eq!(index.len(), 1);
+    }
+
+    #[test]
+    fn limit_truncates_best_first() {
+        let mut index = Bm25Index::new();
+        for id in ["a", "b", "c", "d"] {
+            index.add_document(id, "shared term");
+        }
+        let hits = index.search("shared term", 2);
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn works_as_scorer_trait_object() {
+        let mut index = Bm25Index::new();
+        index.add_document("doc1", "hello world");
+        let scorer: Box<dyn Scorer> = Box::new(index);
+        let hits = scorer.search("hello", 5).expect("bm25 search");
+        assert_eq!(hits[0].doc_id, "doc1");
+        assert_eq!(scorer.name(), "bm25");
+    }
+}

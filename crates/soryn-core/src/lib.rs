@@ -1,0 +1,66 @@
+//! SORYN core — the orchestrator spine.
+//!
+//! The hub of the four-beat loop (intent → plan → execute → learn):
+//! a capability registry with typed metadata, the permission model
+//! gating every invoke, an LLM-agnostic planner contract with a
+//! deterministic stage-0 fallback, and an execute loop that records
+//! a trace the shell can show in the plan/execute/result strip.
+
+pub mod capability;
+pub mod engine;
+pub mod error;
+pub mod permission;
+pub mod planner;
+pub mod registry;
+
+pub use capability::{
+    parse_input, CapabilityMetadata, HandlerFn, HandlerFuture, RegisteredCapability,
+};
+pub use engine::{ExecutionRecord, ExecutionReport, Executor, RunStatus, StepOutcome};
+pub use error::{CoreError, CoreResult};
+pub use permission::{PendingGrant, PermissionStore, Principal, Scope};
+pub use planner::{FallbackPlanner, Intent, Plan, PlanStep, Planner};
+pub use registry::{grant_scope, CapabilityRegistry};
+
+use serde::Serialize;
+
+/// Identity card for a SORYN component, as the shell status line reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ComponentInfo {
+    pub name: &'static str,
+    pub version: &'static str,
+}
+
+/// This orchestrator's identity card.
+pub fn info() -> ComponentInfo {
+    ComponentInfo {
+        name: "soryn-core",
+        version: env!("CARGO_PKG_VERSION"),
+    }
+}
+
+/// Crate version, reported by the shell status line.
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_is_set() {
+        assert!(!version().is_empty());
+        assert_eq!(info().name, "soryn-core");
+    }
+
+    #[tokio::test]
+    async fn async_smoke() {
+        // The orchestrator runs on tokio; prove the runtime links cleanly.
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        })
+        .await
+        .expect("tokio runtime functional");
+    }
+}

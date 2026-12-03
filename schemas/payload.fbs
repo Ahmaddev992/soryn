@@ -1,0 +1,28 @@
+// SORYN shared-memory payload envelope — stage 1 (schema id 1, see
+// crates/soryn-ipc/src/shm/layout.rs `schema_id::ENVELOPE`).
+//
+// Records on a ring are opaque bytes tagged with a schema id; the payload
+// of id 1 is this FlatBuffers envelope. FlatBuffers was chosen because
+// buffers are read in place with zero copying and zero allocation — no
+// deserializer ever touches the ring bytes.
+//
+// Versioning: fields are append-only. Never renumber, repurpose, or
+// remove an existing field; new payloads get a new schema id.
+
+namespace soryn.payload;
+
+/// The generic record envelope carried by every bulk stream that has no
+/// dedicated schema yet.
+table Envelope {
+  /// Monotonic sequence number from the producing stream.
+  seq:ulong;
+  /// Wall-clock publish time, milliseconds since the Unix epoch (UTC).
+  sent_at_ms:long;
+  /// Stream-local content type, e.g. "text", "embedding", "blob".
+  content_type:string (required);
+  /// The record body. Opaque to the transport; interpreted per
+  /// content_type.
+  body:[ubyte];
+}
+
+root_type Envelope;

@@ -1,0 +1,39 @@
+[package]
+name = "soryn-ipc"
+description = "SORYN interop layer: C ABI v1 definitions, tonic control plane, shm ring library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+memmap2 = "0.9"
+# Keyed-hash channel-token derivation (stage-2 D3 hardening): tokens are
+# HMAC-SHA256 under a per-instance key, not predictable name#counter strings.
+hmac = "0.12"
+sha2 = "0.10"
+prost = "0.14"
+tonic-prost = "0.14"
+tonic = { version = "0.14", default-features = false, features = [
+    "transport",
+    "codegen",
+    "server",
+    "channel",
+    "router",
+] }
+# Broker transport (stage-3 D2): the app serves UDS/tcp/named-pipe, the
+# broker client connects back; tokio net/io features and the pipe/uds
+# adapters come from here.
+tokio = { workspace = true, features = ["net", "io-util", "io-std", "sync", "time", "rt"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tower = { version = "0.5", features = ["util"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+
+[[bin]]
+name = "broker-mock"
+path = "src/bin/broker-mock.rs"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net"] }
+tokio-stream = "0.1"

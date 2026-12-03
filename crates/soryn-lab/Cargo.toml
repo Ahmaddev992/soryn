@@ -1,0 +1,35 @@
+[package]
+name = "soryn-lab"
+description = "SORYN lab host: tonic sidecar lifecycle and client for the soryn.lab.v1 analytics contract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+# Experimental Mojo backend (Linux-oriented toolchain; not in default CI).
+mojo = []
+
+[dependencies]
+soryn-core = { path = "../soryn-core" }
+soryn-ipc = { path = "../soryn-ipc" }
+pollster = { workspace = true }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "process", "io-util", "io-std", "sync", "time", "rt", "macros"] }
+tonic = { version = "0.14", default-features = false, features = [
+    "transport",
+    "codegen",
+    "server",
+    "channel",
+    "router",
+] }
+tonic-prost = "0.14"
+prost = "0.14"
+tower = { version = "0.5", features = ["util"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+
+[[bin]]
+name = "lab-mock"
+path = "src/bin/lab-mock.rs"

@@ -1,0 +1,128 @@
+// SORYN broker service, version 1 (stage-3 D2).
+//
+// The app <-> broker control plane: a user-mode broker (the minifilter's
+// filter-port client in D4/D5, the USN watcher's host in D3) delivers
+// file-system events to the desktop app over this contract.
+//
+// Direction: the *app* is the gRPC server; the broker connects back by
+// name (UDS path / named pipe passed as argv — the plugin-helper
+// direction, soryn.plugin.v1). Serving host-side lets the broker be
+// spawned with bInheritHandles=FALSE under the Windows sandbox, and the
+// synchronous bind-before-spawn rule on the host side closes the PR #19
+// connect race.
+//
+// Health: the serving host also serves grpc.health.v1 for
+// `soryn.broker.v1.Broker`. SERVING is reported only after the broker's
+// Connect handshake (which revalidates every watch rule) has completed;
+// before that, event pushes fail typed (FAILED_PRECONDITION).
+//
+// Sizing: event batches are control-rate messages, bounded by the
+// channel rule (<= 4 KiB serialized, MAX_EVENT_BATCH_BYTES in
+// crates/soryn-ipc/src/broker.rs). Bulk escalation to shm rings is
+// deliberately deferred — profiler-gated only, with FlatBuffers schema
+// id >= 4 reserved (stage-1 rule: shm is an optimization behind the
+// control plane).
+//
+// Watch-rule revalidation on every (re)connect is an acceptance
+// criterion, not an implementation detail: a restarted broker presents
+// the watch rules it still holds; the host answers per rule with
+// Accepted / Revoked / Unknown. A watch revoked while the broker was
+// down is never resurrected — its events are refused typed.
+//
+// Versioning: field numbers are never reused; breaking changes are a new
+// package (soryn.broker.v2), never a mutation of v1 (same rules as
+// soryn.lab.v1 / soryn.control.v1 / soryn.plugin.v1).
+syntax = "proto3";
+
+package soryn.broker.v1;
+
+service Broker {
+  // The broker's (re)connect handshake. The broker presents its identity
+  // and every watch rule it currently holds; the host revalidates each
+  // against its permission/watch-rule store and answers per rule.
+  // Idempotent: a restarted broker calls this again before pushing
+  // events, and a reconnected broker re-calls it (revalidation happens on
+  // every connect, never only on the first).
+  rpc Connect (ConnectRequest) returns (ConnectResponse);
+
+  // A bounded batch of file events from the broker. Refused typed until
+  // Connect has completed (the health gate), when the serialized batch
+  // exceeds the 4 KiB control-plane budget, or when any event's watch
+  // rule was not accepted at the last revalidation — fail-closed, with
+  // the refusal recorded in the host's broker event log.
+  rpc PushEvents (EventBatch) returns (PushEventsResponse);
+}
+
+// One watch rule the broker holds: what it watches on the broker's side.
+// The host is the only authority on whether the rule is still granted.
+message WatchRule {
+  uint64 watch_id = 1;
+  string path = 2;
+  bool subtree = 3;
+}
+
+message ConnectRequest {
+  // Stable broker identity for the log ("soryn-broker", "broker-mock").
+  string client_name = 1;
+  // Every watch rule the broker currently holds, re-presented on every
+  // (re)connect.
+  repeated WatchRule watches = 2;
+}
+
+// Revalidation outcome for one watch rule. UNSPECIFIED is never returned
+// by a correct host; it exists only for proto3 zero-value discipline.
+enum WatchOutcome {
+  WATCH_OUTCOME_UNSPECIFIED = 0;
+  // The rule is still granted; the broker may push its events.
+  WATCH_ACCEPTED = 1;
+  // The rule existed but is no longer granted (revoked while the broker
+  // was down, or explicitly revoked). The broker must drop it and stop
+  // pushing its events; refusing to do so is a permission hole.
+  WATCH_REVOKED = 2;
+  // The host has no record of this watch id (stale after host restart).
+  WATCH_UNKNOWN = 3;
+}
+
+message WatchDecision {
+  uint64 watch_id = 1;
+  WatchOutcome outcome = 2;
+  // Human-readable reason for non-accepted outcomes; empty when accepted.
+  string reason = 3;
+}
+
+message ConnectResponse {
+  // One decision per presented watch rule, same order.
+  repeated WatchDecision decisions = 1;
+}
+
+// What happened to the file. Concrete action names stay stable; new
+// actions append below (additive, never a renumbering).
+enum FileAction {
+  FILE_ACTION_UNSPECIFIED = 0;
+  FILE_ACTION_CREATED = 1;
+  FILE_ACTION_MODIFIED = 2;
+  FILE_ACTION_DELETED = 3;
+  FILE_ACTION_RENAMED = 4;
+}
+
+// One file-system event. Timestamps are assigned by the broker (the
+// event's own clock) — the host reads no wall clock on this path.
+message FileEvent {
+  uint64 watch_id = 1;
+  string path = 2;
+  FileAction action = 3;
+  uint64 timestamp_ms = 4;
+}
+
+message EventBatch {
+  // Per-broker monotonic sequence so the host can observe drops and
+  // restarts (a sequence that goes backwards means a broker restarted).
+  uint64 sequence = 1;
+  repeated FileEvent events = 2;
+}
+
+message PushEventsResponse {
+  // Number of events accepted from the batch (the whole batch on
+  // success — batches fail closed, never partially).
+  uint64 accepted = 1;
+}

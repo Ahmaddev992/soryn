@@ -1,0 +1,82 @@
+// SORYN plugin helper contract, version 1.
+//
+// The untrusted-plugin helper process (stage-2 deliverable D3) is the
+// gRPC CLIENT; the host serves this contract. The helper connects *by
+// name* — a UDS path on Unix, a named pipe on Windows, passed as
+// argv[1] — so no handle is ever inherited into the sandboxed child:
+// the Windows helper is spawned with bInheritHandles=FALSE and the
+// connection is still established. Every capability call the plugin
+// makes flows back to the host through InvokeCapability, where the
+// host-side quota counters and the plugin bridge (which delegates to
+// CapabilityRegistry::invoke) enforce the manifest grants — the registry
+// stays the only gate even when the plugin runs in another process.
+//
+// Versioning: field numbers are never reused; breaking changes are a new
+// package (soryn.plugin.v2), never a mutation of v1 (same rules as
+// soryn.control.v1).
+syntax = "proto3";
+
+package soryn.plugin.v1;
+
+service HelperSupervisor {
+  // The helper polls for its next run ticket. One run at a time: the
+  // helper submits the outcome before polling again. No run pending →
+  // NOT_FOUND; the helper backs off and re-polls (spawn/restart pacing
+  // belongs to the host, not the helper).
+  rpc WaitForRun (Hello) returns (RunTicket);
+
+  // One capability invocation from the running plugin. The host checks
+  // its own counters (wall clock, host-call budget) before delegating to
+  // the plugin bridge; a breach is a structured denial AND the hard
+  // backstop kills the helper — a compromised helper cannot negotiate.
+  rpc InvokeCapability (CapabilityCall) returns (CapabilityResult);
+
+  // The helper reports the run's outcome (ok, script error, or the
+  // structured suspension the D2 runtime raised).
+  rpc SubmitResult (RunOutcome) returns (RunAck);
+}
+
+// Helper identity, sent on the first poll after spawn.
+message Hello {
+  string helper_version = 1;
+}
+
+// One plugin run. `manifest_toml` is the full plugin.toml the host
+// approved; the helper parses it with the D2 manifest layer and runs the
+// source through the same runtime the in-process host uses.
+message RunTicket {
+  string plugin = 1;
+  string manifest_toml = 2;
+  string source = 3;
+}
+
+// A capability invocation, proxied from the app.v1 facade to the host.
+message CapabilityCall {
+  string plugin = 1;
+  string capability = 2;
+  string action = 3;
+  string args_json = 4;
+}
+
+// The host's answer. `error_kind` mirrors the plugin bridge taxonomy
+// (denied / failed / unknown_action) plus the host-side quota kinds.
+message CapabilityResult {
+  bool ok = 1;
+  string value_json = 2;
+  string error_kind = 3;
+  string error_message = 4;
+}
+
+// The run's terminal outcome. `error_kind` mirrors PluginError::kind
+// (compile / script / suspended); a suspension additionally carries the
+// quota kind in `error_message` (suspension tag, e.g.
+// "soryn.suspended:quota.wall_clock").
+message RunOutcome {
+  string plugin = 1;
+  bool ok = 2;
+  string result_json = 3;
+  string error_kind = 4;
+  string error_message = 5;
+}
+
+message RunAck {}

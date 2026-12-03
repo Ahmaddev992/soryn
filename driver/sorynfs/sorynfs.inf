@@ -1,0 +1,67 @@
+;;;
+;;; sorynfs.inf — SORYN minifilter (stage-3 D5).
+;;;
+;;; The altitude below is a DEVELOPMENT/TEST PLACEHOLDER. A production
+;;; altitude is allocated by Microsoft during the distribution process
+;;; (attestation/WHQL submission); stage 3 ships test-signed only, so
+;;; the placeholder is correct for now — see the spec's open questions
+;;; (art_6H3UPnDm, "Filter altitude").
+;;;
+;;; This INF installs the driver as a minifilter service; attaching
+;;; instances to volumes is done explicitly (the driver refuses
+;;; automatic attachment in InstanceSetupCallback).
+;;;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = "ActivityMonitor"
+ClassGuid   = {b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
+Provider    = %ManufacturerName%
+CatalogFile = sorynfs.cat
+DriverVer   = 12/02/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12 ; drivers
+sorynfs.Monitor.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskId1%,,,
+
+[SourceDisksFiles]
+sorynfs.sys = 1,,
+
+[DefaultInstall.NT$ARCH$]
+OptionDesc  = %sorynfs.Description%
+CopyFiles   = sorynfs.Monitor.CopyFiles
+
+[DefaultInstall.NT$ARCH$.Services]
+AddService  = sorynfs,,sorynfs.Service
+
+[DefaultInstall.NT$ARCH$.HW]
+AddReg      = sorynfs.AddRegistry
+
+[sorynfs.Service]
+DisplayName    = %sorynfs.ServiceName%
+Description    = %sorynfs.Description%
+ServiceBinary  = %12%\sorynfs.sys
+Dependencies   = FltMgr
+ServiceType    = 2 ; SERVICE_FILE_SYSTEM_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+
+[sorynfs.AddRegistry]
+HKR,"Instances","DefaultInstance",0x00000000,%sorynfs.DefaultInstance%
+HKR,"Instances\"%sorynfs.DefaultInstance%,"Altitude",0x00000000,%sorynfs.Altitude%
+HKR,"Instances\"%sorynfs.DefaultInstance%,"Flags",0x00000000,0x0
+
+[sorynfs.Monitor.CopyFiles]
+sorynfs.sys,,,0x00000040 ; COPYFLG_OVERWRITE_OLDER_ONLY
+
+[Strings]
+ManufacturerName            = "SORYN"
+DiskId1                     = "SORYN Minifilter Installation Disk"
+sorynfs.ServiceName         = "SORYN File Events Minifilter"
+sorynfs.Description         = "SORYN real-time file awareness (stage-3 D5) - reports file-system events to the SORYN broker over a filter communication port"
+sorynfs.DefaultInstance     = "SORYN FS Events"
+; DEVELOPMENT/TEST PLACEHOLDER — replace at the distribution gate.
+sorynfs.Altitude            = "389999"

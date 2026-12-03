@@ -1,0 +1,251 @@
+//! Plugin-host error taxonomy.
+//!
+//! House discipline (spec: art_oGldoTy8, "Ground rules"): every error type
+//! carries a stable [`PluginError::kind`] tag; quota breaches and denials
+//! are structured errors — never panics, never string-only. A quota breach
+//! produces a [`Suspension`]: the *plugin* is suspended, the host is not.
+
+/// Stable tag prefix marking a suspension raised into a running script.
+///
+/// The host throws this tag as a Rhai runtime error and recovers the
+/// structured [`SuspensionReason`] from it on the Rust side — the same
+/// recover-from-message pattern the automation host uses for timeouts,
+/// kept typed end to end (no string-only loss of structure).
+pub const SUSPENDED_TAG: &str = "soryn.suspended";
+
+/// Stable tag a script sees when the bridge denies a capability: the
+/// error message is `plugin.denied: <capability>`.
+pub const DENIED_ERROR_TAG: &str = "plugin.denied";
+
+/// Why a plugin was suspended. Each reason is a distinct, machine-readable
+/// quota class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SuspensionReason {
+    /// Rhai operation budget exhausted (`set_max_operations`).
+    OperationBudget,
+    /// Wall-clock budget exhausted (the `on_progress` check and the
+    /// deadline re-check at every host-call entry).
+    WallClock,
+    /// Host-side call counter exceeded (`quota.host_calls`).
+    HostCallBudget,
+    /// The queued-command record for this run exceeded its bound.
+    CommandQueue,
+    /// More timers scheduled than the quota allows.
+    TimerBudget,
+    /// More event subscriptions than the quota allows.
+    SubscriptionBudget,
+    /// Call-depth limit (`set_max_call_levels`) — suspended rather than
+    /// surfaced as a plain script error so runaway recursion is a quota
+    /// outcome, not a crash-shaped one.
+    CallLevels,
+}
+
+impl SuspensionReason {
+    /// Stable machine-readable kind, used in the plan strip and tests.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            SuspensionReason::OperationBudget => "quota.operations",
+            SuspensionReason::WallClock => "quota.wall_clock",
+            SuspensionReason::HostCallBudget => "quota.host_calls",
+            SuspensionReason::CommandQueue => "quota.queue",
+            SuspensionReason::TimerBudget => "quota.timers",
+            SuspensionReason::SubscriptionBudget => "quota.subscriptions",
+            SuspensionReason::CallLevels => "quota.call_levels",
+        }
+    }
+
+    /// The tag thrown into the script for this reason; recovered by
+    /// [`SuspensionReason::from_tag`].
+    pub fn tag(&self) -> String {
+        format!("{}:{}", SUSPENDED_TAG, self.kind())
+    }
+
+    /// Recover the reason from a tag thrown into a script.
+    pub fn from_tag(tag: &str) -> Option<SuspensionReason> {
+        let reason = tag.strip_prefix(&format!("{SUSPENDED_TAG}:"))?;
+        match reason {
+            "quota.operations" => Some(SuspensionReason::OperationBudget),
+            "quota.wall_clock" => Some(SuspensionReason::WallClock),
+            "quota.host_calls" => Some(SuspensionReason::HostCallBudget),
+            "quota.queue" => Some(SuspensionReason::CommandQueue),
+            "quota.timers" => Some(SuspensionReason::TimerBudget),
+            "quota.subscriptions" => Some(SuspensionReason::SubscriptionBudget),
+            "quota.call_levels" => Some(SuspensionReason::CallLevels),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SuspensionReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.kind())
+    }
+}
+
+/// A structured suspension: the plugin stopped consuming quota and will
+/// not run again until the host reinstates it. Recorded, never panicked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suspension {
+    /// Plugin name from the manifest.
+    pub plugin: String,
+    /// Which quota was breached.
+    pub reason: SuspensionReason,
+}
+
+impl Suspension {
+    pub fn kind(&self) -> &'static str {
+        self.reason.kind()
+    }
+}
+
+impl std::fmt::Display for Suspension {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "plugin '{}' suspended: {}", self.plugin, self.reason)
+    }
+}
+
+/// Why a bridge rejected an invocation. Typed end to end — Rhai errors
+/// can carry structure, so no string-tag workaround is needed on the
+/// Rust side (the script side sees the [`DENIED_ERROR_TAG`] message).
+#[derive(Debug, thiserror::Error)]
+pub enum PluginBridgeError {
+    /// The permission gate denied this capability for the plugin.
+    #[error("capability not granted: {capability}")]
+    Denied { capability: String },
+    /// The capability was granted but the host call failed.
+    #[error("capability {capability} action {action:?} failed: {message}")]
+    Failed {
+        capability: String,
+        action: String,
+        message: String,
+    },
+    /// The action is not part of the capability's host API.
+    #[error("unknown action {action:?} on capability {capability}")]
+    UnknownAction { capability: String, action: String },
+}
+
+impl PluginBridgeError {
+    /// Stable machine-readable kind for the invocation record.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            PluginBridgeError::Denied { .. } => "denied",
+            PluginBridgeError::Failed { .. } => "failed",
+            PluginBridgeError::UnknownAction { .. } => "unknown_action",
+        }
+    }
+}
+
+/// Render a [`PluginBridgeError`] as the error message a script matches
+/// against (`plugin.denied: <capability>` for denials).
+pub fn bridge_error_to_rhai_string(err: &PluginBridgeError) -> String {
+    match err {
+        PluginBridgeError::Denied { capability } => {
+            format!("{DENIED_ERROR_TAG}: {capability}")
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Errors raised while loading, running, or supervising a plugin.
+///
+/// Every variant maps to a distinct, user-visible condition in the
+/// plan/execute/result strip; none is silently swallowed.
+#[derive(Debug, thiserror::Error)]
+pub enum PluginError {
+    /// The manifest is missing, malformed, or fails validation.
+    #[error("plugin manifest rejected: {0}")]
+    Manifest(String),
+    /// The plugin script failed to compile.
+    #[error("plugin script failed to compile: {0}")]
+    Compile(String),
+    /// The script ran and raised an error (including typed denials
+    /// surfaced to the script side).
+    #[error("plugin script error: {0}")]
+    Script(String),
+    /// A quota was breached and the plugin was suspended.
+    #[error("{0}")]
+    Suspended(Suspension),
+    /// The helper process supervising an untrusted run failed to spawn,
+    /// died mid-run, or lost its channel — a D3 supervision failure.
+    /// Distinct from `Script`/`Suspended`: the plugin's code may be fine;
+    /// the *execution environment* is what failed. The host restarts the
+    /// helper and the caller may retry, never silently.
+    #[error("plugin helper process failed: {0}")]
+    Helper(String),
+}
+
+impl PluginError {
+    /// Stable machine-readable kind, used by the shell's plan strip and
+    /// by the registry integration when mapping to `CapabilityFailed`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            PluginError::Manifest(_) => "manifest",
+            PluginError::Compile(_) => "compile",
+            PluginError::Script(_) => "script",
+            PluginError::Suspended(_) => "suspended",
+            PluginError::Helper(_) => "helper",
+        }
+    }
+
+    /// The suspension, if this error is one.
+    pub fn suspension(&self) -> Option<&Suspension> {
+        match self {
+            PluginError::Suspended(suspension) => Some(suspension),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suspension_reason_tags_round_trip() {
+        for reason in [
+            SuspensionReason::OperationBudget,
+            SuspensionReason::WallClock,
+            SuspensionReason::HostCallBudget,
+            SuspensionReason::CommandQueue,
+            SuspensionReason::TimerBudget,
+            SuspensionReason::SubscriptionBudget,
+            SuspensionReason::CallLevels,
+        ] {
+            let tag = reason.tag();
+            assert!(tag.starts_with(SUSPENDED_TAG));
+            assert_eq!(SuspensionReason::from_tag(&tag), Some(reason.clone()));
+            assert_eq!(reason.kind(), reason.to_string());
+        }
+        assert_eq!(SuspensionReason::from_tag("soryn.suspended:nope"), None);
+        assert_eq!(SuspensionReason::from_tag("unrelated"), None);
+    }
+
+    #[test]
+    fn error_kinds_are_stable() {
+        let suspension = Suspension {
+            plugin: "demo".into(),
+            reason: SuspensionReason::OperationBudget,
+        };
+        assert_eq!(PluginError::Suspended(suspension).kind(), "suspended");
+        assert_eq!(PluginError::Manifest("bad".into()).kind(), "manifest");
+        assert_eq!(PluginError::Compile("bad".into()).kind(), "compile");
+        assert_eq!(PluginError::Script("boom".into()).kind(), "script");
+    }
+
+    #[test]
+    fn denied_bridge_error_carries_the_typed_tag() {
+        let err = PluginBridgeError::Denied {
+            capability: "fs".into(),
+        };
+        assert_eq!(bridge_error_to_rhai_string(&err), "plugin.denied: fs");
+        assert_eq!(err.kind(), "denied");
+
+        let err = PluginBridgeError::Failed {
+            capability: "fs".into(),
+            action: "read".into(),
+            message: "disk full".into(),
+        };
+        assert!(bridge_error_to_rhai_string(&err).contains("disk full"));
+        assert!(!bridge_error_to_rhai_string(&err).starts_with(DENIED_ERROR_TAG));
+    }
+}

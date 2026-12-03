@@ -1,0 +1,35 @@
+[package]
+name = "soryn-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+# Compile the hand-written NASM kernels via direct `nasm` invocation.
+# Pure-Rust scalar fallbacks are always built; this feature only adds the
+# SIMD objects. CI enables it where NASM is installed.
+simd-nasm = []
+
+[dependencies]
+# Kernel capabilities register through soryn-core's registry (owning-crate
+# registration, stage-1 spec) and consume ring payloads through soryn-ipc.
+soryn-core = { path = "../soryn-core" }
+soryn-ipc = { path = "../soryn-ipc" }
+serde_json.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]
+# Fuzz corpus for the three-layer differential harness.
+proptest = "1"
+tokio.workspace = true
+
+[[bench]]
+name = "wall_clock"
+harness = false
+
+[[bench]]
+name = "copy_path"
+harness = false

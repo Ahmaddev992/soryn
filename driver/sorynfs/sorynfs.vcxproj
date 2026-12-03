@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  sorynfs.vcxproj — SORYN minifilter (stage-3 D5), WDK msbuild project.
+
+  Constraints the CI job enforces:
+   - PlatformToolset WindowsKernelModeDriver10.0 (the kernel-mode
+     toolset; /kernel compile flags and no CRT linkage come with it)
+   - SignMode Off in CI — test-signing happens on the owner's VM, not
+     in CI; no signing claims are made
+   - TreatWarningAsError — warnings-as-errors for the driver project
+   - The driver is a separate artifact: never linked into, or against,
+     any cargo-produced object (the stage-1 mixed-ABI assert in
+     soryn.yml stays meaningful)
+
+  Consumes the shared port-protocol contract by reference
+  (../include/soryn_port_protocol.h, the pinned D4/D5 header).
+-->
+<Project DefaultTargets="Build" ToolsVersion="12.0"
+         xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{5d3c7a2e-8b41-4f6a-9c7d-1e2a3b4c5d6f}</ProjectGuid>
+    <RootNamespace>sorynfs</RootNamespace>
+    <ProjectName>sorynfs</ProjectName>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>Driver</ConfigurationType>
+    <!-- A plain minifilter is a WDM driver: DriverType=KMDF would pull
+         WDF entry-point requirements the driver does not satisfy
+         (Microsoft's own minifilter samples use WDM). -->
+    <DriverType>WDM</DriverType>
+    <TargetVersion>Windows10</TargetVersion>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <DriverTargetPlatform>Universal</DriverTargetPlatform>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <SignMode>Off</SignMode>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>WDM</DriverType>
+    <TargetVersion>Windows10</TargetVersion>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <DriverTargetPlatform>Universal</DriverTargetPlatform>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <SignMode>Off</SignMode>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+
+  <PropertyGroup>
+    <IncludePath>$(ProjectDir)..\include;$(IncludePath)</IncludePath>
+    <!-- Deterministic output dirs: the CI job uploads from here, and
+         there is no solution file, so nothing depends on $(SolutionDir). -->
+    <OutDir>$(ProjectDir)build\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)build\obj\$(Configuration)\</IntDir>
+  </PropertyGroup>
+
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WppEnabled>false</WppEnabled>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <WarningLevel>Level4</WarningLevel>
+      <PreprocessorDefinitions>POOL_NX_OPTED_IN=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+
+  <ItemGroup>
+    <ClCompile Include="sorynfs.c" />
+    <ClCompile Include="sorynfs_queue.c" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Inf Include="sorynfs.inf" />
+  </ItemGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>
