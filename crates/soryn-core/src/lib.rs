@@ -9,6 +9,7 @@
 pub mod capability;
 pub mod engine;
 pub mod error;
+pub mod license;
 pub mod permission;
 pub mod planner;
 pub mod registry;
@@ -18,6 +19,10 @@ pub use capability::{
 };
 pub use engine::{ExecutionRecord, ExecutionReport, Executor, RunStatus, StepOutcome};
 pub use error::{CoreError, CoreResult};
+pub use license::{
+    FreeReason, LicenseError, LicenseFile, LicensePayload, LicenseState, LicenseTier,
+    LicenseValidator,
+};
 pub use permission::{PendingGrant, PermissionStore, Principal, Scope};
 pub use planner::{FallbackPlanner, Intent, Plan, PlanStep, Planner};
 pub use registry::{grant_scope, CapabilityRegistry};
