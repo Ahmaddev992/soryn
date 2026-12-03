@@ -1,0 +1,29 @@
+[package]
+name = "soryn-fsevents"
+description = "SORYN file-event capabilities: watch rules, event query, and the delivery pump over pluggable FileEventSource backends (driver/broker, user-mode watcher, unavailable stub)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+soryn-core = { path = "../soryn-core" }
+pollster = { workspace = true }
+serde = { workspace = true }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# USN change journal + ReadDirectoryChangesW for the user-mode fallback
+# watcher (D3). Compile-tested on the CI windows matrix; the unix build
+# never touches this dependency.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Ioctl",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }

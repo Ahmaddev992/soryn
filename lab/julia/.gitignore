@@ -1,0 +1,4 @@
+# Julia spike build artifacts and environments
+sysimage/
+sysimage_env/
+**/*.ji

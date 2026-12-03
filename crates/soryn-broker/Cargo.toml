@@ -1,0 +1,31 @@
+[package]
+name = "soryn-broker"
+description = "SORYN user-mode broker: persistent supervised sidecar holding the minifilter's filter-port connection, bridging file events to the app over soryn.broker.v1 (stage-3 D4)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+soryn-core = { path = "../soryn-core" }
+soryn-fsevents = { path = "../soryn-fsevents" }
+soryn-ipc = { path = "../soryn-ipc" }
+soryn-lab = { path = "../soryn-lab" }
+soryn-plugins = { path = "../soryn-plugins" }
+prost = "0.14"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-std", "io-util", "sync", "time", "rt", "macros"] }
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Filter-port client (FilterConnectCommunicationPort / FilterGetMessage /
+# FilterSendMessage, fltuser). Compile-tested on the CI windows msvc leg;
+# runtime behavior is verified on the owner's Windows VM (owner-gated).
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Storage_InstallableFileSystems",
+] }
+
+[[bin]]
+name = "soryn-broker"
+path = "src/bin/soryn-broker.rs"

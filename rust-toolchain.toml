@@ -1,0 +1,5 @@
+# Toolchain pin for SORYN (soryn/ workspace).
+# Reproducibility contract, stage 1: all CI jobs and local builds use the
+# same stable release. rustup reads this file automatically.
+[toolchain]
+channel = "1.90.0"

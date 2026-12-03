@@ -1,0 +1,41 @@
+// SORYN shared-memory search payloads — stage 1 (schema id 2, see
+// crates/soryn-ipc/src/shm/layout.rs `schema_id::SEARCH`).
+//
+// The search stream speaks request/response pairs through one ring per
+// direction. FlatBuffers keeps reads zero-copy: the consumer resolves
+// fields directly out of the ring bytes it already mapped.
+//
+// Versioning: fields are append-only. Never renumber, repurpose, or
+// remove an existing field; new payloads get a new schema id.
+
+namespace soryn.search;
+
+/// One search request from the UI shell to the search kernel.
+table SearchRequest {
+  /// Request id echoed in the matching response.
+  request_id:ulong;
+  /// Maximum hits the requester wants back.
+  limit:uint = 20;
+  /// The raw query text (BM25 lexical; hybrid fuses later stages).
+  query:string (required);
+}
+
+/// One search response: the fused hit list for a request.
+table SearchResponse {
+  /// The request this answers.
+  request_id:ulong;
+  /// Lexical hits in rank order (best first).
+  hits:[Hit] (required);
+  /// True when the hit list was truncated to `limit`.
+  truncated:bool = false;
+}
+
+/// A single hit: which document matched and how strongly.
+table Hit {
+  /// Stable document identifier from the index.
+  doc_id:string (required);
+  /// BM25 relevance score.
+  score:float;
+}
+
+root_type SearchResponse;

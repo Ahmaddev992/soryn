@@ -1,0 +1,234 @@
+name: soryn
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  soryn:
+    name: fmt + clippy + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Toolchain must match rust-toolchain.toml: the pin is honored
+      # by cargo from the checkout, so rustfmt/clippy must be installed for
+      # the pinned release, not for stable.
+      - name: Install Rust toolchain (pinned)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --workspace -- -D warnings
+
+      - name: Build
+        run: cargo build --workspace
+
+      - name: Test
+        run: cargo test --workspace
+
+  soryn-windows:
+    name: windows ${{ matrix.family }} — NASM + ABI family
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [msvc, mingw]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          targets: ${{ matrix.family == 'msvc' && 'x86_64-pc-windows-msvc' || 'x86_64-pc-windows-gnu' }}
+
+      - name: Set up MSYS2 (UCRT64 — NASM + MinGW GCC)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            nasm
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
+
+      # Kernel skeleton assembles in the target's object format, proving the
+      # NASM toolchain end-to-end on both ABI families.
+      - name: Assemble NASM kernels (win64 COFF, UCRT64 nasm)
+        run: |
+          set -euo pipefail
+          nasm -f win64 -I native/include/ \
+            native/kernels/hash/fnv1a64_avx2.asm -o fnv1a64_avx2.obj
+          nasm -f win64 -I native/include/ \
+            native/kernels/hash/abi_probe_win64.asm -o abi_probe.obj
+          file fnv1a64_avx2.obj abi_probe.obj
+
+      # The ABI probe is compiled per family; each object exports the same
+      # `soryn_abi_version_probe` symbol. Both family-tagged objects are
+      # built in every leg (same source, two provenance tags) so the
+      # mixed-link step below fails on the duplicate symbol it is meant to
+      # catch, never on a missing file. A binary must link exactly one
+      # family — a cross-family mix is the failure mode caught below.
+      - name: Compile ABI probe (both family tags)
+        run: |
+          set -euo pipefail
+          g++ -c -std=c++17 -I native/include/ \
+            native/kernels/hash/abi_probe.cpp -o abi_probe_msvc.obj
+          g++ -c -std=c++17 -I native/include/ \
+            native/kernels/hash/abi_probe.cpp -o abi_probe_mingw.obj
+
+      # Family link: one C++ probe object per binary, per family. Both
+      # matrix legs link with the same UCRT64 g++ so the families differ
+      # only in provenance (MSVC-toolchain vs. MinGW-toolchain object set).
+      - name: Link per ABI family (${{ matrix.family }})
+        run: |
+          set -euo pipefail
+          g++ -c -x c - <<'EOF' -o main_probe.obj
+          #include <stdio.h>
+          extern unsigned soryn_abi_version_probe(void);
+          int main(void) { printf("abi=%u\n", soryn_abi_version_probe()); return 0; }
+          EOF
+          g++ main_probe.obj abi_probe_${{ matrix.family }}.obj -o family_probe.exe
+          ./family_probe.exe
+
+      # Deliberately WRONG link: a cross-family mix (both families' probe
+      # objects in one binary, each exporting `soryn_abi_version_probe`)
+      # plus the NASM kernel object whose ABI contradicts the C++ one.
+      # The duplicate symbol makes the linker refuse the mix.
+      # continue-on-error records the failure; the next step asserts the
+      # mixed-object link demonstrably fired.
+      - name: Link mixed ABI families (expected to fail)
+        id: mixed_link
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          g++ main_probe.obj abi_probe_msvc.obj abi_probe_mingw.obj abi_probe.obj -o mixed_families.exe
+
+      - name: Assert the mixed-object link did fail
+        run: |
+          set -euo pipefail
+          echo "mixed link outcome: ${{ steps.mixed_link.outcome }}"
+          test "${{ steps.mixed_link.outcome }}" = "failure"
+
+      # Build the Rust side with the NASM feature (direct nasm invocation in
+      # build.rs) on each family's target: x86_64-pc-windows-msvc via the
+      # default MSVC host toolchain, x86_64-pc-windows-gnu via MinGW. The
+      # msys2 shell does not carry cargo's bin dir on PATH, so add it.
+      - name: cargo build soryn-native --features simd-nasm (${{ matrix.family }})
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin:$PATH"
+          cargo --version
+          if [ "${{ matrix.family }}" = "mingw" ]; then
+            cargo build -p soryn-native --features simd-nasm --target x86_64-pc-windows-gnu
+          else
+            cargo build -p soryn-native --features simd-nasm --target x86_64-pc-windows-msvc
+          fi
+
+      # Stage-2 D3 + stage-3 D3/D4: compile-test the helper-process sandbox
+      # path (restricted token, job object, protected DACL), the named-pipe
+      # transports, the fallback watcher's windows-rs paths (USN journal,
+      # ReadDirectoryChangesW hints, FRN probe), and the broker's Windows
+      # filter-port client. Runtime hardening cannot run on ubuntu CI (see
+      # the sandbox module doc); on the msvc leg the host target IS
+      # x86_64-pc-windows-msvc, so a plain check compiles the windows path
+      # natively. The ubuntu job stays Julia-free and model-free; this adds
+      # no downloads.
+      - name: cargo check helper sandbox + transport crates (msvc)
+        if: matrix.family == 'msvc'
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin:$PATH"
+          cargo check -p soryn-ipc -p soryn-lab -p soryn-plugins -p soryn-fsevents -p soryn-broker
+
+  # Stage-3 D5: compile-only WDK build of the C minifilter. Gated inside
+  # the job to driver/workflow changes so Rust-only PRs never pay for it
+  # (the workflow-level path filter only gates the soryn/** tree). The
+  # driver is a SEPARATE ARTIFACT: it is never linked into, or against,
+  # any cargo-produced object, so the mixed-ABI assert above stays
+  # meaningful. SignMode=Off — no signing in CI, no signing claims; load,
+  # Verifier, and HVCI are owner-VM gates.
+  soryn-wdk:
+    name: WDK minifilter compile
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: gate
+        name: Gate to driver/workflow changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            git fetch --no-tags origin "${{ github.base_ref }}"
+            changed="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" \
+              | grep -E '^(driver/|\.github/workflows/soryn\.yml)' || true)"
+          else
+            before="${{ github.event.before }}"
+            if [[ -z "$before" || "$before" == 0000000000000000000000000000000000000000 ]]; then
+              changed="driver/"   # new branch: validate the tree
+            else
+              changed="$(git diff --name-only "$before" HEAD \
+                | grep -E '^(driver/|\.github/workflows/soryn\.yml)' || true)"
+            fi
+          fi
+          if [[ -n "$changed" ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install pinned WDK + SDK NuGet packages (10.0.26100.6584)
+        if: steps.gate.outputs.build == 'true'
+        # NOTE: there is no microsoft/setup-wdk action (the referenced
+        # repository does not resolve), and the windows-2022 image's
+        # preinstalled WDK has been broken for this project's toolset
+        # (x86\InfVerif.dll missing from the image's WDK install). Pin
+        # the WDK the way microsoft/Windows-driver-samples does: a
+        # packages.config restored with nuget, with the version pinned
+        # to 10.0.26100.6584 (the WDK Microsoft recommends for VS 2022),
+        # and a driver/Directory.Build.props that imports the package's
+        # props so msbuild resolves the WindowsKernelModeDriver10.0
+        # toolset from the pinned install, not the image's.
+        run: nuget restore driver\packages.config -PackagesDirectory driver\packages
+
+      - name: Add MSBuild to PATH
+        if: steps.gate.outputs.build == 'true'
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build the minifilter (compile-only, unsigned)
+        if: steps.gate.outputs.build == 'true'
+        run: msbuild driver\sorynfs\sorynfs.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=WindowsKernelModeDriver10.0 /p:SignMode=Off /p:WindowsTargetPlatformVersion=10.0.26100.6584 /m
+
+      - name: Upload the driver artifact
+        if: steps.gate.outputs.build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sorynfs-sys
+          path: |
+            driver/sorynfs/build/Release/sorynfs.sys
+            driver/sorynfs/build/Release/sorynfs.inf
+          if-no-files-found: error

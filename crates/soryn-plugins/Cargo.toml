@@ -1,0 +1,47 @@
+[package]
+name = "soryn-plugins"
+description = "SORYN third-party plugin host: Rhai runtime, manifest-first capability grants, app.v1 facade, quotas, structured suspension"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+rhai = { version = "1.27", default-features = false, features = ["std", "no_module", "serde"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+soryn-core = { path = "../soryn-core" }
+soryn-ipc = { path = "../soryn-ipc" }
+soryn-lab = { path = "../soryn-lab" }
+thiserror.workspace = true
+toml = "0.8"
+tracing.workspace = true
+
+# Helper-process transport (D3): the host serves the supervisor contract;
+prost = "0.14"
+
+tonic = { version = "0.14", default-features = false, features = [
+    "transport",
+    "codegen",
+    "server",
+    "channel",
+    "router",
+] }
+tonic-prost = "0.14"
+tokio-stream = { version = "0.1", features = ["net"] }
+tokio = { workspace = true, features = ["net", "process", "sync", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+# Restricted-token / Job-Object / DACL hardening for the untrusted-plugin
+# helper process (D3). Compile-tested on the CI windows matrix; the unix
+# build never touches this dependency.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }

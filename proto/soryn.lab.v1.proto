@@ -1,0 +1,170 @@
+// SORYN lab service, version 1.
+//
+// The lab tier carries control-rate analytics calls (usage analytics,
+// anomaly detection, ranking — stage-2 deliverable D4). Bulk tensors and
+// arrays never flow here: they ride the shm rings behind the OpenChannel
+// grant with FlatBuffers schema ids >= 3, exactly like every other bulk
+// stream (one job per channel, spec "The Interop Layer").
+//
+// The lab service is served by a sidecar process (Julia in D4; Mojo as an
+// experimental backend). Lifecycle — spawn, health, shutdown, restart — is
+// owned by the soryn-lab host crate over grpc.health.v1 (see
+// crates/soryn-lab) plus this contract.
+//
+// Versioning: field numbers are never reused; breaking changes are a new
+// package (soryn.lab.v2), never a mutation of v1 (same rules as
+// soryn.control.v1).
+syntax = "proto3";
+
+package soryn.lab.v1;
+
+service Lab {
+  // Transport round-trip. Carries no analytics semantics: it exists so the
+  // sidecar transport (spawn, connect, health, typed errors) is verifiable
+  // end to end before any pipeline is built on it — stage-2 D1 acceptance.
+  //
+  // Pipeline calls (analytics, anomaly detection, ranking) append below as
+  // new rpcs; that is additive, never a mutation of Echo.
+  rpc Echo (EchoRequest) returns (EchoResponse);
+
+  // Usage analytics over a supplied event list (stage-2 D4). Events carry
+  // their own timestamps; the service reads no wall clock.
+  rpc UsageAnalytics (UsageAnalyticsRequest) returns (UsageAnalyticsResponse);
+
+  // Anomaly detection (stage-2 D4). The clock is injected from the request
+  // (`now_ms`) — determinism is specified against that field, never against
+  // a wall clock (fake-clock acceptance).
+  rpc DetectAnomalies (AnomalyRequest) returns (AnomalyResponse);
+
+  // Recency-weighted ranking (stage-2 D4). Clock injected via `now_ms`,
+  // same rule as DetectAnomalies.
+  rpc Rank (RankRequest) returns (RankResponse);
+}
+
+message EchoRequest {
+  string payload = 1;
+  // When set, the service must fail the call with this gRPC status code
+  // name (e.g. "INVALID_ARGUMENT"). Gives clients a stable probe for typed
+  // error mapping on every backend implementation, including the Julia
+  // spike server. Empty = normal echo.
+  optional string fail_with = 2;
+}
+
+message EchoResponse {
+  string payload = 1;
+  // Per-service monotonic call count, assigned by the serving side. Lets
+  // tests observe that distinct calls reached the sidecar.
+  uint64 sequence = 2;
+}
+
+// ---------------------------------------------------------------------------
+// D4 pipelines. Every timestamp the pipelines reason about arrives inside
+// the request; the service never consults a wall clock, so the same request
+// yields the same answer forever (fake-clock determinism, stage-2 D4).
+// ---------------------------------------------------------------------------
+
+// One usage event: what happened (`kind`) and when (`timestamp_ms`).
+message UsageEvent {
+  string kind = 1;
+  uint64 timestamp_ms = 2;
+}
+
+message UsageAnalyticsRequest {
+  repeated UsageEvent events = 1;
+  // Histogram bucket width in milliseconds. 0 = no histogram, counts only.
+  uint64 bucket_ms = 2;
+}
+
+// Count for one event kind. Responses sort these by `kind` in byte order —
+// a deterministic output shape every backend implementation must match.
+message KindCount {
+  string kind = 1;
+  uint64 count = 2;
+}
+
+// One histogram bucket, covering [start_ms, start_ms + bucket_ms). Only
+// non-empty buckets are reported, sorted by start_ms.
+message UsageBucket {
+  uint64 start_ms = 1;
+  uint64 count = 2;
+}
+
+message UsageAnalyticsResponse {
+  // Total events considered (equals sum(counts)).
+  uint64 total = 1;
+  // Per-kind counts, sorted by kind (byte order).
+  repeated KindCount counts = 2;
+  // Non-empty histogram buckets sorted by start_ms; empty when bucket_ms = 0.
+  repeated UsageBucket buckets = 3;
+}
+
+// One observation: a value sampled at a time.
+message AnomalySample {
+  double value = 1;
+  uint64 timestamp_ms = 2;
+}
+
+message AnomalyRequest {
+  repeated AnomalySample samples = 1;
+  // Injected clock: the detection anchor. Samples with
+  // timestamp_ms > now_ms are future observations and never enter the
+  // baseline (they cannot be anomalies relative to a window that ends now).
+  uint64 now_ms = 2;
+  // Baseline window (now_ms - window_ms, now_ms]. 0 = every sample at or
+  // before now_ms.
+  uint64 window_ms = 3;
+  // A baseline sample whose |z| >= min_z is an anomaly. Typical 3.0.
+  double min_z = 4;
+}
+
+message AnomalyHit {
+  // Position of the sample in the request list, so callers can point back.
+  uint32 index = 1;
+  double value = 2;
+  double z = 3;
+}
+
+message AnomalyResponse {
+  // Baseline mean.
+  double mean = 1;
+  // Baseline population standard deviation. 0 when the baseline is empty
+  // or every value is identical — in both cases there are no anomalies
+  // (division is never performed on a zero spread).
+  double stddev = 2;
+  // Baseline anomalies, sorted by index. Empty when the baseline is empty
+  // or stddev == 0.
+  repeated AnomalyHit anomalies = 3;
+}
+
+// One rankable item: an id, a relevance in [0, 1], and when it last changed.
+message RankItem {
+  string id = 1;
+  double relevance = 2;
+  uint64 updated_ms = 3;
+}
+
+message RankRequest {
+  repeated RankItem items = 1;
+  // Injected clock: recency is measured against this, never a wall clock.
+  uint64 now_ms = 2;
+  // Exponential recency half-life in milliseconds:
+  // score = relevance * 2^(-age / half_life_ms), age = max(0, now_ms -
+  // updated_ms) (an item updated in the future has age 0). 0 = no decay.
+  uint64 half_life_ms = 3;
+  // Maximum hits returned. 0 = all items.
+  uint32 limit = 4;
+}
+
+message RankedHit {
+  // 1-based position in the result order.
+  uint32 rank = 1;
+  string id = 2;
+  double score = 3;
+}
+
+message RankResponse {
+  // Sorted by score descending; equal scores break ties by id ascending
+  // (byte order), so the order is total and deterministic. Truncated to
+  // `limit` when limit > 0.
+  repeated RankedHit hits = 1;
+}

@@ -1,0 +1,77 @@
+//! SORYN desktop binary. GUI mode opens the iced shell; `--headless`
+//! drives the full session (backend, view-models, scene loop) with no
+//! display — the CI smoke-run target.
+
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use soryn_core::Principal;
+use soryn_ui::backend::core_bridge::{self, CoreBackend};
+use soryn_ui::shell::{self, ShellState};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--headless") {
+        return headless_main();
+    }
+    match gui_main() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("soryn-ui: {error}");
+            eprintln!("(no display? run `soryn-ui --headless` for the smoke run)");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn gui_main() -> iced::Result {
+    let backend = CoreBackend::new(
+        core_bridge::stage1_registry(Arc::new(soryn_ai::SearchService::new())),
+        Arc::new(soryn_core::FallbackPlanner),
+        Principal::new("soryn.shell"),
+    );
+    backend.grant_shell_scope();
+
+    let state = ShellState::new(Arc::new(backend), Principal::new("soryn.shell"));
+    let boot = state.boot_task();
+
+    iced::application("SORYN", shell::update, shell::view)
+        .theme(|_| soryn_ui::shell::theme())
+        .subscription(|_| shell::keyboard_subscription())
+        .run_with(move || (state, boot))
+}
+
+fn headless_main() -> ExitCode {
+    let session = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())
+        .and_then(|runtime| runtime.block_on(soryn_ui::headless::run_session(128, 6)));
+
+    match session {
+        Ok(summary) => {
+            println!("SORYN headless session — all local, no network");
+            println!("  catalog:      {}", summary.catalog.join(", "));
+            println!("  search hits:  {}", summary.search_hits);
+            println!("  chat sources: {}", summary.chat_citations);
+            println!(
+                "  plan strip:   {:?} ({} steps)",
+                summary.strip.status,
+                summary.strip.steps.len()
+            );
+            println!(
+                "  scene:        {} frames, rendered={}",
+                summary.scene_frames, summary.scene_frames_rendered
+            );
+            println!(
+                "  kernels:      dot_f32={:.4} (shm ring), chunk_hash64={:016x}, scan_tokens={} tokens",
+                summary.kernel_dot, summary.kernel_hash, summary.kernel_tokens
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("soryn-ui headless session failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -1,0 +1,86 @@
+// SORYN control plane, version 1.
+//
+// The gRPC tier owns lifecycle, capability negotiation, and the shared-memory
+// handshake (stage 1). It never carries bulk buffers — those belong to shm
+// once it exists, behind the OpenChannel grant.
+//
+// Versioning: field numbers are never reused; breaking changes are a new
+// package (soryn.control.v2), never a mutation of v1.
+syntax = "proto3";
+
+package soryn.control.v1;
+
+// Version exchange and channel lifecycle. The handshake precedes any channel
+// use: a peer that cannot agree on versions gets a structured refusal, not a
+// protocol error.
+service ChannelManager {
+  // Exchange ABI/protocol versions before anything else.
+  rpc Handshake (HandshakeRequest) returns (HandshakeResponse);
+
+  // Request a channel grant. The response carries everything a client needs
+  // to open the channel (mapping name, geometry, schema id, token) — shared
+  // memory itself is stage 1; the grant shape is fixed now so the contract
+  // does not change when it lands.
+  rpc OpenChannel (OpenChannelRequest) returns (OpenChannelResponse);
+
+  // Release a channel grant.
+  rpc CloseChannel (CloseChannelRequest) returns (CloseChannelResponse);
+
+  // Advertise what this peer can do.
+  rpc GetCapabilities (GetCapabilitiesRequest) returns (GetCapabilitiesResponse);
+}
+
+// A single request/response call over an open channel. Kept on the control
+// plane for stage 0 (control-rate traffic only); bulk data never flows here.
+service Rpc {
+  rpc Call (CallRequest) returns (CallResponse);
+}
+
+message HandshakeRequest {
+  uint32 abi_version = 1; // SORYN_ABI_V1 = 1
+  uint32 proto_version = 2; // package version, soryn.control.v1 = 1
+  string client_name = 3;
+}
+
+message HandshakeResponse {
+  uint32 abi_version = 1;
+  uint32 proto_version = 2;
+  string server_name = 3;
+}
+
+message OpenChannelRequest {
+  string client_name = 1; // handshaken peer this grant belongs to
+  string name = 2; // requested stream, e.g. "index.embeddings"
+  uint64 min_capacity = 3;
+  uint32 schema_version = 4;
+}
+
+message OpenChannelResponse {
+  string mapping_name = 1; // CreateFileMappingW name once shm exists (stage 1)
+  uint64 mapping_size = 2;
+  uint32 slot_size = 3;
+  uint32 ring_layout_version = 4;
+  bytes channel_token = 5; // verified by the reader
+}
+
+message CloseChannelRequest {
+  string name = 1;
+  bytes channel_token = 2;
+}
+
+message CloseChannelResponse {}
+
+message GetCapabilitiesRequest {}
+
+message GetCapabilitiesResponse {
+  uint64 capabilities = 1; // bitmask from the capability registry
+}
+
+message CallRequest {
+  string channel = 1;
+  bytes payload = 2; // control-rate payloads only; bulk data is stage-1 shm
+}
+
+message CallResponse {
+  bytes payload = 1;
+}

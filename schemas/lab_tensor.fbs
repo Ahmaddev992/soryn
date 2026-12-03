@@ -1,0 +1,42 @@
+// SORYN shared-memory lab payloads — stage 2 D4 (schema id 3, see
+// crates/soryn-ipc/src/shm/layout.rs `schema_id::LAB_TENSOR`).
+//
+// The lab tier moves bulk tensors and arrays through the shm rings behind
+// the OpenChannel grant — never through `soryn.lab.v1` gRPC, whose job is
+// control-rate calls only (one job per channel, spec "The Interop Layer").
+// FlatBuffers keeps reads zero-copy: the consumer (Julia sidecar via ccall,
+// or the Rust host) resolves fields directly out of the ring bytes it
+// already mapped.
+//
+// Versioning: fields are append-only. Never renumber, repurpose, or
+// remove an existing field; new payloads get a new schema id.
+
+namespace soryn.lab;
+
+/// Element type of the tensor payload. Kept as an explicit byte tag so a
+/// reader that does not know a newly added dtype can skip the record
+/// instead of misreading it.
+enum DType : byte {
+  /// 32-bit IEEE-754 float, little-endian.
+  F32 = 0,
+  /// 64-bit IEEE-754 float, little-endian.
+  F64 = 1,
+  /// Unsigned 32-bit integer, little-endian.
+  U32 = 2,
+}
+
+/// One bulk tensor batch published onto a lab ring. Shape is row-major
+/// (C order); the data vector length must equal the product of `shape`
+/// entries — the producer's contract, checked by the publisher before
+/// publish, never repaired by the consumer.
+table TensorBatch {
+  /// Logical stream name the batch belongs to (e.g. "lab.embeddings"),
+  /// matching the OpenChannel grant it was published under.
+  stream:string (required);
+  /// Row-major dimensions, one entry per axis.
+  shape:[uint] (required);
+  /// Element type of `data`.
+  dtype:DType = F32;
+  /// Flat row-major payload, byte length = element_count * dtype width.
+  data:[ubyte] (required);
+}

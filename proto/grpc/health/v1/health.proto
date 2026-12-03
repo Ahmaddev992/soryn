@@ -1,0 +1,41 @@
+// gRPC health checking protocol, version 1 — vendored verbatim from the
+// canonical grpc/grpc source (proto/grpc/health/v1/health.proto) so the
+// committed codegen is reproducible without network access.
+//
+// SORYN lab sidecars implement Check (and Watch, per the canonical
+// contract); the soryn-lab host treats SERVING as the only ready signal —
+// NOT_SERVING/UNKNOWN before sidecar init is expected, not an error.
+//
+// Regeneration goes through the same tonic-prost-build pass as
+// soryn.lab.v1.proto; see crates/soryn-ipc/src/labpb/mod.rs.
+syntax = "proto3";
+
+package grpc.health.v1;
+
+option csharp_namespace = "Grpc.Health.V1";
+option go_package = "google.golang.org/grpc/health/grpc_health_v1";
+option java_multiple_files = true;
+option java_outer_classname = "HealthProto";
+option java_package = "io.grpc.health.v1";
+
+message HealthCheckRequest {
+  string service = 1;
+}
+
+message HealthCheckResponse {
+  enum ServingStatus {
+    UNKNOWN = 0;
+    SERVING = 1;
+    NOT_SERVING = 2;
+    SERVICE_UNKNOWN = 3;  // Used only by the Watch method.
+  }
+  ServingStatus status = 1;
+}
+
+service Health {
+  // Check gets the health of the specified service.
+  rpc Check(HealthCheckRequest) returns (HealthCheckResponse);
+
+  // Watch performs a streaming health-check.
+  rpc Watch(HealthCheckRequest) returns (stream HealthCheckResponse);
+}

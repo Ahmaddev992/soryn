@@ -1,0 +1,391 @@
+//! In-process [`ShellBackend`] over soryn-core: the stage-1 transport.
+//!
+//! Search and chat are capability invocations (`search.query`,
+//! `chat.respond`). Since D4 the capabilities come from their owning
+//! crates — soryn-ai registers the real hybrid search, soryn-native the
+//! kernel capabilities — and this bridge only assembles the registry
+//! ([`stage1_registry`]); `chat.respond` stays a flagged stub. Intents
+//! run the full executor loop so the plan/execute/result strip shows
+//! exactly what core did, permissions included.
+
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use soryn_core::{CoreError, Intent, Planner, Principal};
+
+use super::{
+    parse_chat_response, parse_search_response, BackendError, BackendFuture, ChatResponse,
+    SearchResponse, ShellBackend,
+};
+
+/// The scope a capability must require for the shell principal to invoke
+/// it, and the one the shell's own session is granted at startup.
+pub const SHELL_SCOPE: &str = "shell.ui";
+
+/// Registry capability names the shell drives. `search.query` is owned by
+/// soryn-ai (single source of truth); `chat.respond` is still the shell's
+/// flagged stage-0 stub.
+pub const SEARCH_CAPABILITY: &str = soryn_ai::SEARCH_CAPABILITY;
+pub const CHAT_CAPABILITY: &str = "chat.respond";
+
+/// In-process backend: everything through soryn-core's published API.
+pub struct CoreBackend {
+    registry: Arc<soryn_core::CapabilityRegistry>,
+    executor: Arc<soryn_core::Executor>,
+    principal: Principal,
+}
+
+impl CoreBackend {
+    /// Build on top of an existing registry; the planner is swappable so
+    /// the local LLM planner slots in without shell changes.
+    pub fn new(
+        registry: Arc<soryn_core::CapabilityRegistry>,
+        planner: Arc<dyn Planner>,
+        principal: Principal,
+    ) -> Self {
+        let executor = Arc::new(soryn_core::Executor::new(Arc::clone(&registry), planner));
+        Self {
+            registry,
+            executor,
+            principal,
+        }
+    }
+
+    /// The principal this shell acts as.
+    pub fn principal(&self) -> &Principal {
+        &self.principal
+    }
+
+    /// Grant the shell session its scope — the user-approval shortcut for
+    /// the shell's own built-ins; plugins and automations get theirs
+    /// through the approval flow instead.
+    pub fn grant_shell_scope(&self) {
+        soryn_core::grant_scope(
+            &self.registry,
+            self.principal.clone(),
+            soryn_core::Scope::new(SHELL_SCOPE),
+        );
+    }
+
+    /// Submit an intent whose payload carries the plan's capability
+    /// inputs — the planner hands `intent.payload` to each planned step
+    /// (stage-1 kernels receive ring names and byte payloads this way).
+    pub fn submit_intent_with_payload(
+        &self,
+        text: String,
+        payload: Value,
+        principal: Principal,
+    ) -> BackendFuture<soryn_core::ExecutionReport> {
+        let executor = Arc::clone(&self.executor);
+        Box::pin(async move {
+            let intent = Intent::new(text).with_payload(payload);
+            executor
+                .execute(&intent, &principal)
+                .await
+                .map_err(Self::map_core_error)
+        })
+    }
+
+    fn map_core_error(error: CoreError) -> BackendError {
+        match error {
+            CoreError::UnknownIntent => BackendError::UnknownIntent,
+            CoreError::PermissionDenied { scope, .. } => BackendError::PermissionDenied {
+                missing_scope: scope.to_string(),
+            },
+            CoreError::CapabilityFailed {
+                capability,
+                message,
+            } => BackendError::CapabilityFailed {
+                capability,
+                message,
+            },
+            CoreError::UnknownCapability { name } => BackendError::CapabilityMissing { name },
+            other => BackendError::Unavailable {
+                reason: other.to_string(),
+            },
+        }
+    }
+
+    fn invoke_capability(&self, name: &'static str, input: Value) -> BackendFuture<Value> {
+        let registry = Arc::clone(&self.registry);
+        let principal = self.principal.clone();
+        Box::pin(async move {
+            registry
+                .invoke(name, &principal, input)
+                .await
+                .map_err(Self::map_core_error)
+        })
+    }
+}
+
+impl ShellBackend for CoreBackend {
+    fn search(&self, query: String) -> BackendFuture<SearchResponse> {
+        let invocation = self.invoke_capability(SEARCH_CAPABILITY, json!({ "query": query }));
+        Box::pin(async move {
+            let payload = invocation.await?;
+            let echoed_query = payload["query"].as_str().unwrap_or_default().to_string();
+            parse_search_response(&echoed_query, payload)
+        })
+    }
+
+    fn chat(&self, message: String) -> BackendFuture<ChatResponse> {
+        let invocation = self.invoke_capability(CHAT_CAPABILITY, json!({ "message": message }));
+        Box::pin(async move {
+            let payload = invocation.await?;
+            parse_chat_response(payload)
+        })
+    }
+
+    fn submit_intent(
+        &self,
+        text: String,
+        principal: Principal,
+    ) -> BackendFuture<soryn_core::ExecutionReport> {
+        // Everything the future touches is owned: clone the executor
+        // handle, own the intent and principal inside the block.
+        let executor = Arc::clone(&self.executor);
+        Box::pin(async move {
+            let intent = Intent::new(text);
+            executor
+                .execute(&intent, &principal)
+                .await
+                .map_err(Self::map_core_error)
+        })
+    }
+
+    fn catalog(&self) -> BackendFuture<Vec<soryn_core::CapabilityMetadata>> {
+        let registry = Arc::clone(&self.registry);
+        Box::pin(async move { Ok(registry.list().await) })
+    }
+}
+
+/// Stage-1 registry: the owning crates' capabilities assembled for the
+/// shell. `search.query` is soryn-ai's real hybrid search (registered by
+/// soryn-ai — the stage-0 UI stub is gone); the kernel capabilities are
+/// registered by soryn-native. `chat.respond` remains a stage-0 stub,
+/// flagged: the real chat is model-gated, out of scope for stage 1.
+pub fn stage1_registry(
+    search_service: Arc<soryn_ai::SearchService>,
+) -> Arc<soryn_core::CapabilityRegistry> {
+    let registry = Arc::new(soryn_core::CapabilityRegistry::new());
+    let shell = soryn_core::Scope::new(SHELL_SCOPE);
+
+    // Owning-crate registrations (stage-1 locked decision): the UI bridge
+    // only assembles, it never defines another crate's capabilities.
+    soryn_ai::register_search_capability(&registry, search_service, shell)
+        .expect("search.query must register");
+    soryn_native::register_kernel_capabilities(&registry)
+        .expect("kernel capabilities must register");
+
+    // Stage-2 model-backed capabilities (D5): transcription and vision
+    // follow the same owning-crate registration pattern. Without a
+    // configured model directory they register behind the unavailable
+    // stub — the catalog is identical either way (degradation is the
+    // design); each capability requires its own scope, granted through
+    // the approval flow like the kernel scopes.
+    soryn_ai::register_transcribe_capability(
+        &registry,
+        soryn_ai::transcription_backend_from_env(),
+        soryn_core::Scope::new(soryn_ai::TRANSCRIBE_CAPABILITY),
+    )
+    .expect("transcribe.audio must register");
+    soryn_ai::register_vision_embed_capability(
+        &registry,
+        soryn_ai::vision_embedding_backend_from_env(),
+        soryn_core::Scope::new(soryn_ai::VISION_EMBED_CAPABILITY),
+    )
+    .expect("vision.embed_image must register");
+    soryn_ai::register_vision_ocr_capability(
+        &registry,
+        soryn_ai::ocr_backend_from_env(),
+        soryn_core::Scope::new(soryn_ai::VISION_OCR_CAPABILITY),
+    )
+    .expect("vision.extract_text must register");
+
+    // Stage-2 lab capabilities (D4/D6): the three analytics pipelines are
+    // plannable shell work, each gated by its own `lab.*` scope granted
+    // through the approval flow. Without a configured sidecar
+    // (`SORYN_LAB_ENDPOINT`) they register behind the unavailable stub —
+    // the catalog is identical either way; a call degrades into a typed
+    // `lab.unavailable:` failure, never a panic (degradation is the
+    // design).
+    soryn_lab::register_lab_capabilities(&registry, soryn_lab::lab_backend_from_env())
+        .expect("lab capabilities must register");
+
+    // Stage-3 fs-event capabilities (D1): watch rules, event query, and
+    // the delivery pump, behind the env-selected source
+    // (`SORYN_FS_SOURCE`; the unavailable stub when nothing is configured
+    // — the catalog is identical either way). The pump only delivers when
+    // a real source is configured; spawning is best-effort at assembly
+    // time (no runtime here means no events can flow yet — the pump crate
+    // records the gap; a runtime host owns delivery).
+    let fs_events = soryn_fsevents::register_fs_event_capabilities(
+        &registry,
+        soryn_fsevents::fs_event_source_from_env(),
+    )
+    .expect("fs event capabilities must register");
+    fs_events.spawn_pump(Arc::clone(&registry));
+
+    // Flagged stub, unchanged from stage 0 except its description.
+    let chat = soryn_core::RegisteredCapability::new(
+        soryn_core::CapabilityMetadata::new(
+            CHAT_CAPABILITY,
+            "0.1.0",
+            "Local chat with cited answers (STAGE-0 STUB — real chat is model-gated, out of scope for stage 1)",
+        )
+        .requiring(soryn_core::Scope::new(SHELL_SCOPE)),
+        |input: Value| async move {
+            let message = input["message"].as_str().unwrap_or_default().to_string();
+            Ok(json!({
+                "reply": format!(
+                    "Stage-0 stub answer to: {message}. The local model backends land with soryn-ai."
+                ),
+                "citations": ["~/scans/invoice-0012.pdf"]
+            }))
+        },
+    );
+
+    pollster::block_on(registry.register(chat)).expect("chat stub must register");
+    registry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soryn_core::{CapabilityRegistry, FallbackPlanner, Principal, RegisteredCapability, Scope};
+
+    /// A corpus-backed search service, so the tests exercise the real
+    /// soryn-ai capability rather than an empty index.
+    fn corpus_service() -> Arc<soryn_ai::SearchService> {
+        let service = Arc::new(soryn_ai::SearchService::new());
+        service.add_document(
+            "~/scans/invoice-2024-002.pdf",
+            "Invoice 2024-002 from Globex, total due 900",
+        );
+        service.add_document(
+            "~/scans/invoice-2024-001.pdf",
+            "Invoice 2024-001 from Acme Corp, total due 1500",
+        );
+        service
+    }
+
+    fn backend() -> CoreBackend {
+        let registry = stage1_registry(corpus_service());
+        let backend = CoreBackend::new(
+            Arc::clone(&registry),
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+        );
+        backend.grant_shell_scope();
+        backend
+    }
+
+    #[test]
+    fn search_resolves_through_soryn_ai() {
+        let backend = backend();
+        let response = pollster::block_on(backend.search("globex".to_string())).unwrap();
+        assert_eq!(response.query, "globex");
+        // Only the Globex invoice contains the term; BM25 is lexical,
+        // no stemming.
+        assert_eq!(response.hits.len(), 1);
+        assert_eq!(response.hits[0].path, "~/scans/invoice-2024-002.pdf");
+    }
+
+    #[test]
+    fn kernel_capabilities_are_in_the_shell_catalog() {
+        let backend = backend();
+        let catalog = pollster::block_on(backend.catalog()).unwrap();
+        let names: Vec<&str> = catalog.iter().map(|c| c.name.as_str()).collect();
+        for kernel in [
+            soryn_native::SCAN_TOKENS_CAPABILITY,
+            soryn_native::DOT_F32_CAPABILITY,
+            soryn_native::CHUNK_HASH_CAPABILITY,
+        ] {
+            assert!(names.contains(&kernel), "{kernel} missing from catalog");
+        }
+    }
+
+    #[test]
+    fn chat_returns_cited_reply() {
+        let backend = backend();
+        let response = pollster::block_on(backend.chat("summarize scans".to_string())).unwrap();
+        assert!(!response.reply.is_empty());
+        assert!(!response.citations.is_empty());
+    }
+
+    #[test]
+    fn search_denied_without_scope() {
+        let registry = stage1_registry(corpus_service());
+        let backend = CoreBackend::new(
+            Arc::clone(&registry),
+            Arc::new(FallbackPlanner),
+            Principal::new("test.unprivileged"),
+        );
+        // No grant: the permission gate refuses, typed, and the
+        // capability never runs.
+        let error = pollster::block_on(backend.search("q".to_string())).unwrap_err();
+        assert_eq!(
+            error,
+            BackendError::PermissionDenied {
+                missing_scope: SHELL_SCOPE.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn intent_plans_and_executes_real_search_capability() {
+        let backend = backend();
+        let report = pollster::block_on(
+            backend.submit_intent("run search.query".to_string(), backend.principal().clone()),
+        )
+        .unwrap();
+        assert_eq!(report.status, soryn_core::RunStatus::Completed);
+        assert_eq!(report.trace.len(), 1);
+        assert_eq!(report.trace[0].capability, SEARCH_CAPABILITY);
+    }
+
+    #[test]
+    fn unknown_intent_is_typed() {
+        let backend = backend();
+        let error = pollster::block_on(backend.submit_intent(
+            "no capability mentioned".to_string(),
+            backend.principal().clone(),
+        ))
+        .unwrap_err();
+        assert_eq!(error, BackendError::UnknownIntent);
+    }
+
+    #[test]
+    fn missing_capability_is_typed() {
+        // Registry with no capabilities at all: the bridge reports the gap
+        // instead of crashing.
+        let registry = Arc::new(CapabilityRegistry::new());
+        let backend = CoreBackend::new(
+            Arc::clone(&registry),
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+        );
+        let error = pollster::block_on(backend.search("q".to_string())).unwrap_err();
+        assert!(matches!(error, BackendError::CapabilityMissing { .. }));
+    }
+
+    #[test]
+    fn custom_capability_registers_and_runs() {
+        let registry = stage1_registry(corpus_service());
+        let metadata = soryn_core::CapabilityMetadata::new("test.pulse", "0.1.0", "echo test");
+        pollster::block_on(registry.register(RegisteredCapability::new(
+            metadata,
+            |input: Value| async move { Ok(input) },
+        )))
+        .unwrap();
+        let output = pollster::block_on(registry.invoke(
+            "test.pulse",
+            &Principal::new("anyone"),
+            json!({"ok": true}),
+        ))
+        .unwrap();
+        assert_eq!(output, json!({"ok": true}));
+        // Scope independence: a capability with no requirements is open.
+        assert!(Scope::new("shell.ui") != Scope::new("other"));
+    }
+}

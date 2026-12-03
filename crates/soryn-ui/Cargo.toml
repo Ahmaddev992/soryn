@@ -1,0 +1,35 @@
+[package]
+name = "soryn-ui"
+description = "SORYN shell: iced widgets plus the cinematic wgpu scene renderer, plan/execute/result visualization"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde_json.workspace = true
+# The stage-1 assembly registers the owning crates' capabilities: soryn-ai
+# owns search.query, soryn-native owns the kernel capabilities.
+soryn-ai = { path = "../soryn-ai" }
+soryn-native = { path = "../soryn-native" }
+soryn-core = { path = "../soryn-core" }
+# Stage-2 assembly (D6): lab capabilities register into the shell registry
+# (soryn-lab), and the registry-backed automation/plugin bridges
+# (`backend::bridges`) implement the orchestrator side of the scripting
+# hosts' capability traits — the "automatic use" wiring.
+soryn-automation = { path = "../soryn-automation" }
+soryn-lab = { path = "../soryn-lab" }
+soryn-plugins = { path = "../soryn-plugins" }
+# Stage-3 assembly (D1): the fs.* event capabilities register into the
+# shell registry behind the env-selected FileEventSource backend.
+soryn-fsevents = { path = "../soryn-fsevents" }
+iced.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+tokio.workspace = true
+
+[[bin]]
+name = "soryn-ui"
+path = "src/main.rs"
