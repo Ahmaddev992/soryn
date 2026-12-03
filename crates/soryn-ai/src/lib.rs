@@ -29,6 +29,9 @@ pub mod embeddings;
 /// to nothing without it, exactly like `chat`, `transcribe`, `vision`.
 pub mod encoder;
 pub mod error;
+/// Runtime device-fallback composite for chat (always compiled; the
+/// kill test and the shell's resilience path exercise it).
+pub mod fallback;
 pub mod hybrid;
 /// Pure pre/post-processing math — always compiled; its synthetic tests
 /// are the default-CI proof the pipelines are wired correctly.
@@ -55,13 +58,14 @@ pub use capability::{
     register_chat_capability, register_embed_text_capability, register_search_capability,
     register_transcribe_capability, register_vision_embed_capability,
     register_vision_ocr_capability, transcription_backend_from_dirs,
-    vision_embedding_backend_from_dirs, SearchService, CHAT_CAPABILITY, CHAT_MODEL_DIR_ENV,
-    EMBEDDING_MODEL_DIR_ENV, EMBED_TEXT_CAPABILITY, SEARCH_CAPABILITY, TRANSCRIBE_CAPABILITY,
-    VISION_EMBED_CAPABILITY, VISION_OCR_CAPABILITY,
+    vision_embedding_backend_from_dirs, SearchService, SharedChatBackend, CHAT_CAPABILITY,
+    CHAT_MODEL_DIR_ENV, EMBEDDING_MODEL_DIR_ENV, EMBED_TEXT_CAPABILITY, SEARCH_CAPABILITY,
+    TRANSCRIBE_CAPABILITY, VISION_EMBED_CAPABILITY, VISION_OCR_CAPABILITY,
 };
 pub use config::{default_config_path, load_config_file, ModelDirs, CONFIG_FILE, CONFIG_PATH_ENV};
 pub use embeddings::{StubEmbeddingBackend, VectorIndex};
 pub use error::{AiError, AiResult};
+pub use fallback::FallbackChat;
 pub use hybrid::{Fusion, HybridOutcome, HybridSearch, ScoredHit, Scorer};
 
 #[cfg(feature = "chat")]

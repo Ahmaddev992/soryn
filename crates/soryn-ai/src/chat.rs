@@ -50,6 +50,10 @@ pub struct CandleChatConfig {
     pub top_p: Option<f64>,
     /// Seed for the sampler — fixed seeds give reproducible generations.
     pub seed: u64,
+    /// Pin the device chain to its CPU leg. The stage-5 measurement
+    /// harness benches the CPU path explicitly on GPU machines; normal
+    /// runs leave this `false` so the chain picks the accelerator first.
+    pub force_cpu: bool,
 }
 
 impl Default for CandleChatConfig {
@@ -60,6 +64,7 @@ impl Default for CandleChatConfig {
             temperature: 0.8,
             top_p: None,
             seed: 42,
+            force_cpu: false,
         }
     }
 }
@@ -210,7 +215,14 @@ impl CandleChatBackend {
         self.probe()?;
 
         let mut failures: Vec<String> = Vec::new();
-        for (device, label) in device_chain() {
+        // force_cpu pins the chain to its CPU leg (measurement harness);
+        // otherwise the policy is the data below, and the loop is it.
+        let chain = if self.config.force_cpu {
+            vec![(Device::Cpu, "cpu".to_owned())]
+        } else {
+            device_chain()
+        };
+        for (device, label) in chain {
             match self.load_on(&device, &label) {
                 Ok(loaded) => return Ok(loaded),
                 Err(err) => failures.push(format!("{label}: {err}")),
@@ -471,6 +483,43 @@ mod tests {
     use super::*;
     use candle_core::DType;
     use std::collections::HashMap;
+
+    /// The chain always ends on the CPU leg — the last-resort device no
+    /// machine is without. On a box with no accelerator (default CI) the
+    /// chain is exactly that one leg.
+    #[test]
+    fn device_chain_ends_on_cpu() {
+        let chain = device_chain();
+        assert_eq!(chain.last().expect("chain is never empty").1, "cpu");
+        let cuda_usable = candle_core::utils::cuda_is_available();
+        let metal_usable = matches!(Device::metal_if_available(0), Ok(Device::Metal(_)));
+        if !cuda_usable && !metal_usable {
+            assert_eq!(
+                chain.len(),
+                1,
+                "no accelerator ⇒ the chain is the cpu leg alone: {chain:?}"
+            );
+        }
+    }
+
+    /// `force_cpu` pins the serving device even where an accelerator
+    /// exists — the measurement harness's CPU-path bench depends on it.
+    #[test]
+    fn force_cpu_serves_on_the_cpu_leg() {
+        let dir = tiny_qwen2_dir("force-cpu");
+        let backend = CandleChatBackend::new(CandleChatConfig {
+            model_dir: dir.clone(),
+            max_tokens: 1,
+            temperature: 0.0,
+            force_cpu: true,
+            ..Default::default()
+        });
+        let (_, stats) = backend
+            .generate_with_stats("hi", &mut |_| {})
+            .expect("generation succeeds");
+        assert_eq!(stats.device, "cpu");
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     /// A tiny Qwen2 model built in-process (zero weights → deterministic
     /// argmax of id 0) so the token loop, decoding, and streaming run on

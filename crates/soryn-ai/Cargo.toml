@@ -31,6 +31,10 @@ features = ["blocking", "rustls-tls"]
 
 [dev-dependencies]
 tokio.workspace = true
+# Integration tests drive the capability registry directly (the
+# chat-kill test registers `chat.respond` and invokes it).
+soryn-core = { path = "../soryn-core" }
+serde_json.workspace = true
 
 # Heavy local-inference runtimes are feature-gated: the default build has
 # no native runtimes and no model downloads, keeping CI offline-safe.
@@ -54,6 +58,23 @@ gpu = ["candle-core/cuda"]
 transcribe = ["dep:ort", "dep:symphonia", "dep:rubato", "dep:tokenizers"]
 # Vision: CLIP image embeddings + PaddleOCR text extraction over ONNX.
 vision = ["dep:ort", "dep:image"]
+
+# Stage-5 D5.3 measurement harness (criterion benches). Dev-only: the
+# shipping binary carries none of it.
+[dev-dependencies.criterion]
+version = "0.5"
+features = ["cargo_bench_support"]
+
+[[bench]]
+name = "embedding_latency"
+harness = false
+
+# Candle is an optional dependency: this bench only builds when the
+# `chat` feature is on (CI's measurement job enables it).
+[[bench]]
+name = "chat_tokens"
+harness = false
+required-features = ["chat"]
 
 [dependencies.ort]
 # Exactly rc.10: the rc series breaks between releases and rc.15 requires

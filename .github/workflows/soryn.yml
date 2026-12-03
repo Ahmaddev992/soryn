@@ -54,6 +54,38 @@ jobs:
           cargo clippy -p soryn-ai --features download -- -D warnings
           cargo test -p soryn-ai --features download
 
+  measurement:
+    name: stage-5 measurement benches
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (pinned)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      # D5.3: the benches run in CI so the token loop and stub embedding
+      # path are measured on every change, not just locally. The stub legs
+      # need no downloads; the real-model legs stay env-gated and print
+      # `skipped` here (they run on the reference machine with model dirs
+      # configured). Summary lines carry the STAGE5-MEASUREMENT marker.
+      - name: Embedding latency + index RAM benches
+        run: cargo bench -p soryn-ai --bench embedding_latency
+
+      - name: Chat token-loop bench (CPU leg)
+        run: cargo bench -p soryn-ai --bench chat_tokens --features chat
+
+      - name: Env-gated quality suites compile and skip typed
+        run: |
+          cargo test -p soryn-ai --features embeddings --test embedding_quality
+          cargo test -p soryn-ai --features transcribe,vision --test model_quality
+
   soryn-windows:
     name: windows ${{ matrix.family }} — NASM + ABI family
     runs-on: windows-latest
