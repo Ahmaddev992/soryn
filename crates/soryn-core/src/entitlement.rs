@@ -26,7 +26,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntitlementState {
     /// A validly signed, unexpired license was evaluated.
-    Pro { license_id: String },
+    Pro {
+        license_id: String,
+        /// Unix seconds the license expires at; `None` is perpetual.
+        /// Display-only here (the registry's check is tier-level), but
+        /// carried so the tier surface shows expiry without re-reading
+        /// the license file.
+        expires_at: Option<u64>,
+    },
     /// Free tier, with the reason it is not Pro.
     Free { reason: FreeReason },
 }
@@ -55,8 +62,12 @@ impl Entitlements {
     /// brief's "license validates → Pro, else free" as a function.
     pub fn from_license_state(state: &LicenseState) -> Self {
         let state = match state {
-            LicenseState::Pro { license_id, .. } => EntitlementState::Pro {
+            LicenseState::Pro {
+                license_id,
+                expires_at,
+            } => EntitlementState::Pro {
                 license_id: license_id.clone(),
+                expires_at: *expires_at,
             },
             LicenseState::Free { reason } => EntitlementState::Free {
                 reason: reason.clone(),
@@ -101,6 +112,23 @@ impl Entitlements {
         match &self.state {
             EntitlementState::Free { reason } => Some(reason),
             EntitlementState::Pro { .. } => None,
+        }
+    }
+
+    /// The resolved state, for the tier surface (D6.4) to project. A
+    /// read, not a decision: the registry's `invoke` check stays the
+    /// only enforcement point.
+    pub fn state_ref(&self) -> &EntitlementState {
+        &self.state
+    }
+
+    /// The license expiry, when this is a Pro entitlement. Display-only
+    /// (the tier check is tier-level); the panel shows it so a paying
+    /// user can see when their license renews.
+    pub fn pro_expires_at(&self) -> Option<u64> {
+        match &self.state {
+            EntitlementState::Pro { expires_at, .. } => *expires_at,
+            EntitlementState::Free { .. } => None,
         }
     }
 }

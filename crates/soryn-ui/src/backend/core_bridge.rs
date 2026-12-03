@@ -17,7 +17,7 @@ use soryn_core::{CoreError, Intent, Planner, Principal};
 
 use super::{
     parse_chat_response, parse_search_response, BackendError, BackendFuture, ChatResponse,
-    SearchResponse, ShellBackend,
+    SearchResponse, ShellBackend, TierStateSnapshot,
 };
 
 /// The scope a capability must require for the shell principal to invoke
@@ -34,21 +34,42 @@ pub struct CoreBackend {
     registry: Arc<soryn_core::CapabilityRegistry>,
     executor: Arc<soryn_core::Executor>,
     principal: Principal,
+    /// The settings store (D6.1), for the tier panel's display tier —
+    /// what `SORYN_TIER` overrides. Shared with the shell; never the
+    /// enforcement source (that is the registry's entitlement handle).
+    settings: Arc<soryn_core::SettingsStore>,
 }
 
 impl CoreBackend {
     /// Build on top of an existing registry; the planner is swappable so
-    /// the local LLM planner slots in without shell changes.
+    /// the local LLM planner slots in without shell changes. The
+    /// settings store is opened here (default `soryn.toml` resolution,
+    /// env override applied) — a failure to parse is a startup error,
+    /// same contract as the model config.
     pub fn new(
         registry: Arc<soryn_core::CapabilityRegistry>,
         planner: Arc<dyn Planner>,
         principal: Principal,
+    ) -> Self {
+        let settings =
+            soryn_core::SettingsStore::open().expect("soryn.toml [settings] section must parse");
+        Self::with_settings(registry, planner, principal, Arc::new(settings))
+    }
+
+    /// Build with an explicit settings store — tests and multi-instance
+    /// runs point at their own file; `new` is the shell's entry point.
+    pub fn with_settings(
+        registry: Arc<soryn_core::CapabilityRegistry>,
+        planner: Arc<dyn Planner>,
+        principal: Principal,
+        settings: Arc<soryn_core::SettingsStore>,
     ) -> Self {
         let executor = Arc::new(soryn_core::Executor::new(Arc::clone(&registry), planner));
         Self {
             registry,
             executor,
             principal,
+            settings,
         }
     }
 
@@ -160,6 +181,24 @@ impl ShellBackend for CoreBackend {
     fn catalog(&self) -> BackendFuture<Vec<soryn_core::CapabilityMetadata>> {
         let registry = Arc::clone(&self.registry);
         Box::pin(async move { Ok(registry.list().await) })
+    }
+
+    fn tier_state(&self) -> BackendFuture<TierStateSnapshot> {
+        // Both reads are cheap shared-state snapshots: the registry's
+        // entitlement handle (installed once at assembly, D6.2) and the
+        // settings store's resolved tier (D6.1, `SORYN_TIER` applied).
+        // No license re-evaluation happens here — enforcement state is
+        // fixed at assembly; the panel only displays it.
+        let registry = Arc::clone(&self.registry);
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            let entitlements = registry.current_entitlements();
+            let settings_tier = settings.get().await.tier();
+            Ok(TierStateSnapshot {
+                entitlements,
+                settings_tier,
+            })
+        })
     }
 }
 

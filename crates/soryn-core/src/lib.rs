@@ -30,7 +30,7 @@ pub use license::{
 pub use permission::{PendingGrant, PermissionStore, Principal, Scope};
 pub use planner::{FallbackPlanner, Intent, Plan, PlanStep, Planner};
 pub use registry::{grant_scope, install_entitlements, CapabilityRegistry};
-pub use settings::{Settings, Tier};
+pub use settings::{Settings, SettingsStore, Tier};
 
 use serde::Serialize;
 
