@@ -2,9 +2,13 @@
 ;;; sorynfs.inf — SORYN minifilter (stage-3 D5).
 ;;;
 ;;; The altitude below is a DEVELOPMENT/TEST PLACEHOLDER. A production
-;;; altitude is allocated by Microsoft during the distribution process
-;;; (attestation/WHQL submission); stage 3 ships test-signed only, so
-;;; the placeholder is correct for now — see the spec's open questions
+;;; altitude is allocated by Microsoft on request (fsfcomm@microsoft.com,
+;;; ~30 business days; every request field required), then applied to the
+;;; submission INF at the distribution gate — never edited in place here.
+;;; The flow is scripted in driver/signing/ (docs/driver/signing-pipeline.md);
+;;; CI (soryn-signing-dryrun) verifies this placeholder against the
+;;; pipeline config. Stage 3 ships test-signed only, so the placeholder
+;;; is correct for now — see the spec's open questions
 ;;; (art_6H3UPnDm, "Filter altitude").
 ;;;
 ;;; This INF installs the driver as a minifilter service; attaching
@@ -63,5 +67,6 @@ DiskId1                     = "SORYN Minifilter Installation Disk"
 sorynfs.ServiceName         = "SORYN File Events Minifilter"
 sorynfs.Description         = "SORYN real-time file awareness (stage-3 D5) - reports file-system events to the SORYN broker over a filter communication port"
 sorynfs.DefaultInstance     = "SORYN FS Events"
-; DEVELOPMENT/TEST PLACEHOLDER — replace at the distribution gate.
+; DEVELOPMENT/TEST PLACEHOLDER — replaced in the submission INF at the
+; distribution gate by driver/signing (cli.py apply-altitude), never here.
 sorynfs.Altitude            = "389999"

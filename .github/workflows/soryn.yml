@@ -164,6 +164,33 @@ jobs:
           export PATH="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin:$PATH"
           cargo check -p soryn-ipc -p soryn-lab -p soryn-plugins -p soryn-fsevents -p soryn-broker
 
+  # Stage-4 D4.3: the attestation-signing pipeline's certificate-free
+  # gate. Every check is dry by construction (see driver/signing/dry_run.py):
+  # config/INF consistency, altitude-request guard, altitude rewrite
+  # round-trip, CAB naming, DDF/command rendering, runbook agreement, and a
+  # staging round-trip on a synthetic build. No signing, no network, no EV
+  # certificate — those are owner actions on the signing host.
+  soryn-signing-dryrun:
+    name: signing pipeline dry-run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # tomllib requires 3.11+; pin so the job does not depend on the
+      # runner image's default python.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Pipeline unit tests
+        run: python3 driver/signing/tests.py
+
+      - name: Dry run (all certificate-free checks)
+        run: python3 driver/signing/cli.py dry-run
+
+      - name: Runbook verification (docs/driver vs pipeline)
+        run: python3 driver/signing/cli.py verify-runbook
+
   # Stage-3 D5: compile-only WDK build of the C minifilter. Gated inside
   # the job to driver/workflow changes so Rust-only PRs never pay for it
   # (the workflow-level path filter only gates the soryn/** tree). The
