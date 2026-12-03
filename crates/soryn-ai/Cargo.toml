@@ -42,7 +42,11 @@ embeddings = ["dep:ort", "dep:tokenizers"]
 # compiled; this only adds the network fetcher.
 download = ["dep:reqwest"]
 # Candle chat generation (candle-core + candle-transformers)
-chat = ["dep:candle-core", "dep:candle-transformers", "dep:tokenizers"]
+chat = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
+# GPU passthrough for chat: builds Candle's CUDA backend (requires the
+# CUDA toolchain at build time; the device fallback chain then serves
+# chat from GPU and degrades to CPU without one).
+gpu = ["candle-core/cuda"]
 # Whisper transcription (ONNX encoder/decoder + audio decode/resample +
 # the BPE tokenizer). Model files are user-supplied; nothing downloads.
 transcribe = ["dep:ort", "dep:symphonia", "dep:rubato", "dep:tokenizers"]
@@ -77,6 +81,10 @@ default-features = false
 features = ["png", "jpeg"]
 
 [dependencies.candle-core]
+version = "0.9"
+optional = true
+
+[dependencies.candle-nn]
 version = "0.9"
 optional = true
 

@@ -53,7 +53,7 @@ fn headless_main() -> ExitCode {
             println!("SORYN headless session — all local, no network");
             println!("  catalog:      {}", summary.catalog.join(", "));
             println!("  search hits:  {}", summary.search_hits);
-            println!("  chat sources: {}", summary.chat_citations);
+            println!("  chat served:  {}", summary.chat_ok);
             println!(
                 "  plan strip:   {:?} ({} steps)",
                 summary.strip.status,

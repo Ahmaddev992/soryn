@@ -4,7 +4,9 @@
 //! `chat.respond`). Since D4 the capabilities come from their owning
 //! crates — soryn-ai registers the real hybrid search, soryn-native the
 //! kernel capabilities — and this bridge only assembles the registry
-//! ([`stage1_registry`]); `chat.respond` stays a flagged stub. Intents
+//! ([`stage1_registry`]). Since D5.2 `chat.respond` is soryn-ai's real
+//! Candle backend (the unavailable stub without a configured model —
+//! typed degradation, no canned replies). Intents
 //! run the full executor loop so the plan/execute/result strip shows
 //! exactly what core did, permissions included.
 
@@ -22,11 +24,10 @@ use super::{
 /// it, and the one the shell's own session is granted at startup.
 pub const SHELL_SCOPE: &str = "shell.ui";
 
-/// Registry capability names the shell drives. `search.query` is owned by
-/// soryn-ai (single source of truth); `chat.respond` is still the shell's
-/// flagged stage-0 stub.
+/// Registry capability names the shell drives, both owned by soryn-ai
+/// (single source of truth).
 pub const SEARCH_CAPABILITY: &str = soryn_ai::SEARCH_CAPABILITY;
-pub const CHAT_CAPABILITY: &str = "chat.respond";
+pub const CHAT_CAPABILITY: &str = soryn_ai::CHAT_CAPABILITY;
 
 /// In-process backend: everything through soryn-core's published API.
 pub struct CoreBackend {
@@ -226,26 +227,20 @@ pub fn stage1_registry(
     .expect("fs event capabilities must register");
     fs_events.spawn_pump(Arc::clone(&registry));
 
-    // Flagged stub, unchanged from stage 0 except its description.
-    let chat = soryn_core::RegisteredCapability::new(
-        soryn_core::CapabilityMetadata::new(
-            CHAT_CAPABILITY,
-            "0.1.0",
-            "Local chat with cited answers (STAGE-0 STUB — real chat is model-gated, out of scope for stage 1)",
-        )
-        .requiring(soryn_core::Scope::new(SHELL_SCOPE)),
-        |input: Value| async move {
-            let message = input["message"].as_str().unwrap_or_default().to_string();
-            Ok(json!({
-                "reply": format!(
-                    "Stage-0 stub answer to: {message}. The local model backends land with soryn-ai."
-                ),
-                "citations": ["~/scans/invoice-0012.pdf"]
-            }))
-        },
-    );
+    // Chat (D5.2): the real Candle generation backend when the `chat`
+    // feature is compiled and `SORYN_CHAT_MODEL_DIR` names a model
+    // directory; the unavailable stub otherwise (same owning-crate
+    // pattern as the other model-backed capabilities). Per-token deltas
+    // aggregate into the one-shot capability reply until the registry
+    // carries a streaming transport; the shell surfaces the typed
+    // failure when no model is configured — no canned answers.
+    soryn_ai::register_chat_capability(
+        &registry,
+        soryn_ai::chat_backend_from_env(),
+        soryn_core::Scope::new(SHELL_SCOPE),
+    )
+    .expect("chat.respond must register");
 
-    pollster::block_on(registry.register(chat)).expect("chat stub must register");
     registry
 }
 
@@ -306,11 +301,22 @@ mod tests {
     }
 
     #[test]
-    fn chat_returns_cited_reply() {
+    fn chat_degrades_typed_without_a_model() {
         let backend = backend();
-        let response = pollster::block_on(backend.chat("summarize scans".to_string())).unwrap();
-        assert!(!response.reply.is_empty());
-        assert!(!response.citations.is_empty());
+        // D5.2: the stage-0 stub is gone. Without a configured chat
+        // model (never set in tests) the capability fails typed with
+        // the backend's reason — never a canned reply.
+        let error = pollster::block_on(backend.chat("summarize scans".to_string())).unwrap_err();
+        match error {
+            BackendError::CapabilityFailed {
+                capability,
+                message,
+            } => {
+                assert_eq!(capability, CHAT_CAPABILITY);
+                assert!(message.contains("unavailable"), "{message}");
+            }
+            other => panic!("expected CapabilityFailed, got {other:?}"),
+        }
     }
 
     #[test]
