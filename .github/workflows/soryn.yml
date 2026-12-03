@@ -322,6 +322,7 @@ jobs:
           /p:PlatformToolset=WindowsKernelModeDriver10.0 /p:SignMode=Off
           /p:WindowsTargetPlatformVersion=10.0.26100.0
           /p:TrackFileAccess=false
+          /p:InfToolArchitecture=Native64Bit
           "/p:InfToolPath=${{ github.workspace }}\driver\packages\Microsoft.Windows.WDK.x64.10.0.26100.6584\c\bin\10.0.26100.0\x64\"
           /m
 
