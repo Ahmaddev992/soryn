@@ -349,3 +349,134 @@ async fn oversized_batch_is_refused_over_the_real_transport() {
         .expect("small batch flows");
     assert_eq!(accepted, 1);
 }
+
+/// D4.5 acceptance: a watch-rule revocation takes effect **without a
+/// broker reconnect** — the push-time live authorizer check refuses the
+/// revoked watch's events from the moment of revocation, and the
+/// broker-side `PollWatchUpdates` poll reports the revocation live. The
+/// pre-D4.5 behavior is exactly what this test forbids: events accepted
+/// until the broker's next reconnect.
+#[tokio::test]
+async fn a_revoked_watch_is_refused_and_reported_without_reconnect() {
+    let rules = Arc::new(InMemoryWatchRules::new());
+    rules.grant(1);
+    rules.grant(2);
+    let (endpoint, state) = serve(rules.clone());
+
+    // One session, both watches accepted, watch 2's events flowing.
+    let mut connection = BrokerConnection::connect_bounded(endpoint, Duration::from_secs(5))
+        .await
+        .expect("connect");
+    let response = connection
+        .connect_watches(ConnectRequest {
+            client_name: "broker-live-update".to_string(),
+            watches: vec![watch(1), watch(2)],
+        })
+        .await
+        .expect("connect");
+    assert!(response
+        .decisions
+        .iter()
+        .all(|d| d.outcome == WatchOutcome::Accepted as i32));
+    connection
+        .push_events(batch(1, 2))
+        .await
+        .expect("watch 2 flows before revocation");
+
+    // The host revokes watch 2 **while the broker stays connected** —
+    // no reconnect, no revalidation, the exact D2 gap.
+    rules.revoke(2);
+    assert!(state.revoke_watch(2), "the watch had been accepted");
+
+    // The same connection now refuses watch 2's events, typed, with the
+    // refusal in the log — before any reconnect could have carried the
+    // revocation.
+    let err = connection
+        .push_events(batch(2, 2))
+        .await
+        .expect_err("revoked watch events are refused live");
+    assert_eq!(err.kind(), "watch_refused");
+    match err {
+        BrokerError::WatchRefused { message } => {
+            assert!(message.contains("watch 2"), "{message}");
+        }
+        other => panic!("expected WatchRefused, got {other:?}"),
+    }
+
+    // The live-update poll reports the revocation on the same
+    // connection: watch 2 Revoked, watch 1 still Accepted, same order.
+    let updates = connection
+        .poll_watch_updates(soryn_ipc::brokerpb::broker::WatchUpdateRequest {
+            watch_ids: vec![1, 2],
+        })
+        .await
+        .expect("the live poll answers on the connected transport");
+    let outcomes: Vec<(u64, WatchOutcome)> = updates
+        .decisions
+        .iter()
+        .map(|d| {
+            (
+                d.watch_id,
+                WatchOutcome::try_from(d.outcome).expect("known"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![(1, WatchOutcome::Accepted), (2, WatchOutcome::Revoked)]
+    );
+
+    // The still-granted watch keeps flowing on the same connection, and
+    // the audit trail shows the live revocation — exactly one Connect
+    // in the whole log (no reconnect happened).
+    let accepted = connection
+        .push_events(batch(2, 1))
+        .await
+        .expect("watch 1 keeps flowing");
+    assert_eq!(accepted, 1);
+    let log = state.log();
+    assert_eq!(
+        log.iter()
+            .filter(|e| matches!(e, BrokerLogEntry::Connected { .. }))
+            .count(),
+        1,
+        "revocation took effect without a reconnect; log: {log:?}"
+    );
+    assert!(log
+        .iter()
+        .any(|e| matches!(e, BrokerLogEntry::WatchRevoked { watch_id: 2 })));
+    assert!(log
+        .iter()
+        .any(|e| matches!(e, BrokerLogEntry::WatchRefused { watch_id: 2 })));
+}
+
+/// The poll never arms or re-arms the transport: the health gate stays
+/// tied to Connect (the D4.5 contract note).
+#[tokio::test]
+async fn the_live_poll_does_not_arm_the_transport() {
+    let rules = Arc::new(InMemoryWatchRules::new());
+    let (endpoint, state) = serve(rules);
+    let mut connection = BrokerConnection::connect_bounded(endpoint, Duration::from_secs(5))
+        .await
+        .expect("connect");
+
+    // Poll before any Connect: answered (stateless verdicts), but the
+    // transport stays uninitialized — pushes still fail the health gate.
+    let updates = connection
+        .poll_watch_updates(soryn_ipc::brokerpb::broker::WatchUpdateRequest { watch_ids: vec![7] })
+        .await
+        .expect("the stateless poll answers pre-Connect");
+    // The poll classifies exactly as Connect does on the same
+    // authorizer: InMemoryWatchRules is fail-closed — absent = revoked.
+    assert_eq!(
+        updates.decisions[0].outcome,
+        WatchOutcome::Revoked as i32,
+        "a never-granted watch fails closed, like Connect"
+    );
+    assert!(!state.is_initialized());
+    let err = connection
+        .push_events(batch(1, 7))
+        .await
+        .expect_err("pushes stay gated");
+    assert_eq!(err.kind(), "not_initialized");
+}

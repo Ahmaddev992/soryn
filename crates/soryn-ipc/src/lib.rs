@@ -36,6 +36,7 @@ pub use broker::{
     BatchRejection, BrokerConnection, BrokerEndpoint, BrokerError, BrokerHealth, BrokerLogEntry,
     BrokerService, BrokerState, EventSink, InMemoryWatchRules, WatchRuleAuthorizer,
     WatchValidation, BROKER_SERVICE_NAME, CONNECT_BUDGET, EVENT_RETENTION, MAX_EVENT_BATCH_BYTES,
+    WATCH_UPDATE_POLL,
 };
 pub use control::{ControlState, PROTO_VERSION};
 pub use shm::{RingConsumer, RingCore, RingPolicy, RingProducer, ShmMapping, ZeroCopyFrame};
