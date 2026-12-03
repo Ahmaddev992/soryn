@@ -14,7 +14,9 @@
 use std::sync::{Arc, RwLock};
 
 use serde_json::{json, Value};
-use soryn_core::{CapabilityMetadata, CapabilityRegistry, CoreError, RegisteredCapability, Scope};
+use soryn_core::{
+    CapabilityMetadata, CapabilityRegistry, CoreError, RegisteredCapability, Scope, Tier,
+};
 
 use crate::backend::{
     BackendStatus, ChatBackend, EmbeddingBackend, ImageEmbeddingBackend, OcrBackend,
@@ -159,7 +161,9 @@ pub fn register_transcribe_capability(
         "0.1.0",
         "Local Whisper transcription of a mono PCM clip (user-supplied model files; unavailable without them)",
     )
-    .requiring(scope);
+    .requiring(scope)
+    // D6.2: Pro tier — all AI model backends unlock with Pro.
+    .requiring_tier(Tier::Pro);
 
     let capability = RegisteredCapability::new(metadata, move |input: Value| {
         let backend = Arc::clone(&backend);
@@ -203,7 +207,9 @@ pub fn register_vision_embed_capability(
         "0.1.0",
         "CLIP image embedding into the joint text-image space (user-supplied model files; unavailable without them)",
     )
-    .requiring(scope);
+    .requiring(scope)
+    // D6.2: Pro tier — all AI model backends unlock with Pro.
+    .requiring_tier(Tier::Pro);
 
     let capability = RegisteredCapability::new(metadata, move |input: Value| {
         let backend = Arc::clone(&backend);
@@ -341,7 +347,9 @@ pub fn register_embed_text_capability(
         "0.2.0",
         "Local text embedding into the model's vector space (real ONNX encoder with SORYN_EMBEDDING_MODEL_DIR; deterministic stub fallback)",
     )
-    .requiring(scope);
+    .requiring(scope)
+    // D6.2: Pro tier — all AI model backends unlock with Pro.
+    .requiring_tier(Tier::Pro);
 
     let capability = RegisteredCapability::new(metadata, move |input: Value| {
         let backend = Arc::clone(&backend);
@@ -370,7 +378,9 @@ pub fn register_vision_ocr_capability(
         "0.1.0",
         "PaddleOCR text extraction, reading order (user-supplied model files; unavailable without them)",
     )
-    .requiring(scope);
+    .requiring(scope)
+    // D6.2: Pro tier — all AI model backends unlock with Pro.
+    .requiring_tier(Tier::Pro);
 
     let capability = RegisteredCapability::new(metadata, move |input: Value| {
         let backend = Arc::clone(&backend);
@@ -452,7 +462,9 @@ pub fn register_chat_capability(
         "0.2.0",
         "Local chat generation (Candle, Qwen2/Llama-class; user-supplied model files; GPU→CPU fallback)",
     )
-    .requiring(scope);
+    .requiring(scope)
+    // D6.2: Pro tier — all AI model backends unlock with Pro.
+    .requiring_tier(Tier::Pro);
 
     let capability = RegisteredCapability::new(metadata, move |input: Value| {
         let backend = Arc::clone(&backend);
@@ -527,6 +539,20 @@ mod tests {
         register_search_capability(&registry, service_with_corpus(), Scope::new(TEST_SCOPE))
             .expect("search capability registers");
         registry
+    }
+
+    /// Install a Pro entitlement on a test registry: the five
+    /// model-backed capabilities are D6.2 Pro-locked, and these tests
+    /// exercise the handler-level degradation contract, not the tier
+    /// gate (the tier boundary is soryn-core's registry test suite).
+    fn install_pro(registry: &Arc<CapabilityRegistry>) {
+        soryn_core::install_entitlements(
+            registry,
+            soryn_core::Entitlements::from_license_state(&soryn_core::LicenseState::Pro {
+                license_id: "test-license".to_string(),
+                expires_at: None,
+            }),
+        );
     }
 
     #[tokio::test]
@@ -681,6 +707,7 @@ mod tests {
         std::fs::write(&model_path, b"placeholder").expect("write stub model");
 
         let registry = Arc::new(CapabilityRegistry::new());
+        install_pro(&registry);
         register_embed_text_capability(
             &registry,
             Arc::new(StubEmbeddingBackend::new(&model_path)),
@@ -744,6 +771,7 @@ mod tests {
     #[tokio::test]
     async fn granted_capabilities_fail_with_the_unavailable_reason() {
         let registry = Arc::new(CapabilityRegistry::new());
+        install_pro(&registry);
         register_transcribe_capability(
             &registry,
             Arc::new(unavailable_transcription_stub()),

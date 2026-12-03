@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::permission::Scope;
+use crate::settings::Tier;
 
 /// Boxed async handler output; lets handlers be ordinary async fns
 /// while staying object-safe behind the registry.
@@ -34,6 +35,11 @@ pub struct CapabilityMetadata {
     pub output_schema: Value,
     /// Scopes the invoking principal must hold, checked at invoke time.
     pub required_scopes: Vec<Scope>,
+    /// Tier the invoking install's entitlement must satisfy (D6.2):
+    /// `None` runs on every tier; `Some(Tier::Pro)` locks the capability
+    /// to Pro. Runtime entitlements, never compile-time features — the
+    /// check happens in `registry.invoke` beside the scope check.
+    pub required_tier: Option<Tier>,
 }
 
 impl CapabilityMetadata {
@@ -50,12 +56,20 @@ impl CapabilityMetadata {
             input_schema: Value::Null,
             output_schema: Value::Null,
             required_scopes: Vec::new(),
+            required_tier: None,
         }
     }
 
     /// Builder-style scope additions, so registration reads declaratively.
     pub fn requiring(mut self, scope: Scope) -> Self {
         self.required_scopes.push(scope);
+        self
+    }
+
+    /// Builder-style tier lock (D6.2): the capability runs only when the
+    /// install's entitlement satisfies `tier`.
+    pub fn requiring_tier(mut self, tier: Tier) -> Self {
+        self.required_tier = Some(tier);
         self
     }
 }

@@ -209,6 +209,9 @@ async fn kernel_output(
                     soryn_core::StepOutcome::PermissionDenied { missing_scope, .. } => Some(
                         format!("permission denied: missing scope '{missing_scope}'"),
                     ),
+                    soryn_core::StepOutcome::TierDenied { required_tier, .. } => Some(format!(
+                        "tier denied: this capability requires the {required_tier} tier"
+                    )),
                     _ => None,
                 })
                 .unwrap_or_else(|| "no detail recorded".to_string());

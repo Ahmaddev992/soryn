@@ -22,6 +22,9 @@ pub enum StepOutcome {
     Executed { output: Value },
     /// The permission gate refused; the capability did not run.
     PermissionDenied { missing_scope: String },
+    /// The tier gate refused (D6.2): the capability is Pro-locked and
+    /// the install's entitlement is free. The capability did not run.
+    TierDenied { required_tier: String },
     /// The capability ran and failed.
     Failed { message: String },
 }
@@ -32,6 +35,7 @@ impl StepOutcome {
         match self {
             Self::Executed { .. } => "executed",
             Self::PermissionDenied { .. } => "permission_denied",
+            Self::TierDenied { .. } => "tier_denied",
             Self::Failed { .. } => "failed",
         }
     }
@@ -112,6 +116,9 @@ impl Executor {
                 Ok(output) => StepOutcome::Executed { output },
                 Err(CoreError::PermissionDenied { scope, .. }) => StepOutcome::PermissionDenied {
                     missing_scope: scope.to_string(),
+                },
+                Err(CoreError::TierDenied { required, .. }) => StepOutcome::TierDenied {
+                    required_tier: required.to_string(),
                 },
                 Err(CoreError::CapabilityFailed { message, .. }) => StepOutcome::Failed { message },
                 Err(error) => return Err(error),
@@ -311,5 +318,41 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, CoreError::UnknownIntent);
+    }
+
+    /// A tier denial records its own trace outcome and interrupts the
+    /// run fail-closed — same contract as a permission denial.
+    #[tokio::test]
+    async fn tier_denied_step_interrupts_and_shows_in_the_trace() {
+        let registry = Arc::new(CapabilityRegistry::new());
+        let metadata = CapabilityMetadata::new("zz.pro_only", "0.1.0", "Pro-locked")
+            .requiring_tier(crate::settings::Tier::Pro);
+        registry
+            .register(RegisteredCapability::new(
+                metadata,
+                |input: Value| async move { Ok(json!({ "echoed": input })) },
+            ))
+            .await
+            .unwrap();
+        let executor = exec(Arc::clone(&registry));
+
+        let report = executor
+            .execute(&Intent::new("run zz.pro_only"), &Principal::new("user"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            report.status,
+            RunStatus::Interrupted {
+                error: "tier_denied".to_string(),
+            }
+        );
+        assert_eq!(report.trace.len(), 1);
+        assert_eq!(
+            report.trace[0].outcome,
+            StepOutcome::TierDenied {
+                required_tier: "pro".to_string(),
+            }
+        );
     }
 }

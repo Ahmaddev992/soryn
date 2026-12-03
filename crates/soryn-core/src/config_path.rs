@@ -12,6 +12,16 @@ use std::path::{Path, PathBuf};
 pub const CONFIG_FILE: &str = "soryn.toml";
 pub const CONFIG_PATH_ENV: &str = "SORYN_CONFIG";
 
+/// The license file (D6.2/D6.3): exe-adjacent `license.json`, resolved
+/// like the config file. `SORYN_LICENSE` overrides the whole path — CI
+/// and tests point at an explicit file that way. The public key the
+/// validator verifies against is deploy-time configuration
+/// (`SORYN_LICENSE_PUBKEY`, hex-encoded Ed25519), never embedded or
+/// in-repo: the dev keypair is CI fixtures only.
+pub const LICENSE_FILE: &str = "license.json";
+pub const LICENSE_PATH_ENV: &str = "SORYN_LICENSE";
+pub const LICENSE_PUBKEY_ENV: &str = "SORYN_LICENSE_PUBKEY";
+
 /// The config path loaders use: `SORYN_CONFIG` when set, else the first
 /// existing `soryn.toml` beside the executable or in the working
 /// directory, else the working-directory path (absent files parse as
@@ -23,6 +33,25 @@ pub fn default_config_path() -> PathBuf {
     let cwd = PathBuf::from(CONFIG_FILE);
     if let Ok(exe) = std::env::current_exe() {
         let exe_adjacent = exe.parent().unwrap_or(Path::new(".")).join(CONFIG_FILE);
+        if exe_adjacent.exists() {
+            return exe_adjacent;
+        }
+    }
+    cwd
+}
+
+/// The license path, same discovery shape as the config file.
+/// `SORYN_LICENSE` when set, else the first existing `license.json`
+/// beside the executable or in the working directory, else the
+/// working-directory path (an absent file evaluates to free tier — the
+/// zero-config state, not an error).
+pub fn default_license_path() -> PathBuf {
+    if let Some(explicit) = std::env::var_os(LICENSE_PATH_ENV) {
+        return PathBuf::from(explicit);
+    }
+    let cwd = PathBuf::from(LICENSE_FILE);
+    if let Ok(exe) = std::env::current_exe() {
+        let exe_adjacent = exe.parent().unwrap_or(Path::new(".")).join(LICENSE_FILE);
         if exe_adjacent.exists() {
             return exe_adjacent;
         }
