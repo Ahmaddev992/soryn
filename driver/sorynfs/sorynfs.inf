@@ -52,6 +52,7 @@ ServiceBinary  = %12%\sorynfs.sys
 Dependencies   = FltMgr
 ServiceType    = 2 ; SERVICE_FILE_SYSTEM_DRIVER
 StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
 
 [sorynfs.AddRegistry]
 HKR,"Instances","DefaultInstance",0x00000000,%sorynfs.DefaultInstance%
