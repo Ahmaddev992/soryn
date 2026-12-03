@@ -267,6 +267,11 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+        # Full history: the gate below diffs against the merge base with
+        # the PR's base branch, which a shallow clone cannot compute —
+        # the diff failed silently and the build step never ran.
+        with:
+          fetch-depth: 0
 
       - id: gate
         name: Gate to driver/workflow changes
@@ -312,7 +317,7 @@ jobs:
 
       - name: Build the minifilter (compile-only, unsigned)
         if: steps.gate.outputs.build == 'true'
-        run: msbuild driver\sorynfs\sorynfs.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=WindowsKernelModeDriver10.0 /p:SignMode=Off /p:WindowsTargetPlatformVersion=10.0.26100.6584 /m
+        run: msbuild driver\sorynfs\sorynfs.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=WindowsKernelModeDriver10.0 /p:SignMode=Off /p:WindowsTargetPlatformVersion=10.0.26100.0 /m
 
       - name: Upload the driver artifact
         if: steps.gate.outputs.build == 'true'

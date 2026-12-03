@@ -140,7 +140,13 @@ jobs:
         uses: microsoft/setup-msbuild@v2
 
       - name: Build the minifilter (compile-only, unsigned)
-        run: msbuild driver\sorynfs\sorynfs.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=WindowsKernelModeDriver10.0 /p:SignMode=Off /p:WindowsTargetPlatformVersion=10.0.26100.6584 /m
+        # WindowsTargetPlatformVersion is the SDK CONTENT version
+        # (10.0.26100.0 — the c/Include folder inside the NuGet
+        # packages), not the NuGet package version (10.0.26100.6584).
+        # Passing the package version leaves the include path empty and
+        # the compile fails with "Cannot open include file:
+        # 'fltKernel.h'".
+        run: msbuild driver\sorynfs\sorynfs.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=WindowsKernelModeDriver10.0 /p:SignMode=Off /p:WindowsTargetPlatformVersion=10.0.26100.0 /m
 
       - name: Read workspace version
         id: version
