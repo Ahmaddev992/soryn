@@ -4,10 +4,12 @@
 //! Accepted events flow from the serving task's [`EventSink`] into the
 //! live stream the pump takes; `fs.events` replays the transport's
 //! retained batches; watch start/stop go through the app's watch-rule
-//! authorizer (the host is the only authority on grants). The broker
-//! learns watch rules at its (re)connect revalidation — D2's contract
-//! has no live rule-update RPC, so a rule change reaches the broker on
-//! its next reconnect; that boundary is recorded, not hidden.
+//! authorizer (the host is the only authority on grants). New rules are
+//! recorded broker-side at the broker's next (re)connect revalidation;
+//! revocations no longer wait for that boundary (D4.5): `watch_stop`
+//! `revoke_watch`es the transport state (refusing the watch's batches
+//! immediately) and the broker's live `PollWatchUpdates` poll drops the
+//! rule from its own table without a reconnect.
 //!
 //! Driver absence: [`unavailable_broker_source`] wraps the typed
 //! `driver.absent` reason in the `UnavailableSource` pattern — the
@@ -150,14 +152,16 @@ impl FileEventSource for BrokerBackedSource {
                 .lock()
                 .expect("grants mutex poisoned")
                 .insert(watch_id);
-            // Record the rule broker-side on its next reconnect via the
-            // revalidation presentation (documented boundary: no live
-            // rule-update RPC in soryn.broker.v1).
+            // One watch id per rule; the id is the broker-side watch_id
+            // the broker re-presents at its next revalidation. New rules
+            // still reach the broker at that revalidation presentation;
+            // revocations propagate live (D4.5, see watch_stop).
             Ok(WatchAck { watch_id })
         })
     }
 
     fn watch_stop(&self, watch_id: u64) -> SourceFuture<'_, WatchAck> {
+        let state = Arc::clone(&self.state);
         let authorizer = Arc::clone(&self.authorizer);
         let grants = Arc::clone(&self.grants);
         Box::pin(async move {
@@ -171,6 +175,11 @@ impl FileEventSource for BrokerBackedSource {
                 return Err(FsError::NoWatch { watch_id });
             }
             authorizer.revoke(watch_id);
+            // Live revocation (D4.5): the transport's accepted set is
+            // dropped in step, so batches carrying this watch are refused
+            // from now on — no broker reconnect required. The broker's
+            // own table is dropped by its live PollWatchUpdates poll.
+            state.revoke_watch(watch_id);
             Ok(WatchAck { watch_id })
         })
     }
