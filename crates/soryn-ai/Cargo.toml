@@ -12,19 +12,35 @@ thiserror.workspace = true
 # registry (owning-crate registration, stage-1 spec).
 soryn-core = { path = "../soryn-core" }
 serde_json.workspace = true
+serde = { version = "1.0", features = ["derive"] }
 pollster.workspace = true
+# Model acquisition (D5.6): SHA-256 verification of downloaded models.
+# Always compiled — verification must exist even when nothing downloads.
+sha2 = "0.10"
+
+# Opt-in network fetch for model acquisition. Never on by default: the
+# default build has zero model downloads and no HTTP client, keeping CI
+# offline-safe and the privacy invariant intact.
+[dependencies.reqwest]
+version = "0.12"
+optional = true
+default-features = false
+features = ["blocking", "rustls-tls"]
 
 [dev-dependencies]
 tokio.workspace = true
 
 # Heavy local-inference runtimes are feature-gated: the default build has
-# zero model downloads and no native runtimes, keeping CI offline-safe.
+# no native runtimes and no model downloads, keeping CI offline-safe.
 [features]
 default = []
 # ONNX Runtime embedding encoder (ort + ndk or system ONNX libs) +
 # the model's Hugging Face tokenizer (tokenizer.json ships with the
 # same user-supplied model directory)
 embeddings = ["dep:ort", "dep:tokenizers"]
+# Explicit model download over HTTPS (D5.6). Verification is always
+# compiled; this only adds the network fetcher.
+download = ["dep:reqwest"]
 # Candle chat generation (candle-core + candle-transformers)
 chat = ["dep:candle-core", "dep:candle-transformers", "dep:tokenizers"]
 # Whisper transcription (ONNX encoder/decoder + audio decode/resample +

@@ -46,6 +46,14 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # The `download` feature is non-default (no HTTP client in the
+      # default build), so the workspace test never compiles its fetcher.
+      # This step keeps it compiling and its tests green.
+      - name: Test download feature (model acquisition)
+        run: |
+          cargo clippy -p soryn-ai --features download -- -D warnings
+          cargo test -p soryn-ai --features download
+
   soryn-windows:
     name: windows ${{ matrix.family }} — NASM + ABI family
     runs-on: windows-latest

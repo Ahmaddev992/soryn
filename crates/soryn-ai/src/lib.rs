@@ -16,6 +16,7 @@
 //! backend reports `Unavailable` with the reason, and search keeps
 //! working on the lexical side alone.
 
+pub mod acquire;
 pub mod backend;
 pub mod bm25;
 pub mod capability;
@@ -34,6 +35,13 @@ pub mod pipeline;
 pub mod transcribe;
 pub mod vision;
 
+#[cfg(feature = "download")]
+pub use acquire::HttpFetcher;
+
+pub use acquire::{
+    install_model, install_model_file, install_verified, manifest_from_path, sha256_hex,
+    verify_bytes, verify_file, Fetch, ModelFile, ModelManifest, ModelSpec,
+};
 pub use backend::{
     BackendInfo, BackendStatus, ChatBackend, ChatDelta, EmbeddingBackend, ImageEmbeddingBackend,
     OcrBackend, Transcript, TranscriptionBackend, UnavailableBackend,
