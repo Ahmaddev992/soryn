@@ -3,7 +3,8 @@
 
 /// Errors the AI subsystem reports — typed so callers can degrade
 /// (unavailable backend) or fail loudly (invalid input) on purpose.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+/// `Clone` so scripted/test backends can retry the same typed failure.
+#[derive(Debug, PartialEq, Eq, Clone, thiserror::Error)]
 pub enum AiError {
     #[error("backend `{0}` is not available on this machine")]
     BackendUnavailable(String),
