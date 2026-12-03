@@ -13,6 +13,8 @@ thiserror.workspace = true
 soryn-core = { path = "../soryn-core" }
 serde_json.workspace = true
 serde = { version = "1.0", features = ["derive"] }
+# Model-directory config file (D5.4): `soryn.toml` `[models]` table.
+toml = "0.8"
 pollster.workspace = true
 # Model acquisition (D5.6): SHA-256 verification of downloaded models.
 # Always compiled — verification must exist even when nothing downloads.

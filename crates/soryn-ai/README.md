@@ -61,14 +61,42 @@ model simply sees the backend report `BackendStatus::Unavailable` with the
 reason. No test asserts a real model's output — only the degradation
 paths, which run on default features in CI.
 
+## Model configuration (soryn.toml)
+
+Model directories live in `soryn.toml` — next to the executable or in
+the working directory; `SORYN_CONFIG` points at an explicit file. The
+`[models]` table maps one key per model kind; a missing file or an
+absent key is the zero-config install (the backend reports
+`Unavailable`), while a present-but-unparsable file is a startup error
+naming the path:
+
+```toml
+[models]
+chat = "models/qwen2-1.5b-instruct"
+embedding = "models/all-MiniLM-L6-v2"
+transcribe = "models/whisper-base"
+vision = "models/clip-vit-base"
+```
+
+| Config key   | Env override                    | Feeds capabilities                 |
+| ------------ | ------------------------------- | ---------------------------------- |
+| `chat`       | `SORYN_CHAT_MODEL_DIR`          | `chat.respond`                     |
+| `embedding`  | `SORYN_EMBEDDING_MODEL_DIR`     | `embed.text`                       |
+| `transcribe` | `SORYN_TRANSCRIBE_MODEL_DIR`    | `transcribe.audio`                 |
+| `vision`     | `SORYN_VISION_MODEL_DIR`        | `vision.embed_image`, `vision.extract_text` |
+
+The env vars override the file per kind — CI sets them instead of
+writing a config file; a configured install needs no env vars.
+
 ## Transcription & vision models (stage 2)
 
 The `transcribe` and `vision` features ride ONNX Runtime with
 `load-dynamic` (same as `embeddings`): the shared library resolves at
 runtime — point `ORT_DYLIB_PATH` at it when it is not next to the
 executable. Model files are **user-supplied; SORYN never downloads**.
-Each feature reads a model directory from an env var, registered as
-plannable, permission-gated registry capabilities in either case:
+Each feature reads a model directory from the `soryn.toml` config file
+(see "Model configuration" above), registered as plannable,
+permission-gated registry capabilities in either case:
 
 | Capability            | Feature      | Env var                       | Expected files in the directory |
 | --------------------- | ------------ | ----------------------------- | ------------------------------- |

@@ -21,6 +21,7 @@ use crate::backend::{
     TranscriptionBackend, UnavailableBackend,
 };
 use crate::bm25::Bm25Index;
+use crate::config::ModelDirs;
 use crate::embeddings::StubEmbeddingBackend;
 pub use crate::hybrid::ScoredHit;
 
@@ -232,10 +233,12 @@ pub fn register_vision_embed_capability(
     pollster::block_on(registry.register(capability))
 }
 
-/// Model-directory env vars — model files are user-supplied; SORYN
-/// never downloads. Assembly sites (the UI bridge) read these; when
-/// unset, the capabilities still register behind the unavailable stub,
-/// so the catalog is identical with or without a model configured.
+/// Model-directory env vars — overrides for the `soryn.toml` config
+/// file ([`crate::config`]); CI points backends at models without
+/// touching a config file. Assembly sites (the UI bridge) read the
+/// resolved [`ModelDirs`]; when a kind is unconfigured, the capability
+/// still registers behind the unavailable stub, so the catalog is
+/// identical with or without a model configured.
 pub const TRANSCRIBE_MODEL_DIR_ENV: &str = "SORYN_TRANSCRIBE_MODEL_DIR";
 pub const VISION_MODEL_DIR_ENV: &str = "SORYN_VISION_MODEL_DIR";
 /// Sentence-transformer model directory for the text-embedding encoder
@@ -245,74 +248,78 @@ pub const VISION_MODEL_DIR_ENV: &str = "SORYN_VISION_MODEL_DIR";
 pub const EMBEDDING_MODEL_DIR_ENV: &str = "SORYN_EMBEDDING_MODEL_DIR";
 
 /// Transcription backend for assembly: the real Whisper backend when
-/// the `transcribe` feature is compiled and the env var names a model
-/// directory; the unavailable stub otherwise (degradation is the
+/// the `transcribe` feature is compiled and the resolved dirs name a
+/// model directory; the unavailable stub otherwise (degradation is the
 /// design — a configured-but-incomplete directory degrades with the
 /// probe's reason from the backend itself).
-pub fn transcription_backend_from_env() -> SharedTranscriptionBackend {
+pub fn transcription_backend_from_dirs(dirs: &ModelDirs) -> SharedTranscriptionBackend {
     #[cfg(feature = "transcribe")]
     {
-        if let Some(dir) = std::env::var_os(TRANSCRIBE_MODEL_DIR_ENV) {
-            return Arc::new(crate::transcribe::WhisperBackend::new(dir));
+        if let Some(dir) = &dirs.transcribe {
+            return Arc::new(crate::transcribe::WhisperBackend::new(dir.clone()));
         }
     }
+    let _ = dirs;
     Arc::new(UnavailableBackend::new(
         "whisper-onnx",
         "none",
         "whisper (onnx-community export)",
-        "not configured: compile the `transcribe` feature and set SORYN_TRANSCRIBE_MODEL_DIR to a user-supplied model directory",
+        "not configured: compile the `transcribe` feature and set `models.transcribe` in soryn.toml (or SORYN_TRANSCRIBE_MODEL_DIR) to a user-supplied model directory",
     ))
 }
 
-/// CLIP image-embedding backend for assembly (`vision` feature +
-/// `SORYN_VISION_MODEL_DIR`).
-pub fn vision_embedding_backend_from_env() -> SharedImageEmbeddingBackend {
+/// CLIP image-embedding backend for assembly (`vision` feature + a
+/// configured model directory).
+pub fn vision_embedding_backend_from_dirs(dirs: &ModelDirs) -> SharedImageEmbeddingBackend {
     #[cfg(feature = "vision")]
     {
-        if let Some(dir) = std::env::var_os(VISION_MODEL_DIR_ENV) {
-            return Arc::new(crate::vision::ClipBackend::new(dir));
+        if let Some(dir) = &dirs.vision {
+            return Arc::new(crate::vision::ClipBackend::new(dir.clone()));
         }
     }
+    let _ = dirs;
     Arc::new(UnavailableBackend::new(
         "clip-onnx",
         "none",
         "CLIP vision tower (onnx-community export)",
-        "not configured: compile the `vision` feature and set SORYN_VISION_MODEL_DIR to a user-supplied model directory",
+        "not configured: compile the `vision` feature and set `models.vision` in soryn.toml (or SORYN_VISION_MODEL_DIR) to a user-supplied model directory",
     ))
 }
 
-/// OCR backend for assembly (`vision` feature + `SORYN_VISION_MODEL_DIR`).
-pub fn ocr_backend_from_env() -> SharedOcrBackend {
+/// OCR backend for assembly (`vision` feature + a configured model
+/// directory).
+pub fn ocr_backend_from_dirs(dirs: &ModelDirs) -> SharedOcrBackend {
     #[cfg(feature = "vision")]
     {
-        if let Some(dir) = std::env::var_os(VISION_MODEL_DIR_ENV) {
-            return Arc::new(crate::vision::PaddleOcrBackend::new(dir));
+        if let Some(dir) = &dirs.vision {
+            return Arc::new(crate::vision::PaddleOcrBackend::new(dir.clone()));
         }
     }
+    let _ = dirs;
     Arc::new(UnavailableBackend::new(
         "paddleocr-onnx",
         "none",
         "PaddleOCR det+rec (ONNX export)",
-        "not configured: compile the `vision` feature and set SORYN_VISION_MODEL_DIR to a user-supplied model directory",
+        "not configured: compile the `vision` feature and set `models.vision` in soryn.toml (or SORYN_VISION_MODEL_DIR) to a user-supplied model directory",
     ))
 }
 
 /// Text-embedding backend for assembly (stage 5): the real ONNX encoder
-/// when the `embeddings` feature is compiled and
-/// `SORYN_EMBEDDING_MODEL_DIR` names a model directory; the deterministic
+/// when the `embeddings` feature is compiled and a model directory is
+/// configured (config file or env override); the deterministic
 /// hashed-n-gram stub otherwise — the zero-config fallback. The stub
 /// reports `Unavailable` unless a file exists at its model path, so a
 /// configured-but-absent model still degrades with a typed reason
 /// (never a fake embedding pretending to be the real thing).
-pub fn embedding_backend_from_env() -> SharedEmbeddingBackend {
+pub fn embedding_backend_from_dirs(dirs: &ModelDirs) -> SharedEmbeddingBackend {
     #[cfg(feature = "embeddings")]
     {
-        if let Some(dir) = std::env::var_os(EMBEDDING_MODEL_DIR_ENV) {
-            return Arc::new(crate::encoder::OnnxEmbeddingBackend::new(dir));
+        if let Some(dir) = &dirs.embedding {
+            return Arc::new(crate::encoder::OnnxEmbeddingBackend::new(dir.clone()));
         }
     }
-    let model_path = match std::env::var_os(EMBEDDING_MODEL_DIR_ENV) {
-        Some(dir) => std::path::PathBuf::from(dir).join("model.onnx"),
+    let model_path = match &dirs.embedding {
+        Some(dir) => dir.join("model.onnx"),
         None => std::path::PathBuf::from("models/embeddings/model.onnx"),
     };
     Arc::new(StubEmbeddingBackend::new(model_path))
@@ -395,33 +402,35 @@ pub fn register_vision_ocr_capability(
 
 pub const CHAT_CAPABILITY: &str = "chat.respond";
 
-/// Model-directory env var for chat (`chat` feature + a user-supplied
+/// Model-directory env var for chat — the override for the config
+/// file's `models.chat` (`chat` feature + a user-supplied
 /// Qwen2/Llama-class directory).
 pub const CHAT_MODEL_DIR_ENV: &str = "SORYN_CHAT_MODEL_DIR";
 
 /// Shared chat backend for capability assembly.
 pub type SharedChatBackend = Arc<dyn ChatBackend>;
 
-/// Candle chat backend for assembly (`chat` feature +
-/// `SORYN_CHAT_MODEL_DIR`); the unavailable stub otherwise — same
-/// pattern as the other model-backed backends above.
-pub fn chat_backend_from_env() -> SharedChatBackend {
+/// Candle chat backend for assembly (`chat` feature + a configured
+/// model directory); the unavailable stub otherwise — same pattern as
+/// the other model-backed backends above.
+pub fn chat_backend_from_dirs(dirs: &ModelDirs) -> SharedChatBackend {
     #[cfg(feature = "chat")]
     {
-        if let Some(dir) = std::env::var_os(CHAT_MODEL_DIR_ENV) {
+        if let Some(dir) = &dirs.chat {
             return Arc::new(crate::chat::CandleChatBackend::new(
                 crate::chat::CandleChatConfig {
-                    model_dir: dir.into(),
+                    model_dir: dir.clone(),
                     ..Default::default()
                 },
             ));
         }
     }
+    let _ = dirs;
     Arc::new(UnavailableBackend::new(
         "candle-chat",
         "none",
         "Qwen2/Llama-class (candle)",
-        "not configured: compile the `chat` feature and set SORYN_CHAT_MODEL_DIR to a user-supplied model directory",
+        "not configured: compile the `chat` feature and set `models.chat` in soryn.toml (or SORYN_CHAT_MODEL_DIR) to a user-supplied model directory",
     ))
 }
 
@@ -632,7 +641,7 @@ mod tests {
         let registry = Arc::new(CapabilityRegistry::new());
         register_embed_text_capability(
             &registry,
-            embedding_backend_from_env(),
+            embedding_backend_from_dirs(&ModelDirs::default()),
             Scope::new(EMBED_TEXT_CAPABILITY),
         )
         .expect("registers");
@@ -657,8 +666,13 @@ mod tests {
     #[tokio::test]
     async fn embed_capability_zero_config_falls_back_to_the_stub() {
         // Default build: no `embeddings` feature, so the stub is the
-        // assembly result regardless of the env var.
-        assert_eq!(embedding_backend_from_env().info().name, "stub-embeddings");
+        // assembly result regardless of the resolved dirs.
+        assert_eq!(
+            embedding_backend_from_dirs(&ModelDirs::default())
+                .info()
+                .name,
+            "stub-embeddings"
+        );
 
         // With a placeholder model file the stub answers hashed vectors.
         let dir = std::env::temp_dir().join("soryn-ai-embed-cap-test");
