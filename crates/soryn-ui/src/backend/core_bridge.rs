@@ -183,22 +183,27 @@ pub fn stage1_registry(
     // configured model directory they register behind the unavailable
     // stub — the catalog is identical either way (degradation is the
     // design); each capability requires its own scope, granted through
-    // the approval flow like the kernel scopes.
+    // the approval flow like the kernel scopes. Model directories
+    // resolve once for all AI capabilities (D5.4): the `soryn.toml`
+    // `[models]` table, overridden per kind by the `SORYN_*_MODEL_DIR`
+    // env vars (CI). A config file that fails to parse is a startup
+    // failure naming the path — never a silently ignored config.
+    let model_dirs = soryn_ai::ModelDirs::load().expect("soryn.toml [models] section must parse");
     soryn_ai::register_transcribe_capability(
         &registry,
-        soryn_ai::transcription_backend_from_env(),
+        soryn_ai::transcription_backend_from_dirs(&model_dirs),
         soryn_core::Scope::new(soryn_ai::TRANSCRIBE_CAPABILITY),
     )
     .expect("transcribe.audio must register");
     soryn_ai::register_vision_embed_capability(
         &registry,
-        soryn_ai::vision_embedding_backend_from_env(),
+        soryn_ai::vision_embedding_backend_from_dirs(&model_dirs),
         soryn_core::Scope::new(soryn_ai::VISION_EMBED_CAPABILITY),
     )
     .expect("vision.embed_image must register");
     soryn_ai::register_vision_ocr_capability(
         &registry,
-        soryn_ai::ocr_backend_from_env(),
+        soryn_ai::ocr_backend_from_dirs(&model_dirs),
         soryn_core::Scope::new(soryn_ai::VISION_OCR_CAPABILITY),
     )
     .expect("vision.extract_text must register");
@@ -228,15 +233,17 @@ pub fn stage1_registry(
     fs_events.spawn_pump(Arc::clone(&registry));
 
     // Chat (D5.2): the real Candle generation backend when the `chat`
-    // feature is compiled and `SORYN_CHAT_MODEL_DIR` names a model
-    // directory; the unavailable stub otherwise (same owning-crate
-    // pattern as the other model-backed capabilities). Per-token deltas
-    // aggregate into the one-shot capability reply until the registry
-    // carries a streaming transport; the shell surfaces the typed
-    // failure when no model is configured — no canned answers.
+    // feature is compiled and a chat model directory is configured
+    // (`models.chat` in soryn.toml, or its env override — see the D5.4
+    // resolution above); the unavailable stub otherwise (same
+    // owning-crate pattern as the other model-backed capabilities).
+    // Per-token deltas aggregate into the one-shot capability reply
+    // until the registry carries a streaming transport; the shell
+    // surfaces the typed failure when no model is configured — no
+    // canned answers.
     soryn_ai::register_chat_capability(
         &registry,
-        soryn_ai::chat_backend_from_env(),
+        soryn_ai::chat_backend_from_dirs(&model_dirs),
         soryn_core::Scope::new(SHELL_SCOPE),
     )
     .expect("chat.respond must register");

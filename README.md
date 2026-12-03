@@ -133,9 +133,11 @@ Windows), extract, and run `soryn-ui.exe`.
 - **Needs a local model (user-supplied, never downloaded):** embeddings,
   chat (Candle), transcription (Whisper), and vision (CLIP/PaddleOCR).
   Build with the matching `soryn-ai` feature and place the model files
-  where the backend probes (see `crates/soryn-ai/README.md`); without a
-  model the affected backends report `Unavailable` and everything else
-  keeps working.
+  where the backend probes (`crates/soryn-ai/README.md`). Point the
+  backends at their models with a `soryn.toml` file next to the
+  executable (the `[models]` table); the `SORYN_*_MODEL_DIR` env vars
+  override it per model kind. Without a model the affected backends
+  report `Unavailable` and everything else keeps working.
 - **Optional driver:** the kernel minifilter for file-event capture is a
   separate download and is not required for the app to run; the
   user-mode fallback watcher covers file events without it.
