@@ -96,5 +96,13 @@
     <Inf Include="sorynfs.inf" />
   </ItemGroup>
 
+  <!-- The built .sys must land in the Inf2Cat package folder next to the
+       stamped INF, or inf2cat's signability test fails with 22.9.1
+       ("missing or cannot be decompressed from source media"). The WDK
+       packaging target copies @(FilesToPackage) into the package dir. -->
+  <ItemGroup>
+    <FilesToPackage Include="$(TargetPath)" />
+  </ItemGroup>
+
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
