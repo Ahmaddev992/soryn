@@ -171,6 +171,63 @@ jobs:
   # any cargo-produced object, so the mixed-ABI assert above stays
   # meaningful. SignMode=Off — no signing in CI, no signing claims; load,
   # Verifier, and HVCI are owner-VM gates.
+  soryn-harness:
+    name: driver validation harness (dry-run)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: gate
+        name: Gate to driver/workflow changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            git fetch --no-tags origin "${{ github.base_ref }}"
+            changed="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" \
+              | grep -E '^(driver/|\.github/workflows/soryn\.yml)' || true)"
+          else
+            before="${{ github.event.before }}"
+            if [[ -z "$before" || "$before" == 0000000000000000000000000000000000000000 ]]; then
+              changed="driver/"   # new branch: validate the tree
+            else
+              changed="$(git diff --name-only "$before" HEAD \
+                | grep -E '^(driver/|\.github/workflows/soryn\.yml)' || true)"
+            fi
+          fi
+          if [[ -n "$changed" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Pester 5 is not preinstalled on the runner images; pin the floor.
+      - name: Install Pester
+        if: steps.gate.outputs.run == 'true'
+        shell: pwsh
+        run: Install-Module -Name Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force -SkipPublisherCheck
+
+      # The plan builders are pure, so the suite runs without a VM: it asserts
+      # the exact commands against the docs/driver runbooks.
+      - name: Harness unit tests (Pester)
+        if: steps.gate.outputs.run == 'true'
+        shell: pwsh
+        run: |
+          Import-Module Pester -MinimumVersion 5.5.0
+          $config = New-PesterConfiguration
+          $config.Run.Path = 'driver/harness/tests'
+          $config.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $config -CI
+
+      # Plan mode: every stage of every runbook, printed with its source,
+      # executing nothing. Proves the whole matrix plans clean end to end.
+      - name: Harness dry-run plan (all stages)
+        if: steps.gate.outputs.run == 'true'
+        shell: pwsh
+        run: |
+          pwsh driver/harness/Invoke-SorynValidation.ps1 -Stage all -DryRun
+          pwsh driver/harness/Invoke-SorynValidation.ps1 -ListStages
+
   soryn-wdk:
     name: WDK minifilter compile
     runs-on: windows-2022

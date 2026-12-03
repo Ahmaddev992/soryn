@@ -12,6 +12,7 @@ distribution.
 | [`verifier-matrix.md`](verifier-matrix.md) | Driver Verifier staged matrix (Special Pool … Deadlock Detection; Low-Resources as a separate pass) |
 | [`hvci-checklist.md`](hvci-checklist.md) | HVCI/Memory-Integrity compatibility (Nx pool, no WX sections, Code Integrity watch) |
 | [`kernel-debug-vm.md`](kernel-debug-vm.md) | Disposable Hyper-V test VM, snapshot-per-stage discipline, WinDbg named-pipe kernel debugging |
+| [`driver/harness/`](../../driver/harness/README.md) | Stage-4 D4.1 validation harness — every runbook step scripted; re-run the VM pass as one command, dry-run/plan mode runs in CI |
 | [`sysimage-cold-start.md`](../sysimage-cold-start.md) | Julia sysimage cold-start measurement (stage-2 deferral), measured against the lab sidecar |
 
 ## Naming (reconciled with D5)
