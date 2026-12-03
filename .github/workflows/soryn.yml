@@ -191,6 +191,13 @@ jobs:
       - name: Runbook verification (docs/driver vs pipeline)
         run: python3 driver/signing/cli.py verify-runbook
 
+      # Stage-4 D4.4: the driver download's layout contract — package
+      # round-trip (unsigned + signed layouts), tamper rejection,
+      # checksum sidecar, and instruction/runbook agreement. Same
+      # certificate-free discipline as the signing dry-run above.
+      - name: Distribution packaging tests
+        run: python3 driver/distribution/tests.py
+
   # Stage-3 D5: compile-only WDK build of the C minifilter. Gated inside
   # the job to driver/workflow changes so Rust-only PRs never pay for it
   # (the workflow-level path filter only gates the soryn/** tree). The

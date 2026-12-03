@@ -1,21 +1,26 @@
 # D4: downloadable Windows release build.
 #
-# Produces a versioned release ZIP of the soryn-ui desktop app plus a
-# SHA-256 checksum sidecar, and publishes both:
-#   - every run: workflow artifact (visible on the run page, PRs included)
-#   - main pushes: a GitHub Release marked prerelease, tag v<version>-alpha.<run_number>
+# Produces TWO versioned release ZIPs, each with a SHA-256 checksum
+# sidecar:
+#   - soryn-<version>-x86_64-windows.zip — the soryn-ui desktop app
+#   - soryn-driver-<version>-x86_64-windows.zip — the optional sorynfs
+#     minifilter download (stage-4 D4.4), packaged by
+#     driver/distribution/package.py with the same layout the
+#     attestation-signed build will use. In CI the driver is UNSIGNED
+#     (SignMode=Off) — the ZIP's STATUS.txt says so plainly; the signed
+#     package (D4.3 pipeline output) replaces it at the distribution gate.
+#
+# Publishing (both ZIPs, one prerelease):
+#   - every run: workflow artifacts (visible on the run page, PRs included)
+#   - main pushes: the `release` job publishes a GitHub prerelease,
+#     tag v<version>-alpha.<run_number>
 #
 # Kept in a SEPARATE workflow file from soryn.yml on purpose: the WDK
 # minifilter job's path gate watches .github/workflows/soryn.yml, so
-# changes here never trigger the mid-repair driver build.
-#
-# What ships in the ZIP (per the OD-5 findings doc, art_ucu1K6lo):
-#   - soryn-ui.exe only. The default build has zero native runtime
-#     dependencies: soryn-ai's ONNX/Candle backends are feature-gated off
-#     (ort uses load-dynamic and degrades to BackendStatus::Unavailable
-#     without its DLL), Rust's MSVC CRT is statically linked, and a
-#     native iced/wgpu app needs no WebView2. wgpu runs on the user's
-#     GPU; no software fallback (lavapipe/WARP) is shipped.
+# changes here never trigger the mid-repair driver build. The pinned-WDK
+# recipe below mirrors soryn.yml's soryn-wdk job (same NuGet pin, same
+# msbuild flags) — it lives here because the release flow owns
+# distribution packaging, not the compile gate.
 name: build-windows
 
 on:
@@ -35,8 +40,16 @@ permissions:
   contents: write # required to create the prerelease on main pushes
 
 jobs:
+  # App build. What ships in the ZIP (per the OD-5 findings doc,
+  # art_ucu1K6lo): soryn-ui.exe only. The default build has zero native
+  # runtime dependencies: soryn-ai's ONNX/Candle backends are
+  # feature-gated off (ort uses load-dynamic and degrades to
+  # BackendStatus::Unavailable without its DLL), Rust's MSVC CRT is
+  # statically linked, and a native iced/wgpu app needs no WebView2.
+  # wgpu runs on the user's GPU; no software fallback (lavapipe/WARP) is
+  # shipped.
   build-windows:
-    name: build-windows (release ZIP + checksum)
+    name: build-windows (app ZIP + checksum)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -98,31 +111,129 @@ jobs:
             ${{ steps.package.outputs.checksum }}
           if-no-files-found: error
 
-      # Release publishing only on main: PR heads get the artifact above,
-      # never a tag or release.
-      - name: Publish prerelease (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  # Stage-4 D4.4: the optional driver download, packaged with the same
+  # layout the attestation-signed build will use
+  # (driver/distribution/package.py is the single definition). CI builds
+  # the driver with SignMode=Off — the ZIP is UNSIGNED and STATUS.txt
+  # says so; `package.py check` runs here as the layout gate, and the
+  # signed build (D4.3 pipeline output) is packaged with `--signed` on
+  # the signing host and verified by the same check.
+  driver-package:
+    name: driver-package (unsigned driver ZIP + checksum)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      # tomllib requires 3.11+; pin so the job does not depend on the
+      # runner image's default python (same pin as soryn-signing-dryrun).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned WDK + SDK NuGet packages (10.0.26100.6584)
+        # Mirrors soryn.yml's soryn-wdk job: no setup-wdk action exists
+        # and the image's preinstalled WDK is broken for this toolset —
+        # pin via packages.config + Directory.Build.props.
+        run: nuget restore driver\packages.config -PackagesDirectory driver\packages
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build the minifilter (compile-only, unsigned)
+        run: msbuild driver\sorynfs\sorynfs.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=WindowsKernelModeDriver10.0 /p:SignMode=Off /p:WindowsTargetPlatformVersion=10.0.26100.6584 /m
+
+      - name: Read workspace version
+        id: version
+        shell: pwsh
+        run: |
+          $line = (Get-Content Cargo.toml | Select-String -Pattern '^\s*version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          "version=$line" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Package driver ZIP + checksum (layout-checked)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = "${{ steps.version.outputs.version }}"
+          python driver/distribution/package.py build `
+            --build-dir driver/sorynfs/build/Release `
+            --version $version --out dist --unsigned
+          python driver/distribution/package.py check `
+            --zip "dist/soryn-driver-$version-x86_64-windows.zip" --unsigned
+          Get-Content "dist/soryn-driver-$version-x86_64-windows.zip.sha256"
+
+      - name: Upload workflow artifact (every run)
+        uses: actions/upload-artifact@v4
+        with:
+          name: soryn-driver-${{ steps.version.outputs.version }}-x86_64-windows
+          path: |
+            dist/soryn-driver-${{ steps.version.outputs.version }}-x86_64-windows.zip
+            dist/soryn-driver-${{ steps.version.outputs.version }}-x86_64-windows.zip.sha256
+          if-no-files-found: error
+
+  # Release publishing only on main: PR heads get the artifacts above,
+  # never a tag or release. Aggregates the app and driver packages into
+  # ONE prerelease so the optional driver download ships alongside the
+  # app (D4.4). run_number is shared by all jobs of the run, so the tag
+  # matches what a single-job publish produced before.
+  release:
+    name: release (app + optional driver prerelease)
+    needs: [build-windows, driver-package]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read workspace version
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(grep -oP '^\s*version\s*=\s*"\K[^"]+' Cargo.toml | head -1)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Download all package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Flatten and verify the release set
+        run: |
+          set -euo pipefail
+          find dist -mindepth 2 -type f -exec mv {} dist/ \;
+          find dist -mindepth 1 -type d -empty -delete
+          version="${{ steps.version.outputs.version }}"
+          for f in \
+            "soryn-$version-x86_64-windows.zip" \
+            "soryn-$version-x86_64-windows.zip.sha256" \
+            "soryn-driver-$version-x86_64-windows.zip" \
+            "soryn-driver-$version-x86_64-windows.zip.sha256"; do
+            test -f "dist/$f" || { echo "missing release asset: $f"; exit 1; }
+          done
+          ls -la dist
+
+      - name: Publish prerelease
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.version.outputs.version }}-alpha.${{ github.run_number }}
           name: SORYN v${{ steps.version.outputs.version }}-alpha.${{ github.run_number }} (Windows prerelease)
           prerelease: true
           generate_release_notes: true
-          files: |
-            ${{ steps.package.outputs.zip }}
-            ${{ steps.package.outputs.checksum }}
+          files: dist/*
           body: |
             Downloadable Windows build of the SORYN desktop app (soryn-ui), version ${{ steps.version.outputs.version }}.
 
-            ## Install
-            1. Download the ZIP and its `.sha256` checksum from the assets below.
+            ## Install (app)
+            1. Download `soryn-<version>-x86_64-windows.zip` and its `.sha256` checksum from the assets below.
             2. Verify the checksum: `sha256sum -c <zip>.sha256` (or `Get-FileHash` on Windows).
             3. Extract and run `soryn-ui.exe`.
+
+            ## Optional driver (separate download)
+            `soryn-driver-<version>-x86_64-windows.zip` is the kernel minifilter for file-event capture. It is **not required** — without it the app uses the user-mode watcher and everything else keeps working. Install/uninstall steps are in the ZIP (`INSTALL.txt` / `UNINSTALL.txt`, mirroring `docs/driver/rollback-runbook.md`).
+
+            **Attestation status:** the driver ZIP in CI builds is **unsigned** (compile-only, `SignMode=Off`) — its `STATUS.txt` states this, and it loads only with test signing enabled. The attestation-signed package (Microsoft Partner Center, per `docs/driver/signing-pipeline.md`) ships in this slot with an updated `STATUS.txt` once signing completes.
 
             ## Run notes
             - **Works out of the box:** local file search (BM25), the iced shell and wgpu scene renderer (uses your GPU), automation and plugin hosts, shared-memory rings.
             - **Needs a local model (user-supplied, never downloaded):** embeddings, chat (Candle), transcription (Whisper), vision (CLIP/PaddleOCR). Without a model the affected backends report Unavailable and everything else keeps working.
-            - **Optional driver:** the kernel minifilter for file-event capture is a separate download and is not required for the app to run.
 
             ## SmartScreen
-            The executable is unsigned; Windows may show "Windows protected your PC". Download only from this Releases page, verify the checksum, then choose **More info → Run anyway**.
+            The app executable is unsigned; Windows may show "Windows protected your PC". Download only from this Releases page, verify the checksum, then choose **More info → Run anyway**. Driver packages installed with `pnputil` are not SmartScreen-gated; the driver's signature status is documented in its `STATUS.txt`.
