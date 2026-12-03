@@ -140,20 +140,27 @@ cargo test -p soryn-ai --features embeddings --test embedding_quality -- --nocap
 ## Chat models (stage 5)
 
 The `chat` feature runs Candle generation over a local instruction-tuned
-model directory: `model.safetensors` (or `model-*.safetensors` shards),
-`config.json`, and `tokenizer.json`. The `model_type` field of
-`config.json` selects the architecture — `qwen2` or `llama` are
-supported; anything else fails typed with the supported list. Streaming
-deltas feed the shell and the measurement harness; device selection
-follows the fallback chain GPU → CPU → `Unavailable`.
+model directory. Two layouts work:
+
+- **Safetensors** — `model.safetensors` (or `model-*.safetensors`
+  shards), `config.json`, and `tokenizer.json`. The `model_type` field
+  of `config.json` selects the architecture — `qwen2`, `llama`, or
+  `phi3`; anything else fails typed with the supported list.
+- **GGUF (quantized)** — one `*.gguf` container plus `tokenizer.json`
+  in the same directory (candle has no GGUF tokenizer reader). The
+  container's `general.architecture` metadata selects the architecture
+  — currently `phi3`; anything else fails typed.
+
+Streaming deltas feed the shell and the measurement harness; device
+selection follows the fallback chain GPU → CPU → `Unavailable`.
 
 | Capability    | Feature | Env override             | Expected files in the directory                                        |
 | ------------- | ------- | ------------------------ | ---------------------------------------------------------------------- |
-| `chat.respond` | `chat` | `SORYN_CHAT_MODEL_DIR`   | `model.safetensors` or `model-*.safetensors`, `config.json` (`model_type` `qwen2`/`llama`), `tokenizer.json` |
+| `chat.respond` | `chat` | `SORYN_CHAT_MODEL_DIR`   | `model.safetensors` or `model-*.safetensors` + `config.json` + `tokenizer.json`, **or** one `*.gguf` container + `tokenizer.json` |
 
 The recommended default — owner-confirmed Phi-3-mini-4k-instruct, 3.8B,
-4-bit (~2.2 GiB GGUF) — needs the quantized GGUF load path, which is not
-implemented yet; the loadable-today recommendation is the Qwen2-class
+4-bit (~2.2 GiB GGUF) — loads through the quantized GGUF path above; the
+heavier loadable-today alternative is the Qwen2-class
 `Qwen/Qwen2.5-3B-Instruct` layout (~6.2 GB, two shards). Both are pinned
 in the acquisition manifest, with the SHA-256-verified download command
 and the Llama-class alternative documented in
