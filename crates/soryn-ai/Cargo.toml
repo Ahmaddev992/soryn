@@ -21,8 +21,10 @@ tokio.workspace = true
 # zero model downloads and no native runtimes, keeping CI offline-safe.
 [features]
 default = []
-# ONNX Runtime embedding encoder (ort + ndk or system ONNX libs)
-embeddings = ["dep:ort"]
+# ONNX Runtime embedding encoder (ort + ndk or system ONNX libs) +
+# the model's Hugging Face tokenizer (tokenizer.json ships with the
+# same user-supplied model directory)
+embeddings = ["dep:ort", "dep:tokenizers"]
 # Candle chat generation (candle-core + candle-transformers)
 chat = ["dep:candle-core", "dep:candle-transformers", "dep:tokenizers"]
 # Whisper transcription (ONNX encoder/decoder + audio decode/resample +

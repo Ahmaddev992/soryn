@@ -146,3 +146,97 @@ mod tests {
         assert!(ids.is_empty());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Embedding post-processing (shared by the feature-gated ONNX encoder)
+// ---------------------------------------------------------------------------
+
+/// Mean pooling over an encoder's token states: a weighted average of
+/// the per-token hidden vectors, where the attention mask (1 = real
+/// token, 0 = padding) picks which states count. This is the pooling
+/// sentence-transformers applies before cosine similarity.
+///
+/// `hidden` is the flattened `[1, tokens, hidden_size]` output of a
+/// BERT-style encoder (batch 1), `mask` is the per-token attention
+/// mask. Tokens with a zero mask contribute nothing; an empty or
+/// zeroed mask yields a zero vector, which the index scores as 0.
+pub fn mean_pool(hidden: &[f32], mask: &[f32], hidden_size: usize) -> Vec<f32> {
+    if hidden_size == 0 || !hidden.len().is_multiple_of(hidden_size) {
+        // Shape contract violated: a zero vector is the honest answer —
+        // it scores 0 against everything instead of a wrong match.
+        return vec![0.0; hidden_size];
+    }
+    let tokens = hidden.len() / hidden_size;
+    let mut pooled = vec![0.0_f32; hidden_size];
+    let mut total_weight = 0.0_f32;
+    for token in 0..tokens {
+        let weight = mask.get(token).copied().unwrap_or(1.0);
+        total_weight += weight;
+        for (dim, slot) in pooled.iter_mut().enumerate() {
+            *slot += weight * hidden[token * hidden_size + dim];
+        }
+    }
+    if total_weight > 0.0 {
+        for value in &mut pooled {
+            *value /= total_weight;
+        }
+    }
+    pooled
+}
+
+/// L2-normalize a vector in place; a zero vector stays zero (it is
+/// orthogonal to everything, so the index filters it out).
+pub fn l2_normalize(vector: &mut [f32]) {
+    let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for value in vector {
+            *value /= norm;
+        }
+    }
+}
+
+#[cfg(test)]
+mod pooling_tests {
+    use super::{l2_normalize, mean_pool};
+
+    #[test]
+    fn mean_pool_ignores_padding_tokens() {
+        // Two tokens of [1, 1] and [3, 3], one padding token of [100,
+        // 100]: the padding must not drag the mean.
+        let hidden = [1.0, 1.0, 3.0, 3.0, 100.0, 100.0];
+        let mask = [1.0, 1.0, 0.0];
+        let pooled = mean_pool(&hidden, &mask, 2);
+        assert_eq!(pooled, vec![2.0, 2.0]);
+    }
+
+    #[test]
+    fn mean_pool_without_mask_averages_everything() {
+        let hidden = [2.0, 0.0, 4.0, 6.0];
+        let pooled = mean_pool(&hidden, &[], 2);
+        assert_eq!(pooled, vec![3.0, 3.0]);
+    }
+
+    #[test]
+    fn mean_pool_all_padding_yields_zero_vector() {
+        let pooled = mean_pool(&[5.0, 5.0, 5.0], &[0.0, 0.0, 0.0], 1);
+        assert_eq!(pooled, vec![0.0]);
+    }
+
+    #[test]
+    fn mean_pool_bad_shape_yields_zero_vector_not_garbage() {
+        // hidden_size that does not divide the buffer length.
+        let pooled = mean_pool(&[1.0, 2.0, 3.0], &[1.0, 1.0], 2);
+        assert_eq!(pooled, vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn l2_normalize_unit_and_zero() {
+        let mut vector = vec![3.0, 4.0];
+        l2_normalize(&mut vector);
+        assert_eq!(vector, vec![0.6, 0.8]);
+
+        let mut zero = vec![0.0, 0.0];
+        l2_normalize(&mut zero);
+        assert_eq!(zero, vec![0.0, 0.0]);
+    }
+}

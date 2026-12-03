@@ -17,9 +17,11 @@ use serde_json::{json, Value};
 use soryn_core::{CapabilityMetadata, CapabilityRegistry, CoreError, RegisteredCapability, Scope};
 
 use crate::backend::{
-    BackendStatus, ImageEmbeddingBackend, OcrBackend, TranscriptionBackend, UnavailableBackend,
+    BackendStatus, EmbeddingBackend, ImageEmbeddingBackend, OcrBackend, TranscriptionBackend,
+    UnavailableBackend,
 };
 use crate::bm25::Bm25Index;
+use crate::embeddings::StubEmbeddingBackend;
 pub use crate::hybrid::ScoredHit;
 
 /// Registry name the shell drives.
@@ -118,6 +120,9 @@ pub fn register_search_capability(
 pub const TRANSCRIBE_CAPABILITY: &str = "transcribe.audio";
 pub const VISION_EMBED_CAPABILITY: &str = "vision.embed_image";
 pub const VISION_OCR_CAPABILITY: &str = "vision.extract_text";
+/// Text-embedding capability (stage 5): embeds a text into the model's
+/// vector space for indexing and querying.
+pub const EMBED_TEXT_CAPABILITY: &str = "embed.text";
 
 /// A transcription backend whose model may be absent — the registry
 /// capability must degrade with a reason, never fail opaquely. Both
@@ -126,6 +131,7 @@ pub const VISION_OCR_CAPABILITY: &str = "vision.extract_text";
 pub type SharedTranscriptionBackend = Arc<dyn TranscriptionBackend>;
 pub type SharedImageEmbeddingBackend = Arc<dyn ImageEmbeddingBackend>;
 pub type SharedOcrBackend = Arc<dyn OcrBackend>;
+pub type SharedEmbeddingBackend = Arc<dyn EmbeddingBackend>;
 
 /// Status check shared by every model-backed capability handler: an
 /// unavailable or degraded backend becomes a typed failure whose
@@ -232,6 +238,11 @@ pub fn register_vision_embed_capability(
 /// so the catalog is identical with or without a model configured.
 pub const TRANSCRIBE_MODEL_DIR_ENV: &str = "SORYN_TRANSCRIBE_MODEL_DIR";
 pub const VISION_MODEL_DIR_ENV: &str = "SORYN_VISION_MODEL_DIR";
+/// Sentence-transformer model directory for the text-embedding encoder
+/// (`model.onnx` + `tokenizer.json`). When set (with the `embeddings`
+/// feature compiled in) the real ONNX encoder is the default; the
+/// hashed-n-gram stub stays the zero-config fallback.
+pub const EMBEDDING_MODEL_DIR_ENV: &str = "SORYN_EMBEDDING_MODEL_DIR";
 
 /// Transcription backend for assembly: the real Whisper backend when
 /// the `transcribe` feature is compiled and the env var names a model
@@ -284,6 +295,60 @@ pub fn ocr_backend_from_env() -> SharedOcrBackend {
         "PaddleOCR det+rec (ONNX export)",
         "not configured: compile the `vision` feature and set SORYN_VISION_MODEL_DIR to a user-supplied model directory",
     ))
+}
+
+/// Text-embedding backend for assembly (stage 5): the real ONNX encoder
+/// when the `embeddings` feature is compiled and
+/// `SORYN_EMBEDDING_MODEL_DIR` names a model directory; the deterministic
+/// hashed-n-gram stub otherwise — the zero-config fallback. The stub
+/// reports `Unavailable` unless a file exists at its model path, so a
+/// configured-but-absent model still degrades with a typed reason
+/// (never a fake embedding pretending to be the real thing).
+pub fn embedding_backend_from_env() -> SharedEmbeddingBackend {
+    #[cfg(feature = "embeddings")]
+    {
+        if let Some(dir) = std::env::var_os(EMBEDDING_MODEL_DIR_ENV) {
+            return Arc::new(crate::encoder::OnnxEmbeddingBackend::new(dir));
+        }
+    }
+    let model_path = match std::env::var_os(EMBEDDING_MODEL_DIR_ENV) {
+        Some(dir) => std::path::PathBuf::from(dir).join("model.onnx"),
+        None => std::path::PathBuf::from("models/embeddings/model.onnx"),
+    };
+    Arc::new(StubEmbeddingBackend::new(model_path))
+}
+
+/// Register `embed.text` — text into vector, using whichever embedding
+/// backend was assembled. Follows the same degradation contract as the
+/// other model-backed capabilities: a configured-but-absent model fails
+/// typed with its reason; the stub fallback still answers (hashed
+/// n-grams) when its model path exists, so the zero-config capability
+/// stays plannable.
+pub fn register_embed_text_capability(
+    registry: &Arc<CapabilityRegistry>,
+    backend: SharedEmbeddingBackend,
+    scope: Scope,
+) -> Result<(), CoreError> {
+    let metadata = CapabilityMetadata::new(
+        EMBED_TEXT_CAPABILITY,
+        "0.2.0",
+        "Local text embedding into the model's vector space (real ONNX encoder with SORYN_EMBEDDING_MODEL_DIR; deterministic stub fallback)",
+    )
+    .requiring(scope);
+
+    let capability = RegisteredCapability::new(metadata, move |input: Value| {
+        let backend = Arc::clone(&backend);
+        async move {
+            let text = input["text"].as_str().unwrap_or_default();
+            if text.is_empty() {
+                return Err("no text in the request".to_owned());
+            }
+            let vector = backend.embed(text).map_err(|e| e.to_string())?;
+            Ok(json!({ "vector": vector, "dimensions": vector.len() }))
+        }
+    });
+
+    pollster::block_on(registry.register(capability))
 }
 
 /// Register `vision.extract_text` — PaddleOCR text lines in reading
@@ -483,6 +548,75 @@ mod tests {
             matches!(err, CoreError::PermissionDenied { .. }),
             "typed denial, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn embed_capability_denied_without_its_scope() {
+        let registry = Arc::new(CapabilityRegistry::new());
+        register_embed_text_capability(
+            &registry,
+            embedding_backend_from_env(),
+            Scope::new(EMBED_TEXT_CAPABILITY),
+        )
+        .expect("registers");
+        let err = registry
+            .invoke(
+                EMBED_TEXT_CAPABILITY,
+                &Principal::new("test.shell"),
+                json!({ "text": "anything" }),
+            )
+            .await
+            .expect_err("denied without the scope");
+        assert!(
+            matches!(err, CoreError::PermissionDenied { .. }),
+            "typed denial, got {err:?}"
+        );
+    }
+
+    /// The assembly contract on the default (feature-less) build: the
+    /// stub fallback is returned — the zero-config encoder — and through
+    /// it the capability either answers (stub model file present) or
+    /// degrades typed with the stub's unavailable reason.
+    #[tokio::test]
+    async fn embed_capability_zero_config_falls_back_to_the_stub() {
+        // Default build: no `embeddings` feature, so the stub is the
+        // assembly result regardless of the env var.
+        assert_eq!(embedding_backend_from_env().info().name, "stub-embeddings");
+
+        // With a placeholder model file the stub answers hashed vectors.
+        let dir = std::env::temp_dir().join("soryn-ai-embed-cap-test");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let model_path = dir.join("model.onnx");
+        std::fs::write(&model_path, b"placeholder").expect("write stub model");
+
+        let registry = Arc::new(CapabilityRegistry::new());
+        register_embed_text_capability(
+            &registry,
+            Arc::new(StubEmbeddingBackend::new(&model_path)),
+            Scope::new(EMBED_TEXT_CAPABILITY),
+        )
+        .expect("registers");
+        let user = Principal::new("test.shell");
+        soryn_core::grant_scope(&registry, user.clone(), Scope::new(EMBED_TEXT_CAPABILITY));
+
+        let out = registry
+            .invoke(EMBED_TEXT_CAPABILITY, &user, json!({ "text": "hello" }))
+            .await
+            .expect("stub fallback answers when its model path exists");
+        assert!(out["vector"].is_array());
+        assert!(out["dimensions"].is_number());
+
+        // Empty text is a typed failure, never a fabricated vector.
+        let err = registry
+            .invoke(EMBED_TEXT_CAPABILITY, &user, json!({ "text": "" }))
+            .await
+            .expect_err("empty text must fail typed");
+        assert!(
+            matches!(err, CoreError::CapabilityFailed { .. }),
+            "typed failure, got {err:?}"
+        );
+
+        std::fs::remove_file(&model_path).ok();
     }
 
     #[tokio::test]

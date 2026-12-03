@@ -10,7 +10,7 @@ time, no model downloads in the default build.
 | Module        | What it provides                                                                             |
 | ------------- | -------------------------------------------------------------------------------------------- |
 | `bm25`        | In-memory Okapi BM25 lexical index with incremental add/remove and scored queries             |
-| `embeddings`  | `VectorIndex` (cosine similarity) plus the deterministic stage-0 `StubEmbeddingBackend`       |
+| `embeddings`  | `VectorIndex` (cosine similarity), the deterministic stage-0 `StubEmbeddingBackend`, and the real `OnnxEmbeddingBackend` (`embeddings` feature) |
 | `backend`     | `EmbeddingBackend` / `ChatBackend` / `TranscriptionBackend` / `ImageEmbeddingBackend` / `OcrBackend` traits and the `BackendStatus` degradation contract |
 | `hybrid`      | `HybridSearch` fusing scorer outputs (reciprocal-rank or weighted) with per-scorer weights    |
 | `pipeline`    | Pure pre/post-processing: log-mel spectrogram + FFT, resampling, tokenizer fixtures, CLIP preprocessing, OCR CTC decode |
@@ -23,7 +23,7 @@ time, no model downloads in the default build.
 | Feature      | Pulls in                              | What it enables                                                                 |
 | ------------ | ------------------------------------- | ------------------------------------------------------------------------------- |
 | *(default)*  | nothing beyond `thiserror`            | BM25, `VectorIndex`, stub embedding backend, hybrid fusion, pure pipelines — offline-safe |
-| `embeddings` | `ort` (ONNX Runtime)                  | Real ONNX embedding encoder; model path configurable, degrades if file absent   |
+| `embeddings` | `ort` (ONNX Runtime), `tokenizers`     | Real ONNX embedding encoder (`SORYN_EMBEDDING_MODEL_DIR`); the stub remains the zero-config fallback   |
 | `chat`       | `candle-core`, `candle-transformers`  | Candle chat generation from local safetensors; degrades if model dir absent     |
 | `transcribe` | `ort`, `symphonia`, `rubato`, `tokenizers` | Whisper transcription from PCM samples (log-mel pipeline in Rust); degrades if model dir absent |
 | `vision`     | `ort`, `image`                        | CLIP image embeddings + PaddleOCR text extraction; degrades if model dir absent |
@@ -81,6 +81,33 @@ When the env var is unset (or a file is missing) the backend reports
 model file or ONNX Runtime library. The capabilities still appear in the
 registry catalog and fail with typed errors carrying that reason; they
 never panic and never fetch anything.
+
+## Text embeddings (stage 5)
+
+The `embeddings` feature turns on the real ONNX text-embedding encoder
+(`OnnxEmbeddingBackend`, module `encoder`): tokenize with the model's
+Hugging Face `tokenizer.json` (truncated to 256 tokens), run the
+BERT-family export, mean-pool the token states over the attention mask,
+and L2-normalize — the sentence-transformers convention cosine search
+assumes. Inputs are fed by the names the export declares, so exports
+with or without `token_type_ids` both run.
+
+| Capability    | Feature      | Env var                      | Expected files in the directory |
+| ------------- | ------------ | ---------------------------- | ------------------------------- |
+| `embed.text`  | `embeddings` | `SORYN_EMBEDDING_MODEL_DIR`  | `model.onnx` (BERT-family sentence-transformer export, per-token hidden-state output), `tokenizer.json` (matching HF tokenizer) |
+
+The stub (`StubEmbeddingBackend`) stays the zero-config fallback: without
+the feature or the env var, `embed.text` registers against the
+hashed-n-gram stub. Quality rebaseline (`tests/embedding_quality.rs`,
+env-gated): on a fixed eight-topic paraphrase retrieval set the ONNX
+encoder scored recall@1 1.000 / MRR 1.000 against the stub's
+0.375 / 0.485 — run it with `SORYN_EMBEDDING_MODEL_DIR` + `ORT_DYLIB_PATH`:
+
+```sh
+SORYN_EMBEDDING_MODEL_DIR=/path/to/all-MiniLM-L6-v2-onnx \
+ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
+cargo test -p soryn-ai --features embeddings --test embedding_quality -- --nocapture
+```
 
 ## Degradation contract
 
