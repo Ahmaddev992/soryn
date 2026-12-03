@@ -205,7 +205,7 @@ pub(crate) fn model_exists(path: &Path) -> bool {
 /// Known limitation, documented in the crate README: a system-path
 /// install (`/usr/lib/libonnxruntime.so`) is not discovered here; point
 /// `ORT_DYLIB_PATH` at the library in that case.
-#[cfg(any(feature = "transcribe", feature = "vision"))]
+#[cfg(any(feature = "transcribe", feature = "vision", feature = "embeddings"))]
 pub(crate) fn ort_runtime_error() -> Option<String> {
     if let Ok(configured) = std::env::var("ORT_DYLIB_PATH") {
         if !configured.is_empty() {
