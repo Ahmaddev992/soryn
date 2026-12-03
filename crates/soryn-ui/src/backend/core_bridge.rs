@@ -93,6 +93,9 @@ impl CoreBackend {
             CoreError::PermissionDenied { scope, .. } => BackendError::PermissionDenied {
                 missing_scope: scope.to_string(),
             },
+            CoreError::TierDenied { required, .. } => BackendError::TierDenied {
+                required_tier: required.to_string(),
+            },
             CoreError::CapabilityFailed {
                 capability,
                 message,
@@ -232,6 +235,18 @@ pub fn stage1_registry(
     .expect("fs event capabilities must register");
     fs_events.spawn_pump(Arc::clone(&registry));
 
+    // D6.2: the entitlement check's source — evaluate the install's
+    // license once at assembly (blocking file read, off the async path)
+    // and install the result on the registry. License validates → Pro;
+    // every failure mode → free with its reason. With no deploy-time
+    // public key configured (`SORYN_LICENSE_PUBKEY`) the install is
+    // free — the zero-config state. A configured key that does not
+    // parse is a startup error naming the problem (the D5.4 config
+    // precedent), never a silent degradation of a paying install.
+    let entitlements = soryn_core::entitlement::evaluate_install_from_env()
+        .expect("SORYN_LICENSE_PUBKEY must parse as hex Ed25519 when set");
+    soryn_core::install_entitlements(&registry, entitlements);
+
     // Chat (D5.2): the real Candle generation backend when the `chat`
     // feature is compiled and a chat model directory is configured
     // (`models.chat` in soryn.toml, or its env override — see the D5.4
@@ -273,6 +288,17 @@ mod tests {
 
     fn backend() -> CoreBackend {
         let registry = stage1_registry(corpus_service());
+        // D6.2: the model-backed capabilities are Pro-locked; these tests
+        // exercise the no-model degradation contract, not the tier gate
+        // (the tier boundary is soryn-core's registry test suite), so the
+        // helper installs a Pro entitlement.
+        soryn_core::install_entitlements(
+            &registry,
+            soryn_core::Entitlements::from_license_state(&soryn_core::LicenseState::Pro {
+                license_id: "test-license".to_string(),
+                expires_at: None,
+            }),
+        );
         let backend = CoreBackend::new(
             Arc::clone(&registry),
             Arc::new(FallbackPlanner),

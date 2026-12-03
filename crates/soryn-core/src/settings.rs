@@ -72,6 +72,15 @@ pub enum Tier {
     Pro,
 }
 
+impl std::fmt::Display for Tier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Tier::Free => f.write_str("free"),
+            Tier::Pro => f.write_str("pro"),
+        }
+    }
+}
+
 /// Feature flags map. String-keyed so the file format never migrates.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Flags {

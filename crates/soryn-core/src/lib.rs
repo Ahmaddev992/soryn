@@ -9,6 +9,7 @@
 pub mod capability;
 pub mod config_path;
 pub mod engine;
+pub mod entitlement;
 pub mod error;
 pub mod license;
 pub mod permission;
@@ -20,6 +21,7 @@ pub use capability::{
     parse_input, CapabilityMetadata, HandlerFn, HandlerFuture, RegisteredCapability,
 };
 pub use engine::{ExecutionRecord, ExecutionReport, Executor, RunStatus, StepOutcome};
+pub use entitlement::{EntitlementState, Entitlements};
 pub use error::{CoreError, CoreResult};
 pub use license::{
     FreeReason, LicenseError, LicenseFile, LicensePayload, LicenseState, LicenseTier,
@@ -27,7 +29,8 @@ pub use license::{
 };
 pub use permission::{PendingGrant, PermissionStore, Principal, Scope};
 pub use planner::{FallbackPlanner, Intent, Plan, PlanStep, Planner};
-pub use registry::{grant_scope, CapabilityRegistry};
+pub use registry::{grant_scope, install_entitlements, CapabilityRegistry};
+pub use settings::{Settings, Tier};
 
 use serde::Serialize;
 

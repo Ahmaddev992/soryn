@@ -9,6 +9,7 @@ use tokio::sync::RwLock;
 use tracing::instrument;
 
 use crate::capability::{CapabilityMetadata, RegisteredCapability};
+use crate::entitlement::Entitlements;
 use crate::permission::{PermissionStore, Principal, Scope};
 use crate::{CoreError, CoreResult};
 
@@ -19,6 +20,10 @@ use crate::{CoreError, CoreResult};
 pub struct CapabilityRegistry {
     capabilities: RwLock<HashMap<String, RegisteredCapability>>,
     permissions: Arc<std::sync::RwLock<PermissionStore>>,
+    /// The install's entitlement state (D6.2), consulted beside the
+    /// scope check on every invoke. Swapped as a whole (license
+    /// evaluation happens once at assembly), never mutated in place.
+    entitlements: Arc<std::sync::RwLock<Entitlements>>,
 }
 
 impl CapabilityRegistry {
@@ -51,6 +56,20 @@ impl CapabilityRegistry {
         Arc::clone(&self.permissions)
     }
 
+    /// The entitlement handle (D6.2), for assembly to install the
+    /// license evaluation into. Read side is `current_entitlements`.
+    pub fn entitlements(&self) -> Arc<std::sync::RwLock<Entitlements>> {
+        Arc::clone(&self.entitlements)
+    }
+
+    /// The entitlement state as of this call — the tier check's read side.
+    pub fn current_entitlements(&self) -> Entitlements {
+        self.entitlements
+            .read()
+            .expect("entitlement mutex poisoned")
+            .clone()
+    }
+
     /// Invoke a capability on behalf of a principal: permission check first,
     /// typed `PermissionDenied` when a required scope is missing, handler
     /// failure as typed `CapabilityFailed` — a capability's error message
@@ -62,7 +81,7 @@ impl CapabilityRegistry {
         principal: &Principal,
         input: Value,
     ) -> CoreResult<Value> {
-        let (capability, missing) = {
+        let (capability, missing, tier_unmet) = {
             let capabilities = self.capabilities.read().await;
             let capability =
                 capabilities
@@ -80,13 +99,25 @@ impl CapabilityRegistry {
                 .iter()
                 .find(|scope| !permissions.is_granted(principal, scope))
                 .cloned();
-            (capability.clone(), missing)
+            let tier_unmet = capability
+                .metadata
+                .required_tier
+                .filter(|tier| !self.current_entitlements().satisfies(Some(*tier)));
+            (capability.clone(), missing, tier_unmet)
         };
 
         if let Some(scope) = missing {
             return Err(CoreError::PermissionDenied {
                 capability: name.to_string(),
                 scope,
+            });
+        }
+
+        if let Some(required) = tier_unmet {
+            return Err(CoreError::TierDenied {
+                capability: name.to_string(),
+                required,
+                current: self.current_entitlements().tier(),
             });
         }
 
@@ -108,11 +139,22 @@ pub fn grant_scope(registry: &CapabilityRegistry, principal: Principal, scope: S
     permissions.grant(principal, scope);
 }
 
+/// Install the evaluated entitlement (D6.2) on the registry. Shell
+/// assembly evaluates the license once (blocking file read, off the
+/// async path) and calls this with the result; the default registry is
+/// already free, so an install that never evaluates stays free.
+pub fn install_entitlements(registry: &CapabilityRegistry, entitlements: Entitlements) {
+    let handle = registry.entitlements();
+    *handle.write().expect("entitlement mutex poisoned") = entitlements;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::capability::CapabilityMetadata;
     use serde_json::json;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
 
     fn echo_capability() -> RegisteredCapability {
         let metadata = CapabilityMetadata::new("test.echo", "0.1.0", "Returns its input unchanged")
@@ -238,5 +280,133 @@ mod tests {
             registry.invoke("test.echo", &user, json!(null)).await,
             Err(CoreError::PermissionDenied { .. })
         ));
+    }
+
+    /// A Pro-locked capability on a free registry: typed TierDenied,
+    /// handler never ran (the side-effect counter stayed at zero).
+    #[tokio::test]
+    async fn pro_locked_capability_denies_on_free_tier() {
+        let ran = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&ran);
+        let registry = CapabilityRegistry::new();
+        let metadata = CapabilityMetadata::new("test.pro", "0.1.0", "Pro-locked echo")
+            .requiring_tier(crate::settings::Tier::Pro);
+        registry
+            .register(RegisteredCapability::new(metadata, move |input: Value| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(json!({ "echoed": input })) }
+            }))
+            .await
+            .unwrap();
+
+        let err = registry
+            .invoke("test.pro", &Principal::new("user"), json!(null))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            CoreError::TierDenied {
+                capability: "test.pro".into(),
+                required: crate::settings::Tier::Pro,
+                current: crate::settings::Tier::Free,
+            }
+        );
+        assert_eq!(
+            ran.load(Ordering::SeqCst),
+            0,
+            "handler must not run on a tier denial"
+        );
+    }
+
+    /// Installing a Pro entitlement lifts the gate: same capability,
+    /// same registry, invoke completes.
+    #[tokio::test]
+    async fn pro_entitlement_lifts_the_tier_gate() {
+        let registry = CapabilityRegistry::new();
+        let metadata = CapabilityMetadata::new("test.pro", "0.1.0", "Pro-locked echo")
+            .requiring_tier(crate::settings::Tier::Pro);
+        registry
+            .register(RegisteredCapability::new(
+                metadata,
+                |input: Value| async move { Ok(json!({ "echoed": input })) },
+            ))
+            .await
+            .unwrap();
+
+        install_entitlements(
+            &registry,
+            Entitlements::from_license_state(&crate::license::LicenseState::Pro {
+                license_id: "lic-test".into(),
+                expires_at: None,
+            }),
+        );
+        let out = registry
+            .invoke("test.pro", &Principal::new("user"), json!({"hi": 1}))
+            .await
+            .unwrap();
+        assert_eq!(out, json!({"echoed": {"hi": 1}}));
+    }
+
+    /// Tier check is additive to the scope check: scope denial wins when
+    /// both would fail; scope granted + tier unmet denies TierDenied;
+    /// both satisfied executes.
+    #[tokio::test]
+    async fn tier_check_is_additive_to_the_scope_check() {
+        let registry = CapabilityRegistry::new();
+        let metadata = CapabilityMetadata::new("test.both", "0.1.0", "scope- and tier-gated")
+            .requiring(Scope::new("test.both"))
+            .requiring_tier(crate::settings::Tier::Pro);
+        registry
+            .register(RegisteredCapability::new(
+                metadata,
+                |input: Value| async move { Ok(json!({ "echoed": input })) },
+            ))
+            .await
+            .unwrap();
+        let user = Principal::new("user");
+
+        // Scope missing (tier also unmet): the scope denial wins — the
+        // existing permission contract is unchanged.
+        let err = registry
+            .invoke("test.both", &user, json!(null))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::PermissionDenied { .. }));
+
+        // Scope granted, tier still unmet: TierDenied.
+        grant_scope(&registry, user.clone(), Scope::new("test.both"));
+        let err = registry
+            .invoke("test.both", &user, json!(null))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::TierDenied { .. }));
+
+        // Both satisfied: executes.
+        install_entitlements(
+            &registry,
+            Entitlements::from_license_state(&crate::license::LicenseState::Pro {
+                license_id: "lic-test".into(),
+                expires_at: None,
+            }),
+        );
+        registry
+            .invoke("test.both", &user, json!(null))
+            .await
+            .unwrap();
+    }
+
+    /// Capabilities without a tier requirement run identically on a
+    /// free default registry — the existing behavior is untouched.
+    #[tokio::test]
+    async fn no_tier_requirement_runs_on_free() {
+        let registry = CapabilityRegistry::new();
+        registry.register(echo_capability()).await.unwrap();
+        let user = Principal::new("user");
+        grant_scope(&registry, user.clone(), Scope::new("test.echo"));
+        let out = registry
+            .invoke("test.echo", &user, json!(null))
+            .await
+            .unwrap();
+        assert_eq!(out, json!({"echoed": null}));
     }
 }

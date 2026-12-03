@@ -54,6 +54,9 @@ impl PlanStrip {
             StepOutcome::PermissionDenied { missing_scope } => {
                 format!("needs scope '{missing_scope}'")
             }
+            StepOutcome::TierDenied { required_tier } => {
+                format!("needs {required_tier} tier — upgrade to use this capability")
+            }
             StepOutcome::Failed { message } => message.clone(),
         }
     }
@@ -151,6 +154,31 @@ mod tests {
         );
         let strip = PlanStrip::from_report(&report);
         assert_eq!(strip.steps[0].detail, "index unavailable");
+        assert!(strip.last_output(&report).is_none());
+    }
+
+    /// D6.2: a tier-denied step renders its own detail — the upgrade
+    /// path in the strip, not a generic failure message.
+    #[test]
+    fn tier_denied_step_names_the_required_tier() {
+        let report = report(
+            RunStatus::Interrupted {
+                error: "tier_denied".to_string(),
+            },
+            vec![StepOutcome::TierDenied {
+                required_tier: "pro".to_string(),
+            }],
+        );
+        let strip = PlanStrip::from_report(&report);
+        assert_eq!(
+            strip.status,
+            StripStatus::Interrupted("tier_denied".to_string())
+        );
+        assert_eq!(
+            strip.steps[0].detail,
+            "needs pro tier — upgrade to use this capability"
+        );
+        assert_eq!(strip.steps[0].kind, "tier_denied");
         assert!(strip.last_output(&report).is_none());
     }
 }

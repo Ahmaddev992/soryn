@@ -216,6 +216,48 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, LicenseError> {
     hex::decode(s.trim()).map_err(|e| LicenseError::Malformed(format!("bad hex: {e}")))
 }
 
+/// CI fixtures for other crates' entitlement tests (D6.2 assembly):
+/// the dev keypair and a signed Pro license. Test-only — the shipped
+/// binary carries no key material or fixture code.
+#[cfg(test)]
+pub(crate) mod fixtures {
+
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    pub(crate) fn dev_signing_key() -> SigningKey {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let seed_hex = std::fs::read_to_string(format!("{manifest}/dev-keys/dev-signing-key.hex"))
+            .expect("dev signing key must exist in-repo for CI");
+        let seed: [u8; 32] = decode_hex(&seed_hex)
+            .expect("dev seed is hex")
+            .try_into()
+            .expect("dev seed is 32 bytes");
+        SigningKey::from_bytes(&seed)
+    }
+
+    /// The dev public key as the hex string a deployment would pass
+    /// via `SORYN_LICENSE_PUBKEY`.
+    pub(crate) fn dev_pubkey_hex() -> String {
+        hex::encode(dev_signing_key().verifying_key().to_bytes())
+    }
+
+    /// A signed perpetual Pro license: the payload and the exact
+    /// bytes of its `license.json`.
+    pub(crate) fn signed_pro_license() -> (LicensePayload, Vec<u8>) {
+        let payload = LicensePayload {
+            license_id: "0f8a6e2c-4b7d-4a1e-9c3f-2d5b8a7e6c4d".to_string(),
+            tier: LicenseTier::Pro,
+            issued_at: 1_700_000_000,
+            expires_at: None,
+        };
+        let file =
+            sign_payload(&dev_signing_key(), &payload).expect("signing a payload cannot fail");
+        let bytes = serde_json::to_vec_pretty(&file).unwrap();
+        (payload, bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -176,6 +176,15 @@ async fn chat_capability_survives_the_kill_through_the_registry() {
     let (cpu, _cpu_kill) = ScriptedBackend::killable("cpu");
 
     let registry = Arc::new(CapabilityRegistry::new());
+    // D6.2: chat is Pro-locked; this test exercises the fallback chain,
+    // not the tier gate (soryn-core's registry suite owns that boundary).
+    soryn_core::install_entitlements(
+        &registry,
+        soryn_core::Entitlements::from_license_state(&soryn_core::LicenseState::Pro {
+            license_id: "test-license".to_string(),
+            expires_at: None,
+        }),
+    );
     let chain: SharedChatBackend = Arc::new(FallbackChat::new(vec![Box::new(gpu), Box::new(cpu)]));
     register_chat_capability(&registry, Arc::clone(&chain), Scope::new(CHAT_CAPABILITY))
         .expect("registers");

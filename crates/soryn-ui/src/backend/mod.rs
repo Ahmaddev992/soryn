@@ -48,6 +48,8 @@ pub enum BackendError {
     UnknownIntent,
     #[error("permission denied: missing scope '{missing_scope}'")]
     PermissionDenied { missing_scope: String },
+    #[error("tier denied: this capability requires the '{required_tier}' tier")]
+    TierDenied { required_tier: String },
     #[error("capability '{capability}' failed: {message}")]
     CapabilityFailed { capability: String, message: String },
     #[error("capability '{name}' is not registered")]
