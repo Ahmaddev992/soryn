@@ -48,12 +48,13 @@ pub use backend::{
 };
 pub use bm25::{Bm25Index, DEFAULT_B, DEFAULT_K1};
 pub use capability::{
-    embedding_backend_from_env, ocr_backend_from_env, register_embed_text_capability,
-    register_search_capability, register_transcribe_capability, register_vision_embed_capability,
+    chat_backend_from_env, embedding_backend_from_env, ocr_backend_from_env,
+    register_chat_capability, register_embed_text_capability, register_search_capability,
+    register_transcribe_capability, register_vision_embed_capability,
     register_vision_ocr_capability, transcription_backend_from_env,
-    vision_embedding_backend_from_env, SearchService, EMBEDDING_MODEL_DIR_ENV,
-    EMBED_TEXT_CAPABILITY, SEARCH_CAPABILITY, TRANSCRIBE_CAPABILITY, VISION_EMBED_CAPABILITY,
-    VISION_OCR_CAPABILITY,
+    vision_embedding_backend_from_env, SearchService, CHAT_CAPABILITY, CHAT_MODEL_DIR_ENV,
+    EMBEDDING_MODEL_DIR_ENV, EMBED_TEXT_CAPABILITY, SEARCH_CAPABILITY, TRANSCRIBE_CAPABILITY,
+    VISION_EMBED_CAPABILITY, VISION_OCR_CAPABILITY,
 };
 pub use embeddings::{StubEmbeddingBackend, VectorIndex};
 pub use error::{AiError, AiResult};

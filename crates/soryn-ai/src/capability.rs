@@ -17,8 +17,8 @@ use serde_json::{json, Value};
 use soryn_core::{CapabilityMetadata, CapabilityRegistry, CoreError, RegisteredCapability, Scope};
 
 use crate::backend::{
-    BackendStatus, EmbeddingBackend, ImageEmbeddingBackend, OcrBackend, TranscriptionBackend,
-    UnavailableBackend,
+    BackendStatus, ChatBackend, EmbeddingBackend, ImageEmbeddingBackend, OcrBackend,
+    TranscriptionBackend, UnavailableBackend,
 };
 use crate::bm25::Bm25Index;
 use crate::embeddings::StubEmbeddingBackend;
@@ -387,6 +387,83 @@ pub fn register_vision_ocr_capability(
                 .extract_text(&image_bytes)
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "lines": lines }))
+        }
+    });
+
+    pollster::block_on(registry.register(capability))
+}
+
+pub const CHAT_CAPABILITY: &str = "chat.respond";
+
+/// Model-directory env var for chat (`chat` feature + a user-supplied
+/// Qwen2/Llama-class directory).
+pub const CHAT_MODEL_DIR_ENV: &str = "SORYN_CHAT_MODEL_DIR";
+
+/// Shared chat backend for capability assembly.
+pub type SharedChatBackend = Arc<dyn ChatBackend>;
+
+/// Candle chat backend for assembly (`chat` feature +
+/// `SORYN_CHAT_MODEL_DIR`); the unavailable stub otherwise — same
+/// pattern as the other model-backed backends above.
+pub fn chat_backend_from_env() -> SharedChatBackend {
+    #[cfg(feature = "chat")]
+    {
+        if let Some(dir) = std::env::var_os(CHAT_MODEL_DIR_ENV) {
+            return Arc::new(crate::chat::CandleChatBackend::new(
+                crate::chat::CandleChatConfig {
+                    model_dir: dir.into(),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    Arc::new(UnavailableBackend::new(
+        "candle-chat",
+        "none",
+        "Qwen2/Llama-class (candle)",
+        "not configured: compile the `chat` feature and set SORYN_CHAT_MODEL_DIR to a user-supplied model directory",
+    ))
+}
+
+/// Register `chat.respond` — local chat generation behind the shell's
+/// scope. Input `{ "message": "…" }`; output `{ "reply", "citations":
+/// [], "deltas" }` — `deltas` counts the streamed token chunks the
+/// backend emitted. The registry transport is one-shot, so the handler
+/// aggregates the per-token deltas into the reply; `deltas` > 1 proves
+/// streaming ran end-to-end through the real model loop. An unready
+/// backend (no model configured) fails typed — a capability failure
+/// carrying the backend's reason, never a canned reply.
+pub fn register_chat_capability(
+    registry: &Arc<CapabilityRegistry>,
+    backend: SharedChatBackend,
+    scope: Scope,
+) -> Result<(), CoreError> {
+    let metadata = CapabilityMetadata::new(
+        CHAT_CAPABILITY,
+        "0.2.0",
+        "Local chat generation (Candle, Qwen2/Llama-class; user-supplied model files; GPU→CPU fallback)",
+    )
+    .requiring(scope);
+
+    let capability = RegisteredCapability::new(metadata, move |input: Value| {
+        let backend = Arc::clone(&backend);
+        async move {
+            let message = input["message"].as_str().unwrap_or_default().to_string();
+            if message.is_empty() {
+                return Err("no message in the request".to_owned());
+            }
+            require_ready(backend.status()).map_err(|reason| {
+                json!({ "error": reason, "status": "unavailable" }).to_string()
+            })?;
+            let mut reply = String::new();
+            let mut deltas = 0usize;
+            let text = backend
+                .generate(&message, &mut |delta| {
+                    reply.push_str(&delta.token);
+                    deltas += 1;
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "reply": text, "citations": [], "deltas": deltas }))
         }
     });
 

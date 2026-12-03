@@ -190,6 +190,22 @@ impl OcrBackend for UnavailableBackend {
     }
 }
 
+impl ChatBackend for UnavailableBackend {
+    fn info(&self) -> BackendInfo {
+        self.info.clone()
+    }
+    fn status(&self) -> BackendStatus {
+        BackendStatus::Unavailable(self.reason.clone())
+    }
+    fn generate(
+        &self,
+        _prompt: &str,
+        _on_delta: &mut dyn FnMut(ChatDelta),
+    ) -> Result<String, super::AiError> {
+        Err(self.err())
+    }
+}
+
 /// Shared helper: does a model path exist on disk?
 pub(crate) fn model_exists(path: &Path) -> bool {
     path.is_file()
