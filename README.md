@@ -115,6 +115,39 @@ registry-backed bridge, with every grant, denial, and step outcome
 visible in the execution trace — and a denied step interrupts the run
 fail-closed.
 
+## Run on Windows
+
+Download the versioned ZIP (`soryn-<version>-x86_64-windows.zip`) and its
+`.sha256` checksum from the
+[GitHub Releases](https://github.com/Ahmaddev992/soryn/releases) page
+(prerelease builds are tagged `v<version>-alpha.<n>`). Verify the
+checksum with `sha256sum -c <zip>.sha256` (or `Get-FileHash` on
+Windows), extract, and run `soryn-ui.exe`.
+
+- **Works out of the box:** local file search (BM25), the iced shell and
+  wgpu scene renderer, automation and plugin hosts, shared-memory rings.
+  The renderer runs on your GPU through wgpu — no software fallback
+  (lavapipe/WARP) is shipped, so a machine without a usable GPU/Vulkan
+  or D3D12 driver cannot render the scene. No WebView2 or VC++
+  redistributable is needed.
+- **Needs a local model (user-supplied, never downloaded):** embeddings,
+  chat (Candle), transcription (Whisper), and vision (CLIP/PaddleOCR).
+  Build with the matching `soryn-ai` feature and place the model files
+  where the backend probes (see `crates/soryn-ai/README.md`); without a
+  model the affected backends report `Unavailable` and everything else
+  keeps working.
+- **Optional driver:** the kernel minifilter for file-event capture is a
+  separate download and is not required for the app to run; the
+  user-mode fallback watcher covers file events without it.
+
+**SmartScreen notice:** the executable is currently unsigned, so Windows
+may show "Windows protected your PC" on first run. That means Windows
+cannot yet verify a recognized publisher — not that the app is
+malicious. Download the ZIP only from the official Releases page, verify
+its SHA-256 checksum, then select **More info → Run anyway**. On
+org-managed machines, unsigned apps may be blocked by policy; contact
+your administrator.
+
 ## Build & test
 
 ```sh
