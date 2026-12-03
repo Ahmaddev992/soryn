@@ -77,6 +77,13 @@
       <WarningLevel>Level4</WarningLevel>
       <PreprocessorDefinitions>POOL_NX_OPTED_IN=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
+    <!-- The toolset's WDM defaults link ntoskrnl/hal/wmilib/bufferoverflow
+         only; a minifilter needs the Filter Manager import library too.
+         DDK_LIB_PATH is the pinned WDK's km\<arch> lib dir (trailing
+         backslash included). -->
+    <Link>
+      <AdditionalDependencies>%(AdditionalDependencies);$(DDK_LIB_PATH)fltKernel.lib</AdditionalDependencies>
+    </Link>
   </ItemDefinitionGroup>
 
   <ItemGroup>

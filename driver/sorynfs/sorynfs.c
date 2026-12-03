@@ -470,16 +470,6 @@ static const FLT_REGISTRATION SorynFsRegistration = {
     NULL                              /* SectionNotificationCallback */
 };
 
-/* The pinned WDK NuGet headers (10.0.26100.0) omit this declaration —
- * fltKernel.lib still exports it and the Filter Manager imports it.
- * Declared to match the export exactly. */
-VOID
-FLTAPI
-FltCloseServerPort(
-    _In_ PFLT_FILTER Filter,
-    _Inout_ PFLT_PORT *ServerPort
-    );
-
 /* ------------------------------------------------------------------ */
 /* Unload + entry.                                                     */
 /* ------------------------------------------------------------------ */
@@ -504,7 +494,11 @@ SorynFsUnload(
     InterlockedExchange(&g_SorynFs.Unloading, TRUE);
 
     if (g_SorynFs.ServerPort != NULL) {
-        FltCloseServerPort(g_SorynFs.Filter, &g_SorynFs.ServerPort);
+        /* FltCloseCommunicationPort — the server-port closer in this
+         * WDK (there is no FltCloseServerPort) — takes the handle by
+         * value, so the unload path clears it itself: single-shot. */
+        FltCloseCommunicationPort(g_SorynFs.ServerPort);
+        g_SorynFs.ServerPort = NULL;
     }
 
     /* Flush pending slots; enqueues refuse while Unloading. */

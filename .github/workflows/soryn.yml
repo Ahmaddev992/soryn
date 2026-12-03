@@ -314,6 +314,11 @@ jobs:
       - name: Add MSBuild to PATH
         if: steps.gate.outputs.build == 'true'
         uses: microsoft/setup-msbuild@v2
+        with:
+          # 64-bit MSBuild: the WDK INF-verifier task loads
+          # <arch>\InfVerif.dll matching the host bitness, and the pinned
+          # WDK NuGet package ships only the x64 build of that DLL.
+          msbuild-architecture: x64
 
       - name: Build the minifilter (compile-only, unsigned)
         if: steps.gate.outputs.build == 'true'
@@ -322,7 +327,6 @@ jobs:
           /p:PlatformToolset=WindowsKernelModeDriver10.0 /p:SignMode=Off
           /p:WindowsTargetPlatformVersion=10.0.26100.0
           /p:TrackFileAccess=false
-          /p:InfToolArchitecture=Native64Bit
           "/p:InfToolPath=${{ github.workspace }}\driver\packages\Microsoft.Windows.WDK.x64.10.0.26100.6584\c\bin\10.0.26100.0\x64\"
           /m
 
