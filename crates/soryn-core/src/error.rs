@@ -31,4 +31,9 @@ pub enum CoreError {
     /// A plan step names a capability whose schema rejected the input.
     #[error("plan is invalid: {0}")]
     InvalidPlan(String),
+
+    /// A settings-store operation failed; `source` carries the typed
+    /// settings failure (read, parse, serialize, or write).
+    #[error("settings error: {0}")]
+    Settings(#[from] crate::settings::SettingsError),
 }

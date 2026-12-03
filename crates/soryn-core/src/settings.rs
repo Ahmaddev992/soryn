@@ -1,0 +1,428 @@
+//! Persisted local settings (D6.1): tier state, feature flags, and user
+//! preferences, file-backed in the same `soryn.toml` the stage-5 model
+//! config uses — its `[settings]` section, so one file serves both and
+//! the stage-5 doc comment's promise ("the namespace leaves room for the
+//! stage-6 settings store to grow other sections around it without a
+//! format migration") holds.
+//!
+//! Local-only by design: no network reads anywhere in this module — the
+//! settings file is the only I/O, and the entitlement model (D6.2) reads
+//! tier state from here at `registry.invoke` time. Absent file: typed
+//! defaults, not an error (the zero-config install is a normal state).
+//! A present-but-unparsable file is a typed error naming the path, never
+//! a silently ignored config the user thought was live.
+//!
+//! ```toml
+//! [settings]
+//! tier = "free"
+//!
+//! [settings.flags]
+//! scene_effects = true
+//!
+//! [settings.preferences]
+//! confirm_before_execute = false
+//! ```
+//!
+//! Resolution mirrors the stage-5 model config: a pure [`Settings::resolve`]
+//! takes the file-parsed settings and an env lookup, and `SORYN_TIER` wins
+//! over the file when present — CI points a run at a tier without editing
+//! files, exactly as `SORYN_*_MODEL_DIR` does for models.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+
+use crate::config_path::default_config_path;
+use crate::error::{CoreError, CoreResult};
+
+/// The `[settings]` section of `soryn.toml`. Every field optional in the
+/// file: a missing key falls back to its typed default, so new keys can
+/// ship without migrating existing files.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    /// License tier state. Free until a signed license file (D6.3) says
+    /// otherwise; `SORYN_TIER` overrides for CI.
+    #[serde(default)]
+    tier: Tier,
+    /// Feature flags, string-keyed so the file never needs a format
+    /// migration when a feature ships or retires.
+    #[serde(default)]
+    flags: Flags,
+    /// User preferences, string-keyed for the same reason.
+    #[serde(default)]
+    preferences: Preferences,
+}
+
+/// License tier state. Runtime entitlements, not compile-time features —
+/// one binary serves both tiers (the packaging surveys' open decision,
+/// resolved in the 0.2 spec D6.2).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tier {
+    /// The zero-config tier: base backends, one indexed folder, one
+    /// automation. Every install starts here.
+    #[default]
+    #[serde(rename = "free")]
+    Free,
+    /// The paid tier. Reached only through a verified license file (D6.3);
+    /// a lost license reverts here, never a lockout.
+    #[serde(rename = "pro")]
+    Pro,
+}
+
+/// Feature flags map. String-keyed so the file format never migrates.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flags {
+    #[serde(flatten)]
+    entries: BTreeMap<String, bool>,
+}
+
+/// User preferences map. String-keyed for the same reason.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preferences {
+    #[serde(flatten)]
+    entries: BTreeMap<String, bool>,
+}
+
+impl Settings {
+    /// Free-tier defaults: the zero-config install.
+    pub fn defaults() -> Self {
+        Self::default()
+    }
+
+    /// Tier state after resolution. D6.2's entitlement check reads this
+    /// at `registry.invoke` time.
+    pub fn tier(&self) -> Tier {
+        self.tier
+    }
+
+    /// A feature flag's value: the map when set, else `default`.
+    pub fn flag(&self, key: &str, default: bool) -> bool {
+        self.flags.entries.get(key).copied().unwrap_or(default)
+    }
+
+    /// Set a feature flag in memory; [`SettingsStore::save`] persists it.
+    pub fn set_flag(&mut self, key: &str, value: bool) {
+        self.flags.entries.insert(key.to_string(), value);
+    }
+
+    /// A preference's value: the map when set, else `default`.
+    pub fn preference(&self, key: &str, default: bool) -> bool {
+        self.preferences
+            .entries
+            .get(key)
+            .copied()
+            .unwrap_or(default)
+    }
+
+    /// Set a preference in memory; [`SettingsStore::save`] persists it.
+    pub fn set_preference(&mut self, key: &str, value: bool) {
+        self.preferences.entries.insert(key.to_string(), value);
+    }
+
+    /// Promote to Pro in memory. The license file (D6.3) is what earns
+    /// this call; the store persists the outcome.
+    pub fn set_tier(&mut self, tier: Tier) {
+        self.tier = tier;
+    }
+
+    /// Pure resolution: file values first, `SORYN_TIER` wins when the
+    /// env provides it. `env` receives the variable name so tests inject
+    /// a lookup instead of touching process state.
+    pub fn resolve(config: &Self, env: impl Fn(&str) -> Option<String>) -> Self {
+        let mut resolved = config.clone();
+        if let Some(tier) = env(TIER_ENV) {
+            match tier.to_ascii_lowercase().as_str() {
+                "pro" => resolved.tier = Tier::Pro,
+                "free" => resolved.tier = Tier::Free,
+                // An unrecognized value is ignored, not an error: the env
+                // var is a CI convenience, and a typo there should not
+                // take an install down.
+                other => tracing::warn!(value = %other, "ignoring unrecognized {TIER_ENV}"),
+            }
+        }
+        resolved
+    }
+}
+
+/// Env override for tier state, the CI counterpart of `[settings] tier`.
+pub const TIER_ENV: &str = "SORYN_TIER";
+
+/// File-backed settings store: loads `[settings]` from `soryn.toml`,
+/// applies the env override, and saves changes back without disturbing
+/// the `[models]` section or any comments in the file (round-trip
+/// editing, not re-serialization of a parsed subset).
+///
+/// The store is a shared handle: clones see the same in-memory state,
+/// and saves serialize behind a mutex. File I/O is blocking and short —
+/// a settings save is not on the async hot path, and the shell calls it
+/// from its command context.
+#[derive(Clone)]
+pub struct SettingsStore {
+    inner: Arc<Mutex<Settings>>,
+    path: PathBuf,
+}
+
+impl SettingsStore {
+    /// Open the store at the default `soryn.toml` location (env override
+    /// included, same resolution as the model config) and apply the env
+    /// tier override. Fallible on purpose: an unparsable file is a typed
+    /// error naming the path, never silence.
+    pub fn open() -> CoreResult<Self> {
+        Self::open_at(&default_config_path())
+    }
+
+    /// Open the store at an explicit path — tests and multi-instance
+    /// runs; `open` is the shell's entry point.
+    pub fn open_at(path: &Path) -> CoreResult<Self> {
+        let settings = load_settings_file(path)?;
+        let settings = Settings::resolve(&settings, |key| std::env::var(key).ok());
+        Ok(Self {
+            inner: Arc::new(Mutex::new(settings)),
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// The file this store persists to.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// A snapshot of the current settings.
+    pub async fn get(&self) -> Settings {
+        self.inner.lock().await.clone()
+    }
+
+    /// Mutate settings in memory and persist to disk in one call: the
+    /// closure runs under the lock, then the file is written. A save
+    /// failure is a typed error; the in-memory change is rolled back so
+    /// memory and disk never disagree.
+    pub async fn update(&self, apply: impl FnOnce(&mut Settings)) -> CoreResult<Settings> {
+        let mut inner = self.inner.lock().await;
+        let before = inner.clone();
+        apply(&mut inner);
+        if let Err(e) = save_settings_file(&self.path, inner.clone()) {
+            *inner = before;
+            return Err(e);
+        }
+        Ok(inner.clone())
+    }
+}
+
+/// Parse the `[settings]` section out of a `soryn.toml`. Absent file:
+/// defaults. Present but unparsable: a typed error naming the path.
+pub fn load_settings_file(path: &Path) -> CoreResult<Settings> {
+    if !path.exists() {
+        return Ok(Settings::default());
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        CoreError::Settings(SettingsError::Read(format!("{}: {e}", path.display())))
+    })?;
+    parse_settings(&raw)
+        .map_err(|e| CoreError::Settings(SettingsError::Parse(format!("{}: {e}", path.display()))))
+}
+
+/// Write the `[settings]` section back into a `soryn.toml`, preserving
+/// the rest of the document byte-for-byte — `[models]`, comments, and
+/// formatting survive a settings save. Creates the file when absent.
+pub fn save_settings_file(path: &Path, settings: Settings) -> CoreResult<()> {
+    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let mut doc = raw.parse::<toml_edit::DocumentMut>().map_err(|e| {
+        CoreError::Settings(SettingsError::Parse(format!("{}: {e}", path.display())))
+    })?;
+    let section = toml_edit::ser::to_document(&settings)
+        .map_err(|e| CoreError::Settings(SettingsError::Serialize(e.to_string())))?;
+    doc["settings"] = toml_edit::Item::Table(section.into_table());
+    let serialized = doc.to_string();
+    std::fs::write(path, serialized)
+        .map_err(|e| CoreError::Settings(SettingsError::Write(format!("{}: {e}", path.display()))))
+}
+
+/// Parse `[settings]` from TOML text. Unknown top-level sections are
+/// ignored (the `[models]` table lives beside it); unknown keys inside
+/// `[settings]` are ignored too, so older binaries read newer files.
+fn parse_settings(raw: &str) -> CoreResult<Settings> {
+    let doc: toml::Table = toml::from_str(raw)
+        .map_err(|e| CoreError::Settings(SettingsError::Parse(e.to_string())))?;
+    let section = doc
+        .get("settings")
+        .cloned()
+        .unwrap_or_else(|| toml::Value::Table(toml::map::Map::new()));
+    section
+        .try_into()
+        .map_err(|e| CoreError::Settings(SettingsError::Parse(format!("[settings]: {e}"))))
+}
+
+/// Typed settings failures. Its own enum rather than `CoreError`
+/// variants: the UI bridge matches `CoreError` exhaustively, and
+/// settings failures should not ripple into capability errors.
+#[derive(Debug, PartialEq, Eq, Clone, thiserror::Error)]
+pub enum SettingsError {
+    #[error("settings file could not be read: {0}")]
+    Read(String),
+    #[error("settings file could not be parsed: {0}")]
+    Parse(String),
+    #[error("settings could not be serialized: {0}")]
+    Serialize(String),
+    #[error("settings file could not be written: {0}")]
+    Write(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    fn tmp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("{name}-{}.toml", std::process::id()))
+    }
+
+    #[test]
+    fn absent_settings_file_is_defaults_not_an_error() {
+        let path = tmp_path("soryn-settings-absent");
+        std::fs::remove_file(&path).ok();
+        let settings = load_settings_file(&path).expect("absent file is defaults");
+        assert_eq!(settings, Settings::default());
+        assert_eq!(settings.tier(), Tier::Free);
+    }
+
+    #[test]
+    fn settings_section_parses_with_models_section_present() {
+        let path = tmp_path("soryn-settings-with-models");
+        std::fs::write(
+            &path,
+            "[models]\nchat = 'm/chat'\n\n[settings]\ntier = 'pro'\n\n[settings.flags]\nscene_effects = true\n",
+        )
+        .expect("write config");
+        let settings = load_settings_file(&path).expect("parses");
+        assert_eq!(settings.tier(), Tier::Pro);
+        assert!(settings.flag("scene_effects", false));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn unparsable_settings_fail_typed_with_the_path() {
+        let path = tmp_path("soryn-settings-bad");
+        std::fs::write(&path, "[settings\ntier = ").expect("write config");
+        let err = load_settings_file(&path).expect_err("bad toml is a typed error");
+        assert!(
+            matches!(err, CoreError::Settings(SettingsError::Parse(ref m)) if m.contains(path.to_string_lossy().as_ref())),
+            "error names the settings path, got {err:?}"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The override-precedence contract: `SORYN_TIER` wins over the
+    /// file, and an unrecognized value is ignored rather than fatal.
+    #[test]
+    fn env_tier_overrides_file_value() {
+        let mut file = Settings::default();
+        file.set_tier(Tier::Free);
+        let resolved = Settings::resolve(&file, env_from(&[(TIER_ENV, "pro")]));
+        assert_eq!(resolved.tier(), Tier::Pro);
+
+        let mut file = Settings::default();
+        file.set_tier(Tier::Pro);
+        let resolved = Settings::resolve(&file, env_from(&[(TIER_ENV, "free")]));
+        assert_eq!(resolved.tier(), Tier::Free);
+    }
+
+    #[test]
+    fn unrecognized_env_tier_is_ignored_not_fatal() {
+        let resolved = Settings::resolve(&Settings::default(), env_from(&[(TIER_ENV, "galactic")]));
+        assert_eq!(resolved.tier(), Tier::Free);
+    }
+
+    #[test]
+    fn no_env_leaves_file_values_alone() {
+        let mut file = Settings::default();
+        file.set_tier(Tier::Pro);
+        let resolved = Settings::resolve(&file, env_from(&[]));
+        assert_eq!(resolved.tier(), Tier::Pro);
+    }
+
+    /// Save round-trip: settings land, and the `[models]` section plus
+    /// a comment survive byte-for-byte — a settings save never clobbers
+    /// the model config sharing the file.
+    #[test]
+    fn save_preserves_models_section_and_comments() {
+        let path = tmp_path("soryn-settings-roundtrip");
+        std::fs::write(
+            &path,
+            "# my config\n[models]\nchat = 'm/chat'\n\n[settings]\ntier = 'free'\n",
+        )
+        .expect("write config");
+        let settings = load_settings_file(&path).expect("parses");
+        save_settings_file(&path, {
+            let mut s = settings;
+            s.set_tier(Tier::Pro);
+            s.set_flag("scene_effects", true);
+            s
+        })
+        .expect("save");
+        let raw = std::fs::read_to_string(&path).expect("read back");
+        assert!(raw.contains("# my config"), "comment survived: {raw}");
+        assert!(raw.contains("chat = 'm/chat'"), "[models] survived: {raw}");
+        let reloaded = load_settings_file(&path).expect("re-parse");
+        assert_eq!(reloaded.tier(), Tier::Pro);
+        assert!(reloaded.flag("scene_effects", false));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn save_creates_the_file_when_absent() {
+        let path = tmp_path("soryn-settings-create");
+        std::fs::remove_file(&path).ok();
+        let mut settings = Settings::default();
+        settings.set_preference("confirm_before_execute", false);
+        save_settings_file(&path, settings).expect("save creates");
+        let reloaded = load_settings_file(&path).expect("re-parse");
+        assert!(!reloaded.preference("confirm_before_execute", true));
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The store's update path: mutate + persist under one lock, and a
+    /// failed save rolls the in-memory change back so memory and disk
+    /// never disagree.
+    #[tokio::test]
+    async fn update_persists_and_failed_save_rolls_back() {
+        let dir = std::env::temp_dir().join(format!("soryn-settings-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("soryn.toml");
+        std::fs::remove_file(&path).ok();
+
+        let store = SettingsStore::open_at(&path).expect("opens as defaults");
+        store
+            .update(|s| s.set_flag("scene_effects", true))
+            .await
+            .expect("save");
+        assert!(store.get().await.flag("scene_effects", false));
+
+        // Replace the file with a directory: the next save's write
+        // fails typed, and the in-memory change rolls back so the
+        // store never claims state the disk does not hold.
+        std::fs::remove_file(&path).expect("remove file");
+        std::fs::create_dir(&path).expect("directory blocks the write");
+        let err = store
+            .update(|s| s.set_tier(Tier::Pro))
+            .await
+            .expect_err("write to a directory path fails");
+        assert!(
+            matches!(err, CoreError::Settings(SettingsError::Write(_))),
+            "{err:?}"
+        );
+        // Rolled back: the in-memory tier never claimed Pro.
+        assert_eq!(store.get().await.tier(), Tier::Free);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

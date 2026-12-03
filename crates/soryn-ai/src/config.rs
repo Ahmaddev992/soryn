@@ -95,18 +95,12 @@ impl ModelDirs {
 /// directory, else the working-directory path (absent files parse as
 /// the default config, so this is the zero-config default, not an
 /// error path).
+///
+/// Delegates to `soryn-core`'s shared resolver: the stage-6 settings
+/// store reads the `[settings]` section of the *same* file, so both
+/// crates must resolve one path, not two.
 pub fn default_config_path() -> PathBuf {
-    if let Some(explicit) = std::env::var_os(CONFIG_PATH_ENV) {
-        return PathBuf::from(explicit);
-    }
-    let cwd = PathBuf::from(CONFIG_FILE);
-    if let Ok(exe) = std::env::current_exe() {
-        let exe_adjacent = exe.parent().unwrap_or(Path::new(".")).join(CONFIG_FILE);
-        if exe_adjacent.exists() {
-            return exe_adjacent;
-        }
-    }
-    cwd
+    soryn_core::config_path::default_config_path()
 }
 
 /// Parse a config file into the resolved-from-file [`ModelDirs`].
