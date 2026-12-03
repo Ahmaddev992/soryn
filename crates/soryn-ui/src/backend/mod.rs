@@ -32,6 +32,17 @@ pub struct SearchResponse {
     pub hits: Vec<SearchHit>,
 }
 
+/// The install's tier state for the shell's tier surface (D6.4): the
+/// entitlement state the registry enforces (D6.2/D6.3) plus the
+/// settings store's resolved tier (D6.1 — what `SORYN_TIER` overrides).
+/// The panel derives everything it renders from these two; enforcement
+/// stays at `registry.invoke`, this is a read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TierStateSnapshot {
+    pub entitlements: soryn_core::Entitlements,
+    pub settings_tier: soryn_core::Tier,
+}
+
 /// A chat answer: generated text plus the files it cites.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatResponse {
@@ -82,6 +93,10 @@ pub trait ShellBackend: Send + Sync {
 
     /// The capability catalog, for the command palette and status line.
     fn catalog(&self) -> BackendFuture<Vec<soryn_core::CapabilityMetadata>>;
+
+    /// The install's tier state (D6.4): entitlements plus the settings
+    /// tier, for the tier panel and status-bar badge.
+    fn tier_state(&self) -> BackendFuture<TierStateSnapshot>;
 }
 
 /// Parse a capability's JSON output into [`SearchResponse`].
