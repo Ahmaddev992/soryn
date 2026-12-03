@@ -23,6 +23,19 @@ pub enum AiError {
     /// Inference-time failure from a real backend (ORT, Candle, tokenizer).
     #[error("inference failed: {0}")]
     Inference(String),
+
+    /// A downloaded model file's SHA-256 did not match the manifest. The
+    /// install is refused — a corrupted model never presents as installed.
+    #[error("checksum mismatch for {name}: expected {expected}, got {actual}")]
+    ChecksumMismatch {
+        name: String,
+        expected: String,
+        actual: String,
+    },
+
+    /// Filesystem failure during model acquisition or verification.
+    #[error("io error: {0}")]
+    Io(String),
 }
 
 /// Result alias used throughout the AI crate.
