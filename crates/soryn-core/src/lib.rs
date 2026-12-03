@@ -7,11 +7,13 @@
 //! a trace the shell can show in the plan/execute/result strip.
 
 pub mod capability;
+pub mod config_path;
 pub mod engine;
 pub mod error;
 pub mod permission;
 pub mod planner;
 pub mod registry;
+pub mod settings;
 
 pub use capability::{
     parse_input, CapabilityMetadata, HandlerFn, HandlerFuture, RegisteredCapability,
