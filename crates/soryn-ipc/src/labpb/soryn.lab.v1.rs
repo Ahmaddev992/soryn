@@ -174,6 +174,70 @@ pub struct RankResponse {
     #[prost(message, repeated, tag = "1")]
     pub hits: ::prost::alloc::vec::Vec<RankedHit>,
 }
+// ---------------------------------------------------------------------------
+// 0.3 stage-3 D3.1 — anomaly scoring over usage timings. Same event stream,
+// same determinism rule: the clock arrives in the request (`now_ms`); the
+// same request yields the same answer on every backend implementation.
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TimingAnomaliesRequest {
+    #[prost(message, repeated, tag = "1")]
+    pub events: ::prost::alloc::vec::Vec<UsageEvent>,
+    /// Injected clock: events with timestamp_ms > now_ms are future
+    /// occurrences and never enter the scoring (same rule as the
+    /// DetectAnomalies baseline).
+    #[prost(uint64, tag = "2")]
+    pub now_ms: u64,
+    /// A gap whose |z| >= min_z (z against its kind's own gap population,
+    /// population statistics) is an anomaly. Typical 3.0.
+    #[prost(double, tag = "3")]
+    pub min_z: f64,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TimingGapHit {
+    /// Position in the request list of the LATER event of the pair, so
+    /// callers can point back (same idea as AnomalyHit.index).
+    #[prost(uint32, tag = "1")]
+    pub event_index: u32,
+    /// Inter-occurrence gap in milliseconds.
+    #[prost(uint64, tag = "2")]
+    pub gap_ms: u64,
+    #[prost(double, tag = "3")]
+    pub z: f64,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct KindTimingAnomalies {
+    #[prost(string, tag = "1")]
+    pub kind: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub gap_count: u64,
+    /// Population mean over the kind's gaps. 0 when gap_count == 0.
+    #[prost(double, tag = "3")]
+    pub gap_mean_ms: f64,
+    /// Population standard deviation over the kind's gaps. 0 when gap_count
+    /// is 0 or every gap is identical — in both cases there are no hits
+    /// (division is never performed on a zero spread).
+    #[prost(double, tag = "4")]
+    pub gap_stddev_ms: f64,
+    /// Flagged gaps in gap order (ascending later-event timestamp). Empty
+    /// when the gap sequence is empty or stddev == 0.
+    #[prost(message, repeated, tag = "5")]
+    pub hits: ::prost::alloc::vec::Vec<TimingGapHit>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TimingAnomaliesResponse {
+    /// One entry per kind with at least one observable occurrence, sorted by
+    /// kind in byte order — a deterministic output shape every backend
+    /// implementation must match.
+    #[prost(message, repeated, tag = "1")]
+    pub kinds: ::prost::alloc::vec::Vec<KindTimingAnomalies>,
+}
+
 /// Generated client implementations.
 pub mod lab_client {
     #![allow(
@@ -362,6 +426,30 @@ pub mod lab_client {
             req.extensions_mut().insert(GrpcMethod::new("soryn.lab.v1.Lab", "Rank"));
             self.inner.unary(req, path, codec).await
         }
+        /// Anomaly scoring over usage timings (0.3 stage-3 D3.1). Same event
+        /// stream as UsageAnalytics; the clock arrives in the request
+        /// (`now_ms`), same rule as DetectAnomalies.
+        pub async fn timing_anomalies(
+            &mut self,
+            request: impl tonic::IntoRequest<super::TimingAnomaliesRequest>,
+        ) -> std::result::Result<tonic::Response<super::TimingAnomaliesResponse>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/soryn.lab.v1.Lab/TimingAnomalies",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("soryn.lab.v1.Lab", "TimingAnomalies"));
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -409,6 +497,16 @@ pub mod lab_server {
             &self,
             request: tonic::Request<super::RankRequest>,
         ) -> std::result::Result<tonic::Response<super::RankResponse>, tonic::Status>;
+        /// Anomaly scoring over usage timings (0.3 stage-3 D3.1). The clock is
+        /// injected from the request (`now_ms`) — determinism is specified
+        /// against that field, never against a wall clock.
+        async fn timing_anomalies(
+            &self,
+            request: tonic::Request<super::TimingAnomaliesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::TimingAnomaliesResponse>,
+            tonic::Status,
+        >;
     }
     #[derive(Debug)]
     pub struct LabServer<T> {
@@ -645,6 +743,49 @@ pub mod lab_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = RankSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/soryn.lab.v1.Lab/TimingAnomalies" => {
+                    #[allow(non_camel_case_types)]
+                    struct TimingAnomaliesSvc<T: Lab>(pub Arc<T>);
+                    impl<T: Lab> tonic::server::UnaryService<super::TimingAnomaliesRequest>
+                    for TimingAnomaliesSvc<T> {
+                        type Response = super::TimingAnomaliesResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::TimingAnomaliesRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Lab>::timing_anomalies(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = TimingAnomaliesSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

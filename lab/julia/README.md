@@ -7,6 +7,12 @@ the reference implementations in `crates/soryn-lab/src/pipelines.rs` — plus
 `grpc.health.v1`. Round-tripped by the tonic tests in
 `crates/soryn-lab/tests/julia_roundtrip.rs`.
 
+0.3 stage-3 note: the proto grew the additive `TimingAnomalies` rpc (Mojo
+seam proof, `lab/mojo/README.md`). This Julia mirror does **not** serve it
+yet — after regenerating `gen/`, add the handler with the same additive
+recipe (`lab_timing_anomalies` mirror + `register_Lab_TimingAnomalies!`),
+mirroring `crates/soryn-lab/src/pipelines.rs::timing_anomalies`.
+
 The D1 GO/NO-GO gate (Julia 1.11.7, gRPCServer.jl + ProtoBuf.jl interop with
 tonic) was passed in PR #15; the D4 handlers extend that proven transport.
 

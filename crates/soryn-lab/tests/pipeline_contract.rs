@@ -169,3 +169,63 @@ async fn ranking_round_trips_with_decay_ties_and_limit() {
         SidecarEndpoint::NamedPipe(_) => unreachable!("mock serves on uds"),
     });
 }
+
+/// 0.3 stage-3 D3.1: the additive timing-anomalies rpc over the same wire.
+/// The mock serves the same reference implementation the Julia mirror
+/// mirrors, so a green run here is the parity baseline for the per-backend
+/// round trips.
+#[tokio::test]
+async fn timing_anomalies_round_trips_over_the_wire() {
+    let (client, endpoint) = mock_client().await;
+    let make = |now_ms| soryn_ipc::labpb::lab::TimingAnomaliesRequest {
+        events: vec![
+            event("a", 1_000),
+            event("a", 3_000),
+            event("a", 5_000),
+            event("a", 7_000),
+            event("a", 40_000),
+            event("b", 2_000),
+            event("b", 4_000),
+        ],
+        now_ms,
+        min_z: 1.5,
+    };
+
+    let first = client
+        .timing_anomalies(make(10_000))
+        .await
+        .expect("first run");
+    let second = client
+        .timing_anomalies(make(10_000))
+        .await
+        .expect("second run");
+    assert_eq!(first, second);
+    // Kind "a": gaps {2_000, 2_000, 2_000} — zero spread, no hits, mean
+    // exactly 2_000. Kind "b": one gap of 2_000, no gap sequence stats.
+    assert_eq!(first.kinds.len(), 2);
+    assert_eq!(first.kinds[0].kind, "a");
+    assert_eq!(first.kinds[0].gap_stddev_ms.to_bits(), 0);
+    assert!(first.kinds[0].hits.is_empty());
+    assert_eq!(first.kinds[1].kind, "b");
+    assert_eq!(first.kinds[1].gap_count, 1);
+
+    let advanced = client
+        .timing_anomalies(make(40_000))
+        .await
+        .expect("advanced-clock run");
+    // Documented different result: the 40_000 occurrence becomes
+    // observable and its 33_000 gap flags (z ≈ 1.73 ≥ 1.5), pointing at
+    // request index 4.
+    assert_ne!(
+        advanced.kinds[0].gap_mean_ms.to_bits(),
+        first.kinds[0].gap_mean_ms.to_bits()
+    );
+    assert_eq!(advanced.kinds[0].hits.len(), 1);
+    assert_eq!(advanced.kinds[0].hits[0].gap_ms, 33_000);
+    assert_eq!(advanced.kinds[0].hits[0].event_index, 4);
+    let _ = std::fs::remove_file(match endpoint {
+        SidecarEndpoint::UnixSocket(path) => path,
+        SidecarEndpoint::Tcp(_) => unreachable!("mock serves on uds"),
+        SidecarEndpoint::NamedPipe(_) => unreachable!("mock serves on uds"),
+    });
+}

@@ -27,6 +27,8 @@ use soryn_ipc::labpb::lab::EchoRequest;
 use soryn_ipc::labpb::lab::EchoResponse;
 use soryn_ipc::labpb::lab::RankRequest;
 use soryn_ipc::labpb::lab::RankResponse;
+use soryn_ipc::labpb::lab::TimingAnomaliesRequest;
+use soryn_ipc::labpb::lab::TimingAnomaliesResponse;
 use soryn_ipc::labpb::lab::UsageAnalyticsRequest;
 use soryn_ipc::labpb::lab::UsageAnalyticsResponse;
 use tokio::net::TcpListener;
@@ -95,6 +97,15 @@ impl Lab for MockLab {
 
     async fn rank(&self, request: Request<RankRequest>) -> Result<Response<RankResponse>, Status> {
         Ok(Response::new(crate::pipelines::rank(request.into_inner())))
+    }
+
+    async fn timing_anomalies(
+        &self,
+        request: Request<TimingAnomaliesRequest>,
+    ) -> Result<Response<TimingAnomaliesResponse>, Status> {
+        Ok(Response::new(crate::pipelines::timing_anomalies(
+            request.into_inner(),
+        )))
     }
 }
 

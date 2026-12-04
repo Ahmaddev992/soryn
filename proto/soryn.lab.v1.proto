@@ -39,6 +39,12 @@ service Lab {
   // Recency-weighted ranking (stage-2 D4). Clock injected via `now_ms`,
   // same rule as DetectAnomalies.
   rpc Rank (RankRequest) returns (RankResponse);
+
+  // Anomaly scoring over usage timings (0.3 stage-3 D3.1). Additive: a new
+  // rpc over the same event stream UsageAnalytics consumes — never a
+  // mutation of an existing rpc. Clock injected via `now_ms`, same rule as
+  // DetectAnomalies.
+  rpc TimingAnomalies (TimingAnomaliesRequest) returns (TimingAnomaliesResponse);
 }
 
 message EchoRequest {
@@ -167,4 +173,55 @@ message RankResponse {
   // (byte order), so the order is total and deterministic. Truncated to
   // `limit` when limit > 0.
   repeated RankedHit hits = 1;
+}
+
+// ---------------------------------------------------------------------------
+// 0.3 stage-3 D3.1 — anomaly scoring over usage timings. Same event stream,
+// same determinism rule: the clock arrives in the request (`now_ms`); the
+// same request yields the same answer on every backend implementation.
+// ---------------------------------------------------------------------------
+
+message TimingAnomaliesRequest {
+  repeated UsageEvent events = 1;
+  // Injected clock: events with timestamp_ms > now_ms are future
+  // occurrences and never enter the scoring (same rule as the
+  // DetectAnomalies baseline).
+  uint64 now_ms = 2;
+  // A gap whose |z| >= min_z (z against its kind's own gap population,
+  // population statistics) is an anomaly. Typical 3.0.
+  double min_z = 3;
+}
+
+// One flagged gap. `event_index` is the position in the request list of the
+// LATER event of the pair, so callers can point back (same idea as
+// AnomalyHit.index).
+message TimingGapHit {
+  uint32 event_index = 1;
+  // Inter-occurrence gap in milliseconds.
+  uint64 gap_ms = 2;
+  double z = 3;
+}
+
+// Per-kind anomaly score over the kind's inter-occurrence gaps. Kinds with
+// fewer than two observable occurrences have no gap sequence: zero stats
+// and no hits — a degenerate answer, not an error.
+message KindTimingAnomalies {
+  string kind = 1;
+  uint64 gap_count = 2;
+  // Population mean over the kind's gaps. 0 when gap_count == 0.
+  double gap_mean_ms = 3;
+  // Population standard deviation over the kind's gaps. 0 when gap_count
+  // is 0 or every gap is identical — in both cases there are no hits
+  // (division is never performed on a zero spread).
+  double gap_stddev_ms = 4;
+  // Flagged gaps in gap order (ascending later-event timestamp). Empty
+  // when the gap sequence is empty or stddev == 0.
+  repeated TimingGapHit hits = 5;
+}
+
+message TimingAnomaliesResponse {
+  // One entry per kind with at least one observable occurrence, sorted by
+  // kind in byte order — a deterministic output shape every backend
+  // implementation must match.
+  repeated KindTimingAnomalies kinds = 1;
 }
