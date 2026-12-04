@@ -51,9 +51,12 @@ is uploaded anywhere.
 
 Import is **verify-before-apply**: the bytes are signature-verified
 before a settings value even exists to apply, so a mutated or corrupted
-file is a typed rejection with the destination store untouched. On
-success the summary names what moved (themes, preferences, catalog and
-checkout URLs, saved searches).
+file is a typed rejection with the destination store untouched. The
+format embeds the exporting machine's public key, so verification is
+self-contained — a fresh install imports an export from another machine
+with no side channels, and the original key file is never needed at
+import time. On success the summary names what moved (themes,
+preferences, catalog and checkout URLs, saved searches).
 
 Two properties are deliberate:
 
@@ -61,10 +64,10 @@ Two properties are deliberate:
   level; the importing machine keeps the tier its own license file
   grants. A backup cannot mint Pro.
 - **The key is not a license key.** The settings key signs backups
-  only — it is created locally, is unrelated to the Paddle/license
-  Ed25519 keypair, and its loss means earlier exports no longer verify
-  (regenerate by deleting the key file; old backups then need the
-  original key to import).
+  only — it is created locally and is unrelated to the Paddle/license
+  Ed25519 keypair. Its loss does not strand earlier exports (they
+  carry the key they were signed with); it only means the next export
+  gets a fresh identity (regenerate by deleting the key file).
 
 ### Failure modes (all typed, none silent)
 
@@ -72,7 +75,7 @@ Two properties are deliberate:
 |---|---|
 | Payload bytes edited after signing | `SignatureBad` rejection; nothing applied |
 | Signature bytes edited | same rejection |
-| Wrong signing key (e.g. a different machine's file) | `wrong key` rejection; nothing applied |
+| Signature from another key pasted onto this payload (forged pairing) | strict-verify rejection; nothing applied |
 | Truncated or non-JSON file | `Malformed` rejection |
 | A future format version | `UnsupportedVersion` rejection — forward-safe |
 
