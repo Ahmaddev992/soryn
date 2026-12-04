@@ -50,12 +50,23 @@ pub enum UpgradeState {
 /// What the panel renders, derived once from the entitlement snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TierDisplay {
-    /// A validly signed license was evaluated at assembly.
+    /// A validly signed Pro license was evaluated at assembly.
     Pro {
         /// Truncated for display by [`TierPanel::license_label`].
         license_id: String,
         /// Unix seconds; `None` is perpetual.
         expires_at: Option<u64>,
+    },
+    /// A validly signed Business license (D8.1), activated on a seat
+    /// within its pool. Renders its own badge and seat identity: this is
+    /// not a Pro license and the panel says so.
+    Business {
+        license_id: String,
+        expires_at: Option<u64>,
+        /// Total seats the license covers.
+        seats: u32,
+        /// The 1-based seat this machine activated.
+        seat: u32,
     },
     /// Free tier, with the reason — including every degraded/lost-license
     /// reversion, which is just free-with-reason.
@@ -101,6 +112,17 @@ impl TierPanel {
                 license_id: license_id.clone(),
                 expires_at: *expires_at,
             },
+            soryn_core::EntitlementState::Business {
+                license_id,
+                expires_at,
+                seats,
+                seat,
+            } => TierDisplay::Business {
+                license_id: license_id.clone(),
+                expires_at: *expires_at,
+                seats: *seats,
+                seat: *seat,
+            },
             soryn_core::EntitlementState::Free { reason } => TierDisplay::Free {
                 reason: reason.clone(),
             },
@@ -134,6 +156,7 @@ impl TierPanel {
     pub fn badge_label(&self) -> String {
         let tier_word = match &self.display {
             TierDisplay::Pro { .. } => "Pro".to_string(),
+            TierDisplay::Business { .. } => "Business".to_string(),
             TierDisplay::Free { .. } => "Free tier".to_string(),
         };
         if self.is_ci_override() {
@@ -147,7 +170,7 @@ impl TierPanel {
     /// data access is unchanged — the no-lockout rule made visible.
     pub fn reason_line(&self) -> Option<String> {
         match &self.display {
-            TierDisplay::Pro { .. } => None,
+            TierDisplay::Pro { .. } | TierDisplay::Business { .. } => None,
             TierDisplay::Free { reason } => Some(match reason {
                 FreeReason::NoLicenseFile => {
                     "No license installed — SORYN runs on the free tier.".to_string()
@@ -172,21 +195,44 @@ impl TierPanel {
                      free tier. Your files and settings are untouched."
                         .to_string()
                 }
+                FreeReason::SeatNotActivated => {
+                    "A Business license is installed, but no seat is activated — \
+                     provision a seat to enable it. Your files and settings \
+                     are untouched."
+                        .to_string()
+                }
+                FreeReason::SeatOutOfRange { seat, seats } => format!(
+                    "Seat {seat} is outside this license's {seats} seats — \
+                     SORYN runs on the free tier. Your files and settings \
+                     are untouched."
+                ),
             }),
         }
     }
 
-    /// The license line for the Pro headline: truncated id plus expiry.
+    /// The license line for a paid headline: truncated id, expiry, and —
+    /// for Business — the seat identity.
     pub fn license_label(&self) -> Option<String> {
         match &self.display {
             TierDisplay::Pro {
                 license_id,
                 expires_at,
+            }
+            | TierDisplay::Business {
+                license_id,
+                expires_at,
+                ..
             } => {
                 let short: String = license_id.chars().take(8).collect();
-                Some(match expires_at {
-                    Some(unix) => format!("License {short}… · renews {unix}"),
-                    None => format!("License {short}… · perpetual"),
+                let expiry = match expires_at {
+                    Some(unix) => format!("renews {unix}"),
+                    None => "perpetual".to_string(),
+                };
+                Some(match &self.display {
+                    TierDisplay::Business { seats, seat, .. } => {
+                        format!("License {short}… · seat {seat} of {seats} · {expiry}")
+                    }
+                    _ => format!("License {short}… · {expiry}"),
                 })
             }
             TierDisplay::Free { .. } => None,
@@ -545,5 +591,82 @@ mod tests {
         assert_eq!(format_date(0), "1970-01-01");
         assert_eq!(format_date(1_764_000_000), "2025-11-24");
         assert_eq!(format_date(1_900_000_000), "2030-03-17");
+    }
+
+    // --- Business display (D8.1) ---
+
+    fn entitlements_business(seat: u32, seats: u32) -> Entitlements {
+        Entitlements::from_license_state(&soryn_core::LicenseState::Business {
+            license_id: "b7d4e8f1-2a3c-4d5e-8f90-1a2b3c4d5e6f".to_string(),
+            expires_at: Some(1_900_000_000),
+            seats,
+            seat,
+        })
+    }
+
+    #[test]
+    fn business_entitlement_renders_business_badge_with_seat_identity() {
+        let panel = TierPanel::from_entitlements(&entitlements_business(2, 5), Tier::Free);
+        assert_eq!(panel.badge_label(), "Business");
+        assert!(
+            panel.reason_line().is_none(),
+            "an activated license is not degraded"
+        );
+        let label = panel.license_label().unwrap();
+        assert!(label.starts_with("License b7d4e8f1…"), "{label}");
+        assert!(label.contains("seat 2 of 5"), "{label}");
+        assert!(label.contains("renews 1900000000"), "{label}");
+    }
+
+    #[test]
+    fn business_renders_perpetual_without_expiry() {
+        let e = Entitlements::from_license_state(&soryn_core::LicenseState::Business {
+            license_id: "b7d4e8f1-2a3c-4d5e-8f90-1a2b3c4d5e6f".to_string(),
+            expires_at: None,
+            seats: 3,
+            seat: 1,
+        });
+        let label = TierPanel::from_entitlements(&e, Tier::Free)
+            .license_label()
+            .unwrap();
+        assert!(label.contains("seat 1 of 3"), "{label}");
+        assert!(label.contains("perpetual"), "{label}");
+    }
+
+    /// The two new seat-related free reasons render honest copy that
+    /// names the cause and carries the no-lockout promise.
+    #[test]
+    fn seat_rejections_render_typed_with_data_safety() {
+        for reason in [
+            FreeReason::SeatNotActivated,
+            FreeReason::SeatOutOfRange { seat: 4, seats: 3 },
+        ] {
+            let panel =
+                TierPanel::from_entitlements(&entitlements_free(reason.clone()), Tier::Free);
+            assert_eq!(panel.badge_label(), "Free tier", "{reason:?}");
+            let line = panel.reason_line().unwrap();
+            assert!(
+                line.contains("Your files and settings are untouched"),
+                "{reason:?} → {line}"
+            );
+            assert!(panel.license_label().is_none(), "{reason:?}");
+        }
+        let over = TierPanel::from_entitlements(
+            &entitlements_free(FreeReason::SeatOutOfRange { seat: 4, seats: 3 }),
+            Tier::Free,
+        );
+        assert!(
+            over.reason_line().unwrap().contains("Seat 4"),
+            "names the rejected seat"
+        );
+    }
+
+    /// A Business license is not a `SORYN_TIER=pro` override: it earned
+    /// the paid tier the same way a Pro license does.
+    #[test]
+    fn business_is_not_labeled_a_ci_override() {
+        let panel = TierPanel::from_entitlements(&entitlements_business(1, 3), Tier::Pro);
+        assert!(!panel.is_ci_override());
+        assert_eq!(panel.badge_label(), "Business");
     }
 }

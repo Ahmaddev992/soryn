@@ -25,7 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// tier without re-reading the license file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntitlementState {
-    /// A validly signed, unexpired license was evaluated.
+    /// A validly signed, unexpired Pro license was evaluated.
     Pro {
         license_id: String,
         /// Unix seconds the license expires at; `None` is perpetual.
@@ -33,6 +33,18 @@ pub enum EntitlementState {
         /// carried so the tier surface shows expiry without re-reading
         /// the license file.
         expires_at: Option<u64>,
+    },
+    /// A validly signed, unexpired Business license (D8.1), activated on
+    /// a seat within its pool. Grants everything Pro does — the tier
+    /// check reads it as Pro — while carrying the seat identity for the
+    /// tier surface ("seat k of n") and the deploy tooling.
+    Business {
+        license_id: String,
+        expires_at: Option<u64>,
+        /// Total seats the license covers (≥ 1, signature-verified).
+        seats: u32,
+        /// The 1-based seat this machine activated.
+        seat: u32,
     },
     /// Free tier, with the reason it is not Pro.
     Free { reason: FreeReason },
@@ -58,8 +70,9 @@ impl Entitlements {
     }
 
     /// Pure resolution: license state in, entitlement out. `Pro` maps to
-    /// Pro; every `Free { reason }` maps to free with that reason — the
-    /// brief's "license validates → Pro, else free" as a function.
+    /// Pro; `Business` maps to Business (tier-wise a Pro superset); every
+    /// `Free { reason }` maps to free with that reason — the brief's
+    /// "license validates → paid, else free" as a function.
     pub fn from_license_state(state: &LicenseState) -> Self {
         let state = match state {
             LicenseState::Pro {
@@ -68,6 +81,17 @@ impl Entitlements {
             } => EntitlementState::Pro {
                 license_id: license_id.clone(),
                 expires_at: *expires_at,
+            },
+            LicenseState::Business {
+                license_id,
+                expires_at,
+                seats,
+                seat,
+            } => EntitlementState::Business {
+                license_id: license_id.clone(),
+                expires_at: *expires_at,
+                seats: *seats,
+                seat: *seat,
             },
             LicenseState::Free { reason } => EntitlementState::Free {
                 reason: reason.clone(),
@@ -86,10 +110,13 @@ impl Default for Entitlements {
 }
 
 impl Entitlements {
-    /// The tier this entitlement grants.
+    /// The tier this entitlement grants. Business grants Pro: the tier
+    /// vocabulary (`settings::Tier`) stays two-valued — capability
+    /// metadata never needs a third value, and a Business seat unlocks
+    /// every Pro-locked capability.
     pub fn tier(&self) -> Tier {
         match &self.state {
-            EntitlementState::Pro { .. } => Tier::Pro,
+            EntitlementState::Pro { .. } | EntitlementState::Business { .. } => Tier::Pro,
             EntitlementState::Free { .. } => Tier::Free,
         }
     }
@@ -111,7 +138,7 @@ impl Entitlements {
     pub fn free_reason(&self) -> Option<&FreeReason> {
         match &self.state {
             EntitlementState::Free { reason } => Some(reason),
-            EntitlementState::Pro { .. } => None,
+            EntitlementState::Pro { .. } | EntitlementState::Business { .. } => None,
         }
     }
 
@@ -122,13 +149,25 @@ impl Entitlements {
         &self.state
     }
 
-    /// The license expiry, when this is a Pro entitlement. Display-only
-    /// (the tier check is tier-level); the panel shows it so a paying
-    /// user can see when their license renews.
+    /// The license expiry, when this is a paid (Pro or Business)
+    /// entitlement. Display-only (the tier check is tier-level); the
+    /// panel shows it so a paying user can see when their license
+    /// renews.
     pub fn pro_expires_at(&self) -> Option<u64> {
         match &self.state {
-            EntitlementState::Pro { expires_at, .. } => *expires_at,
+            EntitlementState::Pro { expires_at, .. }
+            | EntitlementState::Business { expires_at, .. } => *expires_at,
             EntitlementState::Free { .. } => None,
+        }
+    }
+
+    /// The activated seat and pool size, when this is a Business
+    /// entitlement (D8.1) — `(seat, seats)`, seat 1-based. Display and
+    /// deployment-tooling identity; the registry's check stays tier-level.
+    pub fn business_seat(&self) -> Option<(u32, u32)> {
+        match &self.state {
+            EntitlementState::Business { seat, seats, .. } => Some((*seat, *seats)),
+            _ => None,
         }
     }
 }
@@ -146,27 +185,59 @@ pub fn evaluate_install(
     license_path: &Path,
     now_unix: u64,
 ) -> Result<Entitlements, crate::license::LicenseError> {
+    evaluate_install_with_seat(pubkey_hex, None, license_path, now_unix)
+}
+
+/// [`evaluate_install`] with a seat activation (D8.1): a Business
+/// license claimed on a seat within its pool resolves a Business
+/// entitlement; a seat outside the pool (over-seat activation) or no
+/// seat at all degrades to free, typed. Seat is `None` on ordinary
+/// (Pro) deployments.
+pub fn evaluate_install_with_seat(
+    pubkey_hex: Option<&str>,
+    seat: Option<u32>,
+    license_path: &Path,
+    now_unix: u64,
+) -> Result<Entitlements, crate::license::LicenseError> {
     let Some(hex_key) = pubkey_hex else {
         return Ok(Entitlements::free());
     };
     let validator = LicenseValidator::from_public_key_hex(hex_key)?;
     Ok(Entitlements::from_license_state(
-        &validator.evaluate(license_path, now_unix),
+        &validator.evaluate_with_seat(license_path, seat, now_unix),
     ))
 }
 
 /// The shell assembly's entry point: deploy-time public key
-/// (`SORYN_LICENSE_PUBKEY`, hex Ed25519), license path resolution, and
-/// the system clock. Blocking file I/O — call once at startup, never
-/// per invoke.
+/// (`SORYN_LICENSE_PUBKEY`, hex Ed25519), optional Business seat
+/// activation (`SORYN_LICENSE_SEAT`, 1-based, D8.1), license path
+/// resolution, and the system clock. Blocking file I/O — call once at
+/// startup, never per invoke. An unparsable seat value is ignored with
+/// a warning, the `SORYN_TIER` typo convention: deployment tooling
+/// (D8.4) provisions it, and a stray value should not take the install
+/// below the tier its license file supports unactivated.
 pub fn evaluate_install_from_env() -> Result<Entitlements, crate::license::LicenseError> {
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or_default();
     let pubkey = std::env::var(crate::config_path::LICENSE_PUBKEY_ENV).ok();
-    evaluate_install(
+    let seat = std::env::var(crate::config_path::LICENSE_SEAT_ENV)
+        .ok()
+        .and_then(|raw| match raw.trim().parse::<u32>() {
+            Ok(seat) => Some(seat),
+            Err(_) => {
+                tracing::warn!(
+                    value = %raw,
+                    env = crate::config_path::LICENSE_SEAT_ENV,
+                    "ignoring unparsable seat activation"
+                );
+                None
+            }
+        });
+    evaluate_install_with_seat(
         pubkey.as_deref(),
+        seat,
         &crate::config_path::default_license_path(),
         now_unix,
     )
@@ -291,5 +362,146 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let err = evaluate_install(Some("zz"), &dir.join("license.json"), 0).unwrap_err();
         assert!(matches!(err, crate::license::LicenseError::Malformed(_)));
+    }
+
+    // --- Business seats (D8.1) ---
+
+    #[test]
+    fn business_entitlement_grants_pro_tier_with_seat_identity() {
+        let e = Entitlements::from_license_state(&LicenseState::Business {
+            license_id: "biz-1".to_string(),
+            expires_at: Some(1_900_000_000),
+            seats: 5,
+            seat: 2,
+        });
+        // Tier-wise Business is a Pro superset: the registry's tier check
+        // needs no third tier value.
+        assert_eq!(e.tier(), Tier::Pro);
+        assert!(e.satisfies(Some(Tier::Pro)));
+        assert!(e.satisfies(Some(Tier::Free)));
+        assert!(e.satisfies(None));
+        assert!(e.free_reason().is_none());
+        assert_eq!(e.business_seat(), Some((2, 5)));
+        assert_eq!(e.pro_expires_at(), Some(1_900_000_000));
+    }
+
+    /// End to end with the dev keypair: a signed N-seat Business file
+    /// verifies offline and activates on a seat inside its pool.
+    #[test]
+    fn per_seat_license_verifies_offline_and_activates_in_pool() {
+        let dir = std::env::temp_dir().join("soryn-entitlement-business");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("license.json");
+        let (payload, bytes) = crate::license::fixtures::signed_business_license(10);
+        std::fs::write(&path, bytes).unwrap();
+
+        let e = evaluate_install_with_seat(
+            Some(crate::license::fixtures::dev_pubkey_hex().as_str()),
+            Some(7),
+            &path,
+            payload.issued_at + 1,
+        )
+        .expect("valid key parses");
+        assert_eq!(e.tier(), Tier::Pro, "Business activates the Pro tier");
+        assert_eq!(e.business_seat(), Some((7, 10)));
+    }
+
+    #[test]
+    fn over_seat_activation_degrades_free_typed() {
+        let dir = std::env::temp_dir().join("soryn-entitlement-overseat");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("license.json");
+        let (_, bytes) = crate::license::fixtures::signed_business_license(3);
+        std::fs::write(&path, bytes).unwrap();
+        let key = crate::license::fixtures::dev_pubkey_hex();
+
+        // One past the pool and seat zero: typed free, data access
+        // unchanged — never a crash, never a lockout.
+        for seat in [0u32, 4, u32::MAX] {
+            let e =
+                evaluate_install_with_seat(Some(key.as_str()), Some(seat), &path, 1_760_000_000)
+                    .expect("valid key parses");
+            assert_eq!(
+                e.free_reason(),
+                Some(&FreeReason::SeatOutOfRange { seat, seats: 3 }),
+                "seat {seat}"
+            );
+            assert_eq!(e.tier(), Tier::Free, "seat {seat}");
+            assert_eq!(e.business_seat(), None);
+        }
+    }
+
+    #[test]
+    fn unactivated_business_license_degrades_free_typed() {
+        let dir = std::env::temp_dir().join("soryn-entitlement-unactivated");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("license.json");
+        let (_, bytes) = crate::license::fixtures::signed_business_license(3);
+        std::fs::write(&path, bytes).unwrap();
+
+        // No seat claimed: the signed pool is real but nothing is active.
+        let e = evaluate_install(
+            Some(crate::license::fixtures::dev_pubkey_hex().as_str()),
+            &path,
+            1_760_000_000,
+        )
+        .expect("valid key parses");
+        assert_eq!(e.free_reason(), Some(&FreeReason::SeatNotActivated));
+        assert_eq!(e.tier(), Tier::Free);
+    }
+
+    #[test]
+    fn expired_business_license_degrades_free_typed() {
+        let dir = std::env::temp_dir().join("soryn-entitlement-business-expired");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("license.json");
+        let payload = crate::license::LicensePayload {
+            license_id: "biz-exp".to_string(),
+            tier: crate::license::LicenseTier::Business,
+            issued_at: 1_700_000_000,
+            expires_at: Some(1_760_000_000),
+            seats: Some(3),
+        };
+        let file =
+            crate::license::sign_payload(&crate::license::fixtures::dev_signing_key(), &payload)
+                .expect("signing a payload cannot fail");
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+        let e = evaluate_install_with_seat(
+            Some(crate::license::fixtures::dev_pubkey_hex().as_str()),
+            Some(1),
+            &path,
+            1_760_000_001,
+        )
+        .expect("valid key parses");
+        assert_eq!(
+            e.free_reason(),
+            Some(&FreeReason::Expired {
+                expired_at: 1_760_000_000
+            })
+        );
+        assert_eq!(e.tier(), Tier::Free);
+    }
+
+    /// A stage-6 Pro license under the seat-aware assembly: unchanged —
+    /// the seat (present only because a uniform deploy path passes it)
+    /// is ignored and the entitlement is Pro.
+    #[test]
+    fn pro_license_under_seat_aware_assembly_is_unchanged() {
+        let dir = std::env::temp_dir().join("soryn-entitlement-pro-seat");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("license.json");
+        let (payload, bytes) = crate::license::fixtures::signed_pro_license();
+        std::fs::write(&path, bytes).unwrap();
+
+        let e = evaluate_install_with_seat(
+            Some(crate::license::fixtures::dev_pubkey_hex().as_str()),
+            Some(1),
+            &path,
+            payload.issued_at + 1,
+        )
+        .expect("valid key parses");
+        assert_eq!(e.tier(), Tier::Pro);
+        assert_eq!(e.business_seat(), None, "Pro carries no seat identity");
     }
 }

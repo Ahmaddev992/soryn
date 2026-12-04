@@ -20,16 +20,25 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// The tier a license grants. Free needs no license — it is what remains
-/// when validation fails, expires, or the file is absent.
+/// when validation fails, expires, or the file is absent. `Business` is
+/// stage-8's per-seat tier: the same offline validation path, plus a seat
+/// count and a seat activation (D8.1). A Business license grants
+/// everything Pro does, for `seats` machines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LicenseTier {
     Pro,
+    Business,
 }
 
 /// The signed payload. Serialized exactly as-is for signing: serde derives
 /// give a canonical byte string (fixed field order, no maps), so the bytes
 /// a signer signs are the bytes a verifier reconstructs.
+///
+/// Field-append compatibility: `seats` was added in stage 8 after Pro
+/// licenses existed. It is declared **last** and skipped when `None`, so a
+/// Pro payload serializes to byte-identical JSON in both formats — a
+/// stage-6 signature still verifies against a stage-8 verifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LicensePayload {
     /// Opaque identifier for support and revocation lists. Not an account:
@@ -41,6 +50,11 @@ pub struct LicensePayload {
     /// Unix time (seconds) after which the license is expired.
     /// `None` means non-expiring (perpetual).
     pub expires_at: Option<u64>,
+    /// Business only: how many machines the license covers (D8.1).
+    /// `None` on a Pro license. Verified invariants: a Business payload
+    /// declares at least one seat; a Pro payload declares none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seats: Option<u32>,
 }
 
 /// The on-disk document: payload plus detached signature (hex-encoded).
@@ -64,27 +78,56 @@ pub enum FreeReason {
     BadSignature,
     /// A validly signed license whose expiry has passed.
     Expired { expired_at: u64 },
+    /// A Business license (D8.1) is installed and verifies, but was
+    /// evaluated without a seat activation. It grants nothing until a
+    /// seat is claimed — an unactivated pool of seats is not a license
+    /// to use one.
+    SeatNotActivated,
+    /// The seat activation claimed (1-based) is outside the license's
+    /// seat pool — over-seat activation, rejected typed.
+    SeatOutOfRange { seat: u32, seats: u32 },
 }
 
 /// The outcome of evaluating a license file. Constructed, never panicked
 /// into: any input — absent, corrupt, forged, stale — lands here typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LicenseState {
-    /// A currently-valid license.
+    /// A currently-valid Pro license.
     Pro {
         license_id: String,
         /// `None` means non-expiring.
         expires_at: Option<u64>,
     },
-    /// Free tier, with the reason. User data access is identical in both
-    /// states — the tier gates Pro features at the registry, never data.
+    /// A currently-valid Business license (D8.1), activated on a seat
+    /// within its pool. Grants everything Pro does, on this machine.
+    Business {
+        license_id: String,
+        /// `None` means non-expiring.
+        expires_at: Option<u64>,
+        /// Total seats the license covers (≥ 1, signature-verified).
+        seats: u32,
+        /// The 1-based seat this machine activated.
+        seat: u32,
+    },
+    /// Free tier, with the reason. User data access is identical in all
+    /// three states — the tier gates Pro features at the registry, never
+    /// data.
     Free { reason: FreeReason },
 }
 
 impl LicenseState {
-    /// Whether user-facing features may treat this machine as Pro.
+    /// Whether user-facing features may treat this machine as Pro. A
+    /// Business license qualifies: it is a superset of Pro (D8.1).
     pub fn is_pro(&self) -> bool {
-        matches!(self, LicenseState::Pro { .. })
+        matches!(
+            self,
+            LicenseState::Pro { .. } | LicenseState::Business { .. }
+        )
+    }
+
+    /// Whether this is an activated Business license specifically.
+    pub fn is_business(&self) -> bool {
+        matches!(self, LicenseState::Business { .. })
     }
 }
 
@@ -155,13 +198,24 @@ impl LicenseValidator {
 
     /// Full evaluation over in-memory bytes — the byte counterpart of
     /// [`Self::evaluate`], for callers holding the document rather than
-    /// a path (the D6.5 import flow's re-evaluation).
+    /// a path (the D6.5 import flow's re-evaluation). No seat activation:
+    /// a Business license evaluates to [`FreeReason::SeatNotActivated`].
     pub fn evaluate_bytes(&self, raw: &[u8], now_unix: u64) -> LicenseState {
+        self.evaluate_bytes_with_seat(raw, None, now_unix)
+    }
+
+    /// Evaluation with a seat activation (D8.1): the byte counterpart of
+    /// [`Self::evaluate_with_seat`]. On a Pro payload the seat is simply
+    /// ignored — Pro has no seat pool, so a uniform deploy path may pass
+    /// a seat everywhere without erroring Pro installs.
+    pub fn evaluate_bytes_with_seat(
+        &self,
+        raw: &[u8],
+        seat: Option<u32>,
+        now_unix: u64,
+    ) -> LicenseState {
         match self.validate_bytes(raw, now_unix) {
-            Ok(payload) => LicenseState::Pro {
-                license_id: payload.license_id,
-                expires_at: payload.expires_at,
-            },
+            Ok(payload) => state_for_payload(&payload, seat),
             Err(_) => LicenseState::Free {
                 reason: FreeReason::Malformed("invalid license document".to_string()),
             },
@@ -169,16 +223,32 @@ impl LicenseValidator {
     }
 
     /// Full evaluation with graceful reversion: every failure mode — absent,
-    /// unreadable, malformed, forged, expired — resolves to
-    /// [`LicenseState::Free`] with the reason. This is the tier surface the
-    /// shell and the entitlement check consume; it never fails and never
-    /// blocks access to user data.
+    /// unreadable, malformed, forged, expired, seat not activated or out of
+    /// range — resolves to [`LicenseState::Free`] with the reason. This is
+    /// the tier surface the shell and the entitlement check consume; it
+    /// never fails and never blocks access to user data.
+    ///
+    /// No seat activation: a Business license evaluates to
+    /// [`FreeReason::SeatNotActivated`] here — use [`Self::evaluate_with_seat`]
+    /// where a seat was provisioned.
     pub fn evaluate<P: AsRef<Path>>(&self, path: P, now_unix: u64) -> LicenseState {
+        self.evaluate_with_seat(path, None, now_unix)
+    }
+
+    /// [`Self::evaluate`] with a seat activation (D8.1): a valid Business
+    /// license claimed on a seat within its pool resolves
+    /// [`LicenseState::Business`]; a seat outside `1..=seats` degrades typed
+    /// to [`FreeReason::SeatOutOfRange`] — over-seat activation rejected,
+    /// never a crash, never a lockout. On a Pro payload the seat is ignored
+    /// (see [`Self::evaluate_bytes_with_seat`]).
+    pub fn evaluate_with_seat<P: AsRef<Path>>(
+        &self,
+        path: P,
+        seat: Option<u32>,
+        now_unix: u64,
+    ) -> LicenseState {
         match self.validate(path, now_unix) {
-            Ok(payload) => LicenseState::Pro {
-                license_id: payload.license_id,
-                expires_at: payload.expires_at,
-            },
+            Ok(payload) => state_for_payload(&payload, seat),
             Err(LicenseError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 LicenseState::Free {
                     reason: FreeReason::NoLicenseFile,
@@ -219,7 +289,58 @@ impl LicenseValidator {
                 });
             }
         }
+        check_payload_invariants(&file.payload)?;
         Ok(file.payload.clone())
+    }
+}
+
+/// The tier/seat invariants every verified payload must satisfy (D8.1).
+/// Checked only *after* the signature verifies, so a tampered payload is
+/// always BadSignature — the invariants never leak which field to forge.
+/// A key-signed but contradictory payload (Business without seats, Pro
+/// with seats) is a signer mistake and is typed Malformed.
+fn check_payload_invariants(payload: &LicensePayload) -> Result<(), LicenseError> {
+    match payload.tier {
+        LicenseTier::Pro if payload.seats.is_some() => Err(LicenseError::Malformed(
+            "pro license must not declare seats".to_string(),
+        )),
+        LicenseTier::Business if payload.seats.unwrap_or(0) == 0 => Err(LicenseError::Malformed(
+            "business license must declare at least one seat".to_string(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Pure seat resolution (D8.1): a verified payload plus an optional seat
+/// activation, to a license state. The single place the seat rules live:
+/// Pro ignores the seat (no pool to exceed); Business without a seat is
+/// not yet activated; a seat outside `1..=seats` is over-activation.
+/// Total and total-free — every (payload, seat) pair lands somewhere
+/// typed, nothing panics, nothing locks data out.
+fn state_for_payload(payload: &LicensePayload, seat: Option<u32>) -> LicenseState {
+    match (payload.tier, seat) {
+        (LicenseTier::Pro, _) => LicenseState::Pro {
+            license_id: payload.license_id.clone(),
+            expires_at: payload.expires_at,
+        },
+        (LicenseTier::Business, None) => LicenseState::Free {
+            reason: FreeReason::SeatNotActivated,
+        },
+        (LicenseTier::Business, Some(seat)) => {
+            let seats = payload.seats.unwrap_or(0);
+            if seat == 0 || seat > seats {
+                LicenseState::Free {
+                    reason: FreeReason::SeatOutOfRange { seat, seats },
+                }
+            } else {
+                LicenseState::Business {
+                    license_id: payload.license_id.clone(),
+                    expires_at: payload.expires_at,
+                    seats,
+                    seat,
+                }
+            }
+        }
     }
 }
 
@@ -277,6 +398,24 @@ pub(crate) mod fixtures {
             tier: LicenseTier::Pro,
             issued_at: 1_700_000_000,
             expires_at: None,
+            seats: None,
+        };
+        let file =
+            sign_payload(&dev_signing_key(), &payload).expect("signing a payload cannot fail");
+        let bytes = serde_json::to_vec_pretty(&file).unwrap();
+        (payload, bytes)
+    }
+
+    /// A signed perpetual Business license covering `seats` machines
+    /// (D8.1). Test-only, like the Pro fixture — the shipped binary
+    /// signs nothing.
+    pub(crate) fn signed_business_license(seats: u32) -> (LicensePayload, Vec<u8>) {
+        let payload = LicensePayload {
+            license_id: "b7d4e8f1-2a3c-4d5e-8f90-1a2b3c4d5e6f".to_string(),
+            tier: LicenseTier::Business,
+            issued_at: 1_700_000_000,
+            expires_at: None,
+            seats: Some(seats),
         };
         let file =
             sign_payload(&dev_signing_key(), &payload).expect("signing a payload cannot fail");
@@ -315,6 +454,17 @@ mod tests {
             tier: LicenseTier::Pro,
             issued_at: 1_700_000_000,
             expires_at,
+            seats: None,
+        }
+    }
+
+    fn business_payload(seats: u32, expires_at: Option<u64>) -> LicensePayload {
+        LicensePayload {
+            license_id: "b7d4e8f1-2a3c-4d5e-8f90-1a2b3c4d5e6f".to_string(),
+            tier: LicenseTier::Business,
+            issued_at: 1_700_000_000,
+            expires_at,
+            seats: Some(seats),
         }
     }
 
@@ -486,6 +636,183 @@ mod tests {
         let v = dev_validator();
         assert!(!v.evaluate(&path, 1_760_000_000).is_pro());
         assert!(v.evaluate(&path, 1_759_999_999).is_pro());
+    }
+
+    // --- Business seats (D8.1) ---
+
+    /// The stage-6 proof, replayed: a Pro payload serializes without the
+    /// `seats` field, so a stage-6 signature verifies against the stage-8
+    /// verifier — extend, not fork.
+    #[test]
+    fn pro_payload_serializes_without_the_seats_field() {
+        let file = sign_payload(&dev_signing_key(), &pro_payload(None)).unwrap();
+        let json = serde_json::to_vec(&file).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&json).contains("seats"),
+            "Pro payload must not carry the seats field: {json:?}"
+        );
+    }
+
+    #[test]
+    fn business_license_activates_on_a_valid_seat() {
+        let dir = std::env::temp_dir().join("soryn-license-business-seat");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("license.json");
+        write_license(&path, &business_payload(5, None), &dev_signing_key());
+
+        let state = dev_validator().evaluate_with_seat(&path, Some(3), 1_760_000_000);
+        assert_eq!(
+            state,
+            LicenseState::Business {
+                license_id: "b7d4e8f1-2a3c-4d5e-8f90-1a2b3c4d5e6f".to_string(),
+                expires_at: None,
+                seats: 5,
+                seat: 3,
+            }
+        );
+        assert!(state.is_pro(), "Business is a Pro superset");
+        assert!(state.is_business());
+    }
+
+    #[test]
+    fn business_license_without_seat_is_not_activated() {
+        let dir = std::env::temp_dir().join("soryn-license-business-noseat");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("license.json");
+        write_license(&path, &business_payload(5, None), &dev_signing_key());
+
+        let state = dev_validator().evaluate(&path, 1_760_000_000);
+        assert_eq!(
+            state,
+            LicenseState::Free {
+                reason: FreeReason::SeatNotActivated
+            }
+        );
+        assert!(!state.is_pro());
+    }
+
+    #[test]
+    fn over_seat_activation_is_rejected_typed() {
+        let dir = std::env::temp_dir().join("soryn-license-business-overseat");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("license.json");
+        write_license(&path, &business_payload(3, None), &dev_signing_key());
+
+        let v = dev_validator();
+        // One past the pool (seat 4 of 3), seat zero, and a wild claim —
+        // all typed, none a panic or a crash.
+        assert_eq!(
+            v.evaluate_with_seat(&path, Some(4), 1_760_000_000),
+            LicenseState::Free {
+                reason: FreeReason::SeatOutOfRange { seat: 4, seats: 3 }
+            }
+        );
+        assert_eq!(
+            v.evaluate_with_seat(&path, Some(0), 1_760_000_000),
+            LicenseState::Free {
+                reason: FreeReason::SeatOutOfRange { seat: 0, seats: 3 }
+            }
+        );
+        assert_eq!(
+            v.evaluate_with_seat(&path, Some(u32::MAX), 1_760_000_000),
+            LicenseState::Free {
+                reason: FreeReason::SeatOutOfRange {
+                    seat: u32::MAX,
+                    seats: 3
+                }
+            }
+        );
+        // The last valid seat still activates.
+        assert!(v
+            .evaluate_with_seat(&path, Some(3), 1_760_000_000)
+            .is_business());
+    }
+
+    #[test]
+    fn expired_business_license_degrades_typed() {
+        let dir = std::env::temp_dir().join("soryn-license-business-expired");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("license.json");
+        write_license(
+            &path,
+            &business_payload(10, Some(1_760_000_000)),
+            &dev_signing_key(),
+        );
+
+        let state = dev_validator().evaluate_with_seat(&path, Some(1), 1_760_000_001);
+        assert_eq!(
+            state,
+            LicenseState::Free {
+                reason: FreeReason::Expired {
+                    expired_at: 1_760_000_000
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn pro_license_ignores_a_passed_seat() {
+        // A uniform deploy path may provision a seat everywhere; Pro has
+        // no pool, so the seat is ignored rather than an error.
+        let dir = std::env::temp_dir().join("soryn-license-pro-seat");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("license.json");
+        write_license(&path, &pro_payload(None), &dev_signing_key());
+
+        let state = dev_validator().evaluate_with_seat(&path, Some(2), 1_760_000_000);
+        assert!(matches!(state, LicenseState::Pro { .. }), "{state:?}");
+        assert!(!state.is_business());
+    }
+
+    #[test]
+    fn contradictory_payloads_are_typed_malformed() {
+        let dir = std::env::temp_dir().join("soryn-license-invariants");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("license.json");
+        let v = dev_validator();
+
+        // Key-signed but seatless Business: a signer mistake, typed.
+        let mut seatless = business_payload(1, None);
+        seatless.seats = None;
+        write_license(&path, &seatless, &dev_signing_key());
+        assert!(matches!(
+            v.evaluate(&path, 1_760_000_000),
+            LicenseState::Free {
+                reason: FreeReason::Malformed(_)
+            }
+        ));
+
+        // Key-signed Pro with a seat pool: the same, the other way.
+        let mut seated = pro_payload(None);
+        seated.seats = Some(3);
+        write_license(&path, &seated, &dev_signing_key());
+        assert!(matches!(
+            v.evaluate(&path, 1_760_000_000),
+            LicenseState::Free {
+                reason: FreeReason::Malformed(_)
+            }
+        ));
+    }
+
+    #[test]
+    fn tampered_seat_count_fails_signature_not_invariants() {
+        // Flipping the seat count in the file without re-signing: the
+        // signature check fires first — the invariants never tell a
+        // forger which field to fix.
+        let dir = std::env::temp_dir().join("soryn-license-business-tampered");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("license.json");
+        write_license(&path, &business_payload(3, None), &dev_signing_key());
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, raw.replace("\"seats\": 3", "\"seats\": 99")).unwrap();
+
+        assert_eq!(
+            dev_validator().evaluate_with_seat(&path, Some(50), 1_760_000_000),
+            LicenseState::Free {
+                reason: FreeReason::BadSignature
+            }
+        );
     }
 
     #[test]

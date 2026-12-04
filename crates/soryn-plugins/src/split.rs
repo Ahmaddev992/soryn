@@ -417,6 +417,7 @@ mod tests {
             tier: LicenseTier::Pro,
             issued_at: 1_760_000_000,
             expires_at: None,
+            seats: None,
         };
         let license_bytes = serde_json::to_vec(
             &soryn_core::license::sign_payload(&key, &payload)
@@ -429,7 +430,9 @@ mod tests {
         let validator = LicenseValidator::from_public_key_hex(&pubkey_hex).expect("key parses");
         let state = validator.evaluate_bytes(&license_bytes, payload.issued_at + 1);
         let license_id = match &state {
-            LicenseState::Pro { license_id, .. } => license_id.clone(),
+            LicenseState::Pro { license_id, .. } | LicenseState::Business { license_id, .. } => {
+                license_id.clone()
+            }
             LicenseState::Free { reason } => {
                 panic!("purchase-fulfilled license must be Pro: {reason:?}")
             }
