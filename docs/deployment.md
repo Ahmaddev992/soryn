@@ -138,3 +138,7 @@ fixtures, never production.
 Price point is an owner decision and deliberately not recorded here.
 Recommended default carried from the architecture spec: per-seat annual,
 priced at stage-8 entry against comparable local-first tooling.
+
+> **PLACEHOLDER (stage-1 D1.3):** the final Business price line lands
+> here when the owner decision records it — no price is invented before
+> then.
