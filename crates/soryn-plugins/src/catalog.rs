@@ -476,6 +476,26 @@ fn join_catalog_url(base: &str, artifact: &str) -> String {
     format!("{base}/{rel}")
 }
 
+/// The fetcher a URL gets: `file://` targets and local paths read from
+/// disk; `https://` gets the network door — which exists only when the
+/// `catalog-download` feature is compiled. An https target in a build
+/// without the feature is a typed error, not a silent empty result:
+/// the honest failure says the build cannot fetch, and how to get one
+/// that can.
+pub fn fetcher_for_url(url: &str) -> Result<Box<dyn CatalogFetcher>, PluginError> {
+    if url.starts_with("https://") {
+        #[cfg(feature = "catalog-download")]
+        return Ok(Box::new(HttpsCatalogFetcher));
+        #[cfg(not(feature = "catalog-download"))]
+        return Err(PluginError::Catalog(
+            "https catalog requires the catalog-download build feature; configure a \
+             file:// catalog URL or install a build with catalog-download enabled"
+                .into(),
+        ));
+    }
+    Ok(Box::new(FileCatalogFetcher))
+}
+
 /// Fetch, parse, and verify the catalog manifest from its base URL:
 /// manifest bytes, sidecar bytes, signature verification against the
 /// trust store (cryptographic check first, trust lookup second — the

@@ -17,7 +17,7 @@ use soryn_core::{CoreError, Intent, Planner, Principal};
 
 use super::{
     parse_chat_response, parse_search_response, BackendError, BackendFuture, ChatResponse,
-    SearchResponse, ShellBackend, TierStateSnapshot,
+    PluginCatalogSnapshot, PluginInstallOutcome, SearchResponse, ShellBackend, TierStateSnapshot,
 };
 
 /// The scope a capability must require for the shell principal to invoke
@@ -269,6 +269,112 @@ impl ShellBackend for CoreBackend {
             Ok(outcome)
         })
     }
+
+    fn plugin_catalog(&self) -> BackendFuture<PluginCatalogSnapshot> {
+        // The catalog read is the product's one documented network
+        // touch. URL: settings `catalog_url`, overridden by
+        // `SORYN_CATALOG_URL` (the same resolution the tests pin).
+        // Verification uses the deploy-time publisher key — the same
+        // one licenses verify against; without it the app cannot
+        // vouch for a catalog, and that is a typed failure, not an
+        // unverified listing.
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            let settings_value = settings.get().await.catalog_url().map(str::to_string);
+            let Some(url) = soryn_plugins::catalog_url(settings_value.as_deref()) else {
+                // Zero-config is the honest empty state: the panel
+                // says "no catalog configured", nothing is fetched.
+                return Ok(PluginCatalogSnapshot {
+                    entries: Vec::new(),
+                    installed: Vec::new(),
+                    url: None,
+                });
+            };
+            let pubkey = std::env::var(soryn_core::config_path::LICENSE_PUBKEY_ENV)
+                .ok()
+                .ok_or_else(|| BackendError::Unavailable {
+                    reason: "no plugin publisher key configured (SORYN_LICENSE_PUBKEY); \
+                            the catalog cannot be verified, so it is not shown"
+                        .to_string(),
+                })?;
+            let task_url = url.clone();
+            let snapshot = tokio::task::spawn_blocking(move || {
+                let trust = soryn_plugins::trust_store_for(&pubkey, "soryn-first-party")?;
+                let fetcher = soryn_plugins::fetcher_for_url(&task_url)?;
+                let manifest =
+                    soryn_plugins::fetch_verified_catalog(&task_url, fetcher.as_ref(), &trust)?;
+                let installed =
+                    soryn_plugins::read_installed(&soryn_plugins::default_plugin_dir())?;
+                Ok::<_, soryn_plugins::PluginError>(PluginCatalogSnapshot {
+                    entries: manifest.plugins,
+                    installed,
+                    url: Some(url),
+                })
+            })
+            .await
+            .map_err(|err| BackendError::Unavailable {
+                reason: format!("catalog task did not complete: {err}"),
+            })?
+            .map_err(plugin_error)?;
+            Ok(snapshot)
+        })
+    }
+
+    fn plugin_catalog_install(&self, name: String) -> BackendFuture<PluginInstallOutcome> {
+        // The manifest is re-verified at press time: the panel's copy
+        // could be stale, and a stale listing must not be an install
+        // oracle. Then the four-gate install path — name, digest,
+        // publisher signature, identity — runs before anything writes.
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            let settings_value = settings.get().await.catalog_url().map(str::to_string);
+            let Some(url) = soryn_plugins::catalog_url(settings_value.as_deref()) else {
+                return Err(BackendError::Unavailable {
+                    reason: "no catalog URL configured — nothing to install from".to_string(),
+                });
+            };
+            let pubkey = std::env::var(soryn_core::config_path::LICENSE_PUBKEY_ENV)
+                .ok()
+                .ok_or_else(|| BackendError::Unavailable {
+                    reason: "no plugin publisher key configured (SORYN_LICENSE_PUBKEY); \
+                            catalog packages cannot be verified"
+                        .to_string(),
+                })?;
+            let outcome = tokio::task::spawn_blocking(move || {
+                let trust = soryn_plugins::trust_store_for(&pubkey, "soryn-first-party")?;
+                let fetcher = soryn_plugins::fetcher_for_url(&url)?;
+                let manifest =
+                    soryn_plugins::fetch_verified_catalog(&url, fetcher.as_ref(), &trust)?;
+                let entry = manifest.entry(&name).ok_or_else(|| {
+                    soryn_plugins::PluginError::Catalog(format!(
+                        "catalog no longer lists '{name}' — refresh the panel"
+                    ))
+                })?;
+                let (package, sig) =
+                    soryn_plugins::fetch_entry_package(&url, entry, fetcher.as_ref())?;
+                let installed = soryn_plugins::install_from_catalog(
+                    entry,
+                    &package,
+                    Some(&sig),
+                    &trust,
+                    &soryn_plugins::default_plugin_dir(),
+                    now_unix(),
+                )?;
+                let version = installed.manifest.version.clone();
+                if installed.updated {
+                    Ok(PluginInstallOutcome::Updated { name, version })
+                } else {
+                    Ok(PluginInstallOutcome::Installed { name, version })
+                }
+            })
+            .await
+            .map_err(|err| BackendError::Unavailable {
+                reason: format!("install task did not complete: {err}"),
+            })?
+            .map_err(plugin_error)?;
+            Ok(outcome)
+        })
+    }
 }
 
 /// Unix seconds now — the injected-clock contract's caller side. The
@@ -279,6 +385,17 @@ fn now_unix() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or_default()
+}
+
+/// Map a plugin-crate error onto the shell's typed backend taxonomy.
+/// CapabilityFailed preserves the full typed message (digest mismatch,
+/// wrong signer, unsigned, identity mismatch — each names its gate)
+/// instead of stringly-flattening into Unavailable.
+fn plugin_error(err: soryn_plugins::PluginError) -> BackendError {
+    BackendError::CapabilityFailed {
+        capability: "plugin.catalog".to_string(),
+        message: err.to_string(),
+    }
 }
 
 /// Stage-1 registry: the owning crates' capabilities assembled for the
