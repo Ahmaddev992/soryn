@@ -52,7 +52,7 @@ pub(crate) type LabFuture<'a, T> =
 pub use capability::{
     lab_backend_from_env, register_lab_capabilities, LabBackend, LocalLab, SidecarLab,
     UnavailableLab, DETECT_ANOMALIES_CAPABILITY, LAB_ENDPOINT_ENV, RANK_CAPABILITY,
-    USAGE_ANALYTICS_CAPABILITY,
+    USAGE_ANALYTICS_CAPABILITY, USAGE_TIMINGS_CAPABILITY,
 };
 pub use client::{LabClient, LAB_SERVICE_NAME};
 pub use clock::{FakeSleeper, Sleeper, TokioSleeper};

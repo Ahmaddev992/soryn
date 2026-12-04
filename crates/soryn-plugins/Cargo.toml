@@ -18,6 +18,9 @@ sha2 = "0.10"
 soryn-core = { path = "../soryn-core" }
 soryn-ipc = { path = "../soryn-ipc" }
 soryn-lab = { path = "../soryn-lab" }
+# Stage 5 (D5.1): preset validation in the manifest and review pipeline
+# runs the shared loader — the same implementation the renderer applies.
+soryn-scene-preset = { path = "../soryn-scene-preset" }
 thiserror.workspace = true
 toml = "0.8"
 tracing.workspace = true

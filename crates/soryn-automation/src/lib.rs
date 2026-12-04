@@ -47,6 +47,11 @@ pub enum Capability {
     Ui,
     /// Local inference (planner, extract, summarize).
     Ai,
+    /// Scene presets (stage 5): apply a validated preset through the
+    /// `scene.preset.apply` registry capability. The look data is
+    /// validated by the shared preset loader before it reaches the
+    /// renderer; motion policy stays OS-driven below the capability.
+    Scene,
 }
 
 impl Capability {
@@ -59,6 +64,7 @@ impl Capability {
             Capability::Timers => "timers",
             Capability::Ui => "ui",
             Capability::Ai => "ai",
+            Capability::Scene => "scene",
         }
     }
 
@@ -70,6 +76,7 @@ impl Capability {
             "timers" => Some(Capability::Timers),
             "ui" => Some(Capability::Ui),
             "ai" => Some(Capability::Ai),
+            "scene" => Some(Capability::Scene),
             _ => None,
         }
     }

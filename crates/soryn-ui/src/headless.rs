@@ -54,12 +54,20 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
         "~/scans/invoice-0013.pdf",
         "Invoice 0013 from Globex, total due 900, due April 11",
     );
-    let registry = core_bridge::stage1_registry(search_service);
-    let backend = CoreBackend::new(
+    // One assembly: the registry (with scene.preset.apply registered) and
+    // the live scene state — the scripted loop below pumps the SAME scene
+    // the capability would apply presets to (the D4.2 wiring).
+    let assembly = core_bridge::assemble_shell(
+        search_service,
+        AuroraScene::new(particles, 42, MotionPolicy::Animated),
+    );
+    let registry = assembly.registry;
+    let mut backend = CoreBackend::new(
         Arc::clone(&registry),
         Arc::new(soryn_core::FallbackPlanner),
         soryn_core::Principal::new("soryn.shell"),
     );
+    backend.with_scene_state(Arc::clone(&assembly.scene));
     backend.grant_shell_scope();
     // The kernel capabilities each require their own `native.<kernel>`
     // scope; the scripted session models the user approving the shell's
@@ -77,13 +85,13 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
     }
 
     // The scene loop blocks on `Instant` pacing — keep it off the async
-    // runtime's threads.
+    // runtime's threads. It advances the assembly's shared scene, so a
+    // preset applied through the registry mid-session would show in these
+    // frames without any extra wiring.
+    let scene_state = Arc::clone(&assembly.scene);
     let scene_handle = tokio::task::spawn_blocking(move || {
         let renderer = crate::scene::SceneRenderer::try_new(320, 180);
-        let mut scene_loop = SceneLoop::new(
-            AuroraScene::new(particles, 42, MotionPolicy::Animated),
-            renderer,
-        );
+        let mut scene_loop = SceneLoop::shared(scene_state.scene_handle(), renderer);
         let rendered = scene_loop.renderer().is_some();
         scene_loop
             .run(scene_frames)
@@ -100,7 +108,10 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
         .collect();
 
     let search = backend
-        .search("invoice".to_string())
+        .search(crate::backend::SearchRequest {
+            query: "invoice".to_string(),
+            ..Default::default()
+        })
         .await
         .map_err(|error| error.to_string())?;
 
@@ -236,6 +247,7 @@ mod tests {
         // event capabilities behind their unavailable stub (no fs source
         // configured — same catalog either way). Since D5.2 chat is the
         // real Candle capability (degraded typed here — no model).
+        // Stage-4 (D4.2): scene.preset.apply joins the same catalog.
         assert_eq!(
             summary.catalog,
             vec![
@@ -246,9 +258,11 @@ mod tests {
                 soryn_lab::DETECT_ANOMALIES_CAPABILITY,
                 soryn_lab::RANK_CAPABILITY,
                 soryn_lab::USAGE_ANALYTICS_CAPABILITY,
+                soryn_lab::USAGE_TIMINGS_CAPABILITY,
                 soryn_native::CHUNK_HASH_CAPABILITY,
                 soryn_native::DOT_F32_CAPABILITY,
                 soryn_native::SCAN_TOKENS_CAPABILITY,
+                crate::backend::scene_bridge::SCENE_PRESET_APPLY_CAPABILITY,
                 "search.query",
                 soryn_ai::TRANSCRIBE_CAPABILITY,
                 soryn_ai::VISION_EMBED_CAPABILITY,

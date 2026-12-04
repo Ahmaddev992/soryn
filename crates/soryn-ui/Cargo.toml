@@ -8,7 +8,14 @@ authors.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+# Stage 8 (D8.1): the boot-restore path logs a stale persisted theme
+# (warn, default look) instead of failing startup.
+tracing.workspace = true
+# D4.1: scene presets parse as TOML files (the plugin.toml house pattern)
+# and as JSON capability input; both go through the same typed loader.
+toml = "0.8"
 # The stage-1 assembly registers the owning crates' capabilities: soryn-ai
 # owns search.query, soryn-native owns the kernel capabilities.
 soryn-ai = { path = "../soryn-ai" }
@@ -24,6 +31,9 @@ soryn-plugins = { path = "../soryn-plugins" }
 # Stage-3 assembly (D1): the fs.* event capabilities register into the
 # shell registry behind the env-selected FileEventSource backend.
 soryn-fsevents = { path = "../soryn-fsevents" }
+# Stage 5 (D5.1): the preset loader is a shared leaf crate — the renderer
+# and the pack review pipeline validate with the same implementation.
+soryn-scene-preset = { path = "../soryn-scene-preset" }
 iced.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
@@ -32,6 +42,17 @@ tokio.workspace = true
 # D6.5: the native file dialog for "Import license…" — the OS picker,
 # no embedded webview, no custom dialog code.
 native-dialog = "0.7"
+
+[dev-dependencies]
+# D4.1 QA: the golden-render evidence test writes before/after PNGs at
+# equal viewport when SORYN_QA_EVIDENCE_DIR is set.
+png = "0.18"
+# Stage-5 acceptance: the dev publisher key is loaded from its hex
+# fixture to build the trust store.
+hex = "0.4"
+# Stage 9 (D9.2): the settings transfer tests run against temp-dir
+# stores — no machine config file is touched.
+tempfile = "3"
 
 [[bin]]
 name = "soryn-ui"

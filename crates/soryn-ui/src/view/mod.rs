@@ -8,4 +8,7 @@ pub mod chat;
 pub mod palette;
 pub mod plan_strip;
 pub mod search;
+pub mod settings;
+pub mod theme;
 pub mod tier;
+pub mod usage;

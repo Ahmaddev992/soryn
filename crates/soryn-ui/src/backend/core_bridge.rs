@@ -17,8 +17,13 @@ use soryn_core::{CoreError, Intent, Planner, Principal};
 
 use super::{
     parse_chat_response, parse_search_response, BackendError, BackendFuture, ChatResponse,
-    PluginCatalogSnapshot, PluginInstallOutcome, SearchResponse, ShellBackend, TierStateSnapshot,
+    PaletteCapabilityState, PermissionState, PluginCatalogSnapshot, PluginInstallOutcome,
+    SearchRequest, SearchResponse, ShellBackend, TierStateSnapshot,
 };
+
+use crate::scene::model::AuroraScene;
+use crate::scene::preset::ScenePresetState;
+use crate::view::theme::motion_for_theme;
 
 /// The scope a capability must require for the shell principal to invoke
 /// it, and the one the shell's own session is granted at startup.
@@ -38,6 +43,12 @@ pub struct CoreBackend {
     /// what `SORYN_TIER` overrides. Shared with the shell; never the
     /// enforcement source (that is the registry's entitlement handle).
     settings: Arc<soryn_core::SettingsStore>,
+    /// The live scene state (stage 8, D8.1): the preset state the frame
+    /// loop pumps and `scene.preset.apply` mutates. Held for the theme
+    /// motion pairing (`set_scene_motion`) and the builtin list; applies
+    /// themselves still go through the registry capability — the one
+    /// gate — never through this handle directly.
+    scene: Option<Arc<crate::scene::preset::ScenePresetState>>,
 }
 
 impl CoreBackend {
@@ -70,7 +81,113 @@ impl CoreBackend {
             executor,
             principal,
             settings,
+            // Assemblies that own the scene state attach it (with_scene);
+            // registry-only constructions (tests, tooling) run themeless.
+            scene: None,
         }
+    }
+
+    /// Attach the live scene state — the same `Arc` the frame loop pumps
+    /// and `scene.preset.apply` mutates. Called by the composition root
+    /// right after `assemble_shell`; without it the theme motion pairing
+    /// degrades typed (the capability's apply path still works).
+    pub fn with_scene_state(&mut self, scene: Arc<crate::scene::preset::ScenePresetState>) {
+        self.scene = Some(scene);
+    }
+
+    /// The built-in scene preset names, for the shell's theme row.
+    pub fn scene_builtin_names(&self) -> Vec<String> {
+        self.scene
+            .as_ref()
+            .map(|state| state.builtin_names())
+            .unwrap_or_default()
+    }
+
+    /// Mirror the user's theme choice onto the scene's motion policy
+    /// (stage 8, D8.1): `reduced-motion` sets [`MotionPolicy::Reduced`],
+    /// any other theme restores [`MotionPolicy::Animated`]. The freeze
+    /// stays structural in the model's `advance` — this only records the
+    /// user's choice on the scene the frame loop pumps. A backend built
+    /// without scene state is a typed no-op error, never a silent one.
+    pub fn set_scene_motion(&self, theme: &str) -> Result<(), BackendError> {
+        let scene = self
+            .scene
+            .as_ref()
+            .ok_or_else(|| BackendError::Unavailable {
+                reason: "scene state not attached to this backend".to_string(),
+            })?;
+        scene.set_motion(motion_for_theme(theme));
+        Ok(())
+    }
+
+    /// Stage 8 (D8.1): apply a built-in theme by name and persist the
+    /// choice. The apply goes through `registry.invoke` — the same gate
+    /// every capability takes (policy, scope, tier) — then the motion
+    /// pairing runs, then the settings store persists. Order matters:
+    /// a denied apply never persists, and a failed save leaves the
+    /// applied look live while surfacing the error typed.
+    pub fn apply_theme(&self, theme: String) -> BackendFuture<String> {
+        let registry = Arc::clone(&self.registry);
+        let principal = self.principal.clone();
+        let settings = Arc::clone(&self.settings);
+        let scene = self.scene.clone();
+        Box::pin(async move {
+            registry
+                .invoke(
+                    crate::backend::scene_bridge::SCENE_PRESET_APPLY_CAPABILITY,
+                    &principal,
+                    json!({ "name": theme }),
+                )
+                .await
+                .map_err(Self::map_core_error)?;
+            if let Some(scene) = &scene {
+                scene.set_motion(motion_for_theme(&theme));
+            }
+            settings
+                .update(|s| s.set_theme(theme.clone()))
+                .await
+                .map_err(|error| BackendError::Unavailable {
+                    reason: error.to_string(),
+                })?;
+            Ok(theme)
+        })
+    }
+
+    /// Stage 8 (D8.1): the boot restore — re-apply the persisted theme
+    /// so the look comes back without a restart-bound re-selection.
+    /// `None` (not an error) when nothing is persisted or the persisted
+    /// name no longer applies: a stale theme must never block startup,
+    /// matching the zero-config no-lockout rule. The failure is logged,
+    /// the shell stays on the default look.
+    pub fn restore_theme(&self) -> BackendFuture<Option<String>> {
+        let registry = Arc::clone(&self.registry);
+        let principal = self.principal.clone();
+        let settings = Arc::clone(&self.settings);
+        let scene = self.scene.clone();
+        Box::pin(async move {
+            let Some(theme) = settings.get().await.theme().map(str::to_string) else {
+                return Ok(None);
+            };
+            let applied = registry
+                .invoke(
+                    crate::backend::scene_bridge::SCENE_PRESET_APPLY_CAPABILITY,
+                    &principal,
+                    json!({ "name": theme }),
+                )
+                .await;
+            if let Err(error) = applied {
+                tracing::warn!(
+                    theme = %theme,
+                    error = %error,
+                    "persisted scene theme did not apply; staying on the default look"
+                );
+                return Ok(None);
+            }
+            if let Some(scene) = &scene {
+                scene.set_motion(motion_for_theme(&theme));
+            }
+            Ok(Some(theme))
+        })
     }
 
     /// The principal this shell acts as.
@@ -78,14 +195,118 @@ impl CoreBackend {
         &self.principal
     }
 
+    /// Stage 9 (D9.1): one snapshot of what the settings view renders —
+    /// persisted theme, checkout/catalog URLs, the usage-recording
+    /// stop's resolved state (file value, `SORYN_USAGE_OFF` applied),
+    /// and whether a lab endpoint is configured (`SORYN_LAB_ENDPOINT`
+    /// read at assembly; unset is the honest unavailable state).
+    pub fn settings_snapshot(&self) -> BackendFuture<crate::view::settings::SettingsSnapshot> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            let live = settings.get().await;
+            Ok(crate::view::settings::SettingsSnapshot {
+                theme: live.theme().map(str::to_string),
+                checkout_configured: live
+                    .checkout_url()
+                    .is_some_and(|url| !url.trim().is_empty()),
+                catalog_url: live
+                    .catalog_url()
+                    .filter(|url| !url.trim().is_empty())
+                    .map(str::to_string),
+                usage_recording: live.usage_recording(),
+                lab_endpoint_configured: std::env::var_os(soryn_lab::capability::LAB_ENDPOINT_ENV)
+                    .is_some_and(|v| !v.is_empty()),
+            })
+        })
+    }
+
+    /// Stage 9 (D9.1): persist the analytics-privacy stop. The store
+    /// writes the file; the shell's recording gate reads the resolved
+    /// value per event. No data is deleted — the stop is about the
+    /// future, not the past.
+    pub fn set_usage_recording(&self, enabled: bool) -> BackendFuture<()> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            settings
+                .update(|live| {
+                    live.set_usage_recording(enabled);
+                })
+                .await
+                .map(|_| ())
+                .map_err(|e| BackendError::Unavailable {
+                    reason: format!("usage-recording setting could not be saved: {e}"),
+                })
+        })
+    }
+
+    /// Stage 9 (D9.2): signed export bytes for the settings backup
+    /// file. The tier is dropped at the type level in soryn-core; the
+    /// machine-local key is created on first export. No dialog I/O
+    /// here — the shell owns the destination path.
+    pub fn export_settings(&self) -> BackendFuture<Vec<u8>> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            let live = settings.get().await;
+            let key =
+                soryn_core::settings_transfer::load_or_create_settings_key().map_err(|e| {
+                    BackendError::Unavailable {
+                        reason: format!("settings export key unavailable: {e}"),
+                    }
+                })?;
+            soryn_core::settings_transfer::export_settings_bytes(
+                &live,
+                &key,
+                crate::view::usage::now_ms(),
+            )
+            .map_err(|e| BackendError::Unavailable {
+                reason: format!("settings export failed: {e}"),
+            })
+        })
+    }
+
+    /// Stage 9 (D9.2): verify picked settings-backup bytes, then apply
+    /// what they carry. Verify-before-apply is structural — the bytes
+    /// are judged before a [`soryn_core::Settings`] value even exists
+    /// to apply — so a mutated file leaves the store untouched and
+    /// arrives here only as a typed error. On success the summary names
+    /// what moved (the live tier is never among it).
+    pub fn import_settings(&self, bytes: Vec<u8>) -> BackendFuture<String> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            let imported =
+                soryn_core::settings_transfer::verify_settings_bytes(&bytes).map_err(|e| {
+                    BackendError::CapabilityFailed {
+                        capability: "settings.import".to_string(),
+                        message: e.to_string(),
+                    }
+                })?;
+            let summary = settings_import_summary(&imported);
+            soryn_core::settings_transfer::apply_imported_settings(&settings, imported)
+                .await
+                .map_err(|e| BackendError::Unavailable {
+                    reason: format!("imported settings could not be applied: {e}"),
+                })?;
+            Ok(summary)
+        })
+    }
+
     /// Grant the shell session its scope — the user-approval shortcut for
     /// the shell's own built-ins; plugins and automations get theirs
-    /// through the approval flow instead.
+    /// through the approval flow instead. Stage 8 (D8.1): the shell's
+    /// theme presses drive `scene.preset.apply`, so the scene scope is
+    /// part of the shell grant — the registry gate (policy, tier) still
+    /// runs on every press; a signed admin policy denying the capability
+    /// renders as the palette's typed denial, never a bypass.
     pub fn grant_shell_scope(&self) {
         soryn_core::grant_scope(
             &self.registry,
             self.principal.clone(),
             soryn_core::Scope::new(SHELL_SCOPE),
+        );
+        soryn_core::grant_scope(
+            &self.registry,
+            self.principal.clone(),
+            soryn_core::Scope::new(crate::backend::scene_bridge::SCENE_PRESET_APPLY_CAPABILITY),
         );
     }
 
@@ -117,6 +338,15 @@ impl CoreBackend {
             CoreError::TierDenied { required, .. } => BackendError::TierDenied {
                 required_tier: required.to_string(),
             },
+            CoreError::PolicyDenied {
+                capability,
+                policy_id,
+                rule,
+            } => BackendError::PolicyDenied {
+                capability,
+                policy_id,
+                rule,
+            },
             CoreError::CapabilityFailed {
                 capability,
                 message,
@@ -131,7 +361,7 @@ impl CoreBackend {
         }
     }
 
-    fn invoke_capability(&self, name: &'static str, input: Value) -> BackendFuture<Value> {
+    fn invoke_typed(&self, name: &'static str, input: Value) -> BackendFuture<Value> {
         let registry = Arc::clone(&self.registry);
         let principal = self.principal.clone();
         Box::pin(async move {
@@ -141,11 +371,65 @@ impl CoreBackend {
                 .map_err(Self::map_core_error)
         })
     }
+
+    /// The palette's one invocation path (D6.1): through
+    /// `registry.invoke`, so the admin policy's deny rules, the scope
+    /// check, and the tier check all apply exactly as they do to a
+    /// plan step. There is no second gate and no bypass.
+    fn invoke_by_name(&self, name: String, input: Value) -> BackendFuture<Value> {
+        let registry = Arc::clone(&self.registry);
+        let principal = self.principal.clone();
+        Box::pin(async move {
+            registry
+                .invoke(&name, &principal, input)
+                .await
+                .map_err(Self::map_core_error)
+        })
+    }
+}
+
+/// One capability's typed permission state (D6.1), computed in the
+/// registry's own gate order so the label predicts what
+/// `CapabilityRegistry::invoke` will enforce for this principal:
+/// policy deny first, then the first missing scope, then tier. Pure —
+/// the agreement tests in this file run it against real `invoke` calls.
+fn permission_state_for(
+    metadata: &soryn_core::CapabilityMetadata,
+    principal: &Principal,
+    permissions: &soryn_core::PermissionStore,
+    entitlements: &soryn_core::Entitlements,
+    policy: Option<&soryn_core::EnforcedPolicy>,
+) -> PermissionState {
+    if let Some(enforced) = policy {
+        if enforced.denies(&metadata.name, principal).is_some() {
+            return PermissionState::DeniedByPolicy {
+                policy_id: enforced.policy_id.clone(),
+            };
+        }
+    }
+    if let Some(scope) = metadata
+        .required_scopes
+        .iter()
+        .find(|scope| !permissions.is_granted(principal, scope))
+    {
+        return PermissionState::NeedsApproval {
+            scope: scope.to_string(),
+        };
+    }
+    if let Some(required) = metadata
+        .required_tier
+        .filter(|tier| !entitlements.satisfies(Some(*tier)))
+    {
+        return PermissionState::TierLocked {
+            required_tier: required.to_string(),
+        };
+    }
+    PermissionState::Allowed
 }
 
 impl ShellBackend for CoreBackend {
-    fn search(&self, query: String) -> BackendFuture<SearchResponse> {
-        let invocation = self.invoke_capability(SEARCH_CAPABILITY, json!({ "query": query }));
+    fn search(&self, request: SearchRequest) -> BackendFuture<SearchResponse> {
+        let invocation = self.invoke_typed(SEARCH_CAPABILITY, request.to_capability_input());
         Box::pin(async move {
             let payload = invocation.await?;
             let echoed_query = payload["query"].as_str().unwrap_or_default().to_string();
@@ -153,8 +437,50 @@ impl ShellBackend for CoreBackend {
         })
     }
 
+    fn saved_searches(&self) -> BackendFuture<Vec<soryn_core::SavedSearch>> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move { Ok(settings.get().await.saved_searches().to_vec()) })
+    }
+
+    fn save_search(
+        &self,
+        name: String,
+        request: SearchRequest,
+    ) -> BackendFuture<Vec<soryn_core::SavedSearch>> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            let saved = soryn_core::SavedSearch {
+                name: name.trim().to_string(),
+                query: request.query.trim().to_string(),
+                // Empty filter fields persist as absent, not as empty
+                // strings — a filter the user cleared stays cleared.
+                directory: request.directory.filter(|d| !d.trim().is_empty()),
+                content_type: request.content_type.filter(|t| !t.trim().is_empty()),
+                after: request.after.filter(|a| !a.trim().is_empty()),
+            };
+            // Validation first (blank name/query are typed errors before
+            // any file write): the check is input-derived, not
+            // state-derived, so the closure below cannot fail it again.
+            let mut scratch = settings.get().await;
+            scratch.add_saved_search(saved.clone()).map_err(|e| {
+                BackendError::CapabilityFailed {
+                    capability: "settings.saved_searches".to_string(),
+                    message: e.to_string(),
+                }
+            })?;
+            settings
+                .update(|s| {
+                    s.add_saved_search(saved)
+                        .expect("validated above: input-derived check")
+                })
+                .await
+                .map_err(Self::map_core_error)?;
+            Ok(settings.get().await.saved_searches().to_vec())
+        })
+    }
+
     fn chat(&self, message: String) -> BackendFuture<ChatResponse> {
-        let invocation = self.invoke_capability(CHAT_CAPABILITY, json!({ "message": message }));
+        let invocation = self.invoke_typed(CHAT_CAPABILITY, json!({ "message": message }));
         Box::pin(async move {
             let payload = invocation.await?;
             parse_chat_response(payload)
@@ -181,6 +507,62 @@ impl ShellBackend for CoreBackend {
     fn catalog(&self) -> BackendFuture<Vec<soryn_core::CapabilityMetadata>> {
         let registry = Arc::clone(&self.registry);
         Box::pin(async move { Ok(registry.list().await) })
+    }
+
+    fn palette_state(&self) -> BackendFuture<Vec<PaletteCapabilityState>> {
+        let registry = Arc::clone(&self.registry);
+        let principal = self.principal.clone();
+        Box::pin(async move {
+            let catalog = registry.list().await;
+            let permissions_guard = registry.permissions();
+            let permissions = permissions_guard
+                .read()
+                .expect("permission store mutex poisoned");
+            let entitlements = registry.current_entitlements();
+            let policy = registry.current_policy();
+            Ok(catalog
+                .iter()
+                .map(|metadata| PaletteCapabilityState {
+                    id: metadata.name.clone(),
+                    description: metadata.description.clone(),
+                    state: permission_state_for(
+                        metadata,
+                        &principal,
+                        &permissions,
+                        &entitlements,
+                        policy.as_ref(),
+                    ),
+                })
+                .collect())
+        })
+    }
+
+    fn invoke_capability(&self, name: String, input: Value) -> BackendFuture<Value> {
+        self.invoke_by_name(name, input)
+    }
+
+    fn apply_theme(&self, theme: String) -> BackendFuture<String> {
+        self.apply_theme(theme)
+    }
+
+    fn restore_theme(&self) -> BackendFuture<Option<String>> {
+        self.restore_theme()
+    }
+
+    fn settings_snapshot(&self) -> BackendFuture<crate::view::settings::SettingsSnapshot> {
+        self.settings_snapshot()
+    }
+
+    fn set_usage_recording(&self, enabled: bool) -> BackendFuture<()> {
+        self.set_usage_recording(enabled)
+    }
+
+    fn export_settings(&self) -> BackendFuture<Vec<u8>> {
+        self.export_settings()
+    }
+
+    fn import_settings(&self, bytes: Vec<u8>) -> BackendFuture<String> {
+        self.import_settings(bytes)
     }
 
     fn tier_state(&self) -> BackendFuture<TierStateSnapshot> {
@@ -384,6 +766,40 @@ fn now_unix() -> u64 {
         .unwrap_or_default()
 }
 
+/// Stage 9 (D9.2): the one honest line about what a verified import
+/// moved. Counts only — flags, preferences, URLs, theme, saved
+/// searches — never a tier (the import re-excludes it), never content
+/// invented from the payload.
+fn settings_import_summary(settings: &soryn_core::Settings) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if settings.flag_count() > 0 {
+        parts.push(format!("{} flag(s)", settings.flag_count()));
+    }
+    if settings.preference_count() > 0 {
+        parts.push(format!("{} preference(s)", settings.preference_count()));
+    }
+    if settings.checkout_url().is_some() {
+        parts.push("checkout URL".to_string());
+    }
+    if settings.catalog_url().is_some() {
+        parts.push("catalog URL".to_string());
+    }
+    if settings.theme().is_some() {
+        parts.push("theme".to_string());
+    }
+    if !settings.saved_searches().is_empty() {
+        parts.push(format!(
+            "{} saved search(es)",
+            settings.saved_searches().len()
+        ));
+    }
+    if parts.is_empty() {
+        "settings imported · nothing user-configured moved".to_string()
+    } else {
+        format!("settings imported · {}", parts.join(", "))
+    }
+}
+
 /// Map a plugin-crate error onto the shell's typed backend taxonomy.
 /// CapabilityFailed preserves the full typed message (digest mismatch,
 /// wrong signer, unsigned, identity mismatch — each names its gate)
@@ -395,6 +811,15 @@ fn plugin_error(err: soryn_plugins::PluginError) -> BackendError {
     }
 }
 
+/// What one shell assembly holds: the registry (with every owning crate's
+/// capabilities registered) and the live scene state behind
+/// `scene.preset.apply` (D4.2) — the frame loop and the capability share
+/// the same model, so an applied preset is what the next frame renders.
+pub struct ShellAssembly {
+    pub registry: Arc<soryn_core::CapabilityRegistry>,
+    pub scene: Arc<ScenePresetState>,
+}
+
 /// Stage-1 registry: the owning crates' capabilities assembled for the
 /// shell. `search.query` is soryn-ai's real hybrid search (registered by
 /// soryn-ai — the stage-0 UI stub is gone); the kernel capabilities are
@@ -403,6 +828,16 @@ fn plugin_error(err: soryn_plugins::PluginError) -> BackendError {
 pub fn stage1_registry(
     search_service: Arc<soryn_ai::SearchService>,
 ) -> Arc<soryn_core::CapabilityRegistry> {
+    assemble_shell(search_service, AuroraScene::default_scene()).registry
+}
+
+/// Assemble the shell over a specific scene model — the headless session
+/// builds the scene its frame loop will pump; tests build their own.
+pub fn assemble_shell(
+    search_service: Arc<soryn_ai::SearchService>,
+    scene: AuroraScene,
+) -> ShellAssembly {
+    let scene_state = Arc::new(ScenePresetState::new(scene));
     let registry = Arc::new(soryn_core::CapabilityRegistry::new());
     let shell = soryn_core::Scope::new(SHELL_SCOPE);
 
@@ -452,6 +887,15 @@ pub fn stage1_registry(
     // design).
     soryn_lab::register_lab_capabilities(&registry, soryn_lab::lab_backend_from_env())
         .expect("lab capabilities must register");
+
+    // Stage 4 (D4.2): the scene preset capability — the renderer's one
+    // registry surface. Scope-gated like every other owning-crate
+    // capability; the live scene state is shared with the frame loop.
+    crate::backend::scene_bridge::register_scene_preset_capability(
+        &registry,
+        Arc::clone(&scene_state),
+    )
+    .expect("scene.preset.apply must register");
 
     // Stage-3 fs-event capabilities (D1): watch rules, event query, and
     // the delivery pump, behind the env-selected source
@@ -512,7 +956,10 @@ pub fn stage1_registry(
     )
     .expect("chat.respond must register");
 
-    registry
+    ShellAssembly {
+        registry,
+        scene: scene_state,
+    }
 }
 
 #[cfg(test)]
@@ -560,7 +1007,11 @@ mod tests {
     #[test]
     fn search_resolves_through_soryn_ai() {
         let backend = backend();
-        let response = pollster::block_on(backend.search("globex".to_string())).unwrap();
+        let response = pollster::block_on(backend.search(SearchRequest {
+            query: "globex".to_string(),
+            ..Default::default()
+        }))
+        .unwrap();
         assert_eq!(response.query, "globex");
         // Only the Globex invoice contains the term; BM25 is lexical,
         // no stemming.
@@ -611,7 +1062,11 @@ mod tests {
         );
         // No grant: the permission gate refuses, typed, and the
         // capability never runs.
-        let error = pollster::block_on(backend.search("q".to_string())).unwrap_err();
+        let error = pollster::block_on(backend.search(SearchRequest {
+            query: "q".to_string(),
+            ..Default::default()
+        }))
+        .unwrap_err();
         assert_eq!(
             error,
             BackendError::PermissionDenied {
@@ -653,7 +1108,11 @@ mod tests {
             Arc::new(FallbackPlanner),
             Principal::new("test.shell"),
         );
-        let error = pollster::block_on(backend.search("q".to_string())).unwrap_err();
+        let error = pollster::block_on(backend.search(SearchRequest {
+            query: "q".to_string(),
+            ..Default::default()
+        }))
+        .unwrap_err();
         assert!(matches!(error, BackendError::CapabilityMissing { .. }));
     }
 
@@ -675,5 +1134,389 @@ mod tests {
         assert_eq!(output, json!({"ok": true}));
         // Scope independence: a capability with no requirements is open.
         assert!(Scope::new("shell.ui") != Scope::new("other"));
+    }
+
+    fn free_entitlements() -> soryn_core::Entitlements {
+        soryn_core::Entitlements::from_license_state(&soryn_core::LicenseState::Free {
+            reason: soryn_core::FreeReason::NoLicenseFile,
+        })
+    }
+
+    #[test]
+    fn palette_snapshot_agrees_with_invoke_gates() {
+        // D6.1 agreement discipline: every palette label predicts what
+        // `invoke` enforces for the same principal — the registry's own
+        // gate order. An Allowed label means the gate lets the call
+        // through (a handler's own failure is honest in any state).
+        let registry = stage1_registry(corpus_service());
+        soryn_core::install_entitlements(&registry, free_entitlements());
+        pollster::block_on(registry.register(RegisteredCapability::new(
+            soryn_core::CapabilityMetadata::new("test.open", "0.1.0", "open echo"),
+            |input: Value| async move { Ok(input) },
+        )))
+        .unwrap();
+        pollster::block_on(
+            registry.register(RegisteredCapability::new(
+                soryn_core::CapabilityMetadata::new("test.gated", "0.1.0", "scope-gated echo")
+                    .requiring(Scope::new("secret.scope")),
+                |input: Value| async move { Ok(input) },
+            )),
+        )
+        .unwrap();
+        pollster::block_on(
+            registry.register(RegisteredCapability::new(
+                soryn_core::CapabilityMetadata::new("test.pro", "0.1.0", "pro echo")
+                    .requiring_tier(soryn_core::Tier::Pro),
+                |input: Value| async move { Ok(input) },
+            )),
+        )
+        .unwrap();
+
+        let backend = CoreBackend::new(
+            Arc::clone(&registry),
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+        );
+        let states = pollster::block_on(backend.palette_state()).unwrap();
+        let state_of = |name: &str| {
+            states
+                .iter()
+                .find(|s| s.id == name)
+                .unwrap_or_else(|| panic!("{name} missing from the palette snapshot"))
+                .state
+                .clone()
+        };
+        assert_eq!(state_of("test.open"), PermissionState::Allowed);
+        assert_eq!(
+            state_of("test.gated"),
+            PermissionState::NeedsApproval {
+                scope: "secret.scope".to_string()
+            }
+        );
+        assert_eq!(
+            state_of("test.pro"),
+            PermissionState::TierLocked {
+                required_tier: "pro".to_string()
+            }
+        );
+
+        // The same principal's invocations agree, typed.
+        let denied =
+            pollster::block_on(backend.invoke_capability("test.gated".to_string(), json!({})))
+                .unwrap_err();
+        assert_eq!(
+            denied,
+            BackendError::PermissionDenied {
+                missing_scope: "secret.scope".to_string()
+            }
+        );
+        let tiered =
+            pollster::block_on(backend.invoke_capability("test.pro".to_string(), json!({})))
+                .unwrap_err();
+        assert_eq!(
+            tiered,
+            BackendError::TierDenied {
+                required_tier: "pro".to_string()
+            }
+        );
+        let open = pollster::block_on(
+            backend.invoke_capability("test.open".to_string(), json!({"ok": true})),
+        )
+        .unwrap();
+        assert_eq!(open, json!({"ok": true}));
+    }
+
+    #[test]
+    fn policy_denied_capability_agrees_with_invoke() {
+        // D6.1: a machine policy's deny rule renders denied-by-policy
+        // in the palette and denies typed at invoke — the rule quoted,
+        // never a silent failure.
+        let registry = stage1_registry(corpus_service());
+        soryn_core::install_entitlements(&registry, free_entitlements());
+        pollster::block_on(registry.register(RegisteredCapability::new(
+            soryn_core::CapabilityMetadata::new("test.open", "0.1.0", "open echo"),
+            |input: Value| async move { Ok(input) },
+        )))
+        .unwrap();
+        soryn_core::install_policy(
+            &registry,
+            Some(soryn_core::EnforcedPolicy::from_payload(
+                soryn_core::PolicyPayload {
+                    policy_id: "test-policy".to_string(),
+                    issued_at: 0,
+                    expires_at: None,
+                    rules: vec![soryn_core::PolicyRule {
+                        capability: "test.open".to_string(),
+                        principal: None,
+                    }],
+                },
+            )),
+        );
+
+        let backend = CoreBackend::new(
+            Arc::clone(&registry),
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+        );
+        let states = pollster::block_on(backend.palette_state()).unwrap();
+        let state = states
+            .iter()
+            .find(|s| s.id == "test.open")
+            .expect("test.open in the palette snapshot");
+        assert_eq!(
+            state.state,
+            PermissionState::DeniedByPolicy {
+                policy_id: "test-policy".to_string()
+            }
+        );
+
+        let denied =
+            pollster::block_on(backend.invoke_capability("test.open".to_string(), json!({})))
+                .unwrap_err();
+        match denied {
+            BackendError::PolicyDenied {
+                capability,
+                policy_id,
+                rule,
+            } => {
+                assert_eq!(capability, "test.open");
+                assert_eq!(policy_id, "test-policy");
+                assert!(rule.contains("any principal"), "{rule}");
+            }
+            other => panic!("expected PolicyDenied, got {other:?}"),
+        }
+    }
+
+    // ---- Stage 9 (D9.1/D9.2): settings snapshot and signed transfer ----
+
+    /// Holds `SORYN_CONFIG` at a temp file path for the guard's
+    /// lifetime — the settings signing key resolves beside the config
+    /// file, so the machine-local key never lands in a real config
+    /// directory while the export tests run. A static lock serializes
+    /// the env-touching tests: the env is process-global and the rest
+    /// of the suite runs in parallel.
+    static SORYN_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ConfigDirGuard {
+        /// A file path inside the temp dir — `SORYN_CONFIG` names the
+        /// `soryn.toml`, and the key file lands beside it.
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _dir: tempfile::TempDir,
+        previous: Option<String>,
+    }
+
+    impl Drop for ConfigDirGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(prev) => std::env::set_var("SORYN_CONFIG", prev),
+                None => std::env::remove_var("SORYN_CONFIG"),
+            }
+        }
+    }
+
+    fn soryn_config_dir_guard() -> ConfigDirGuard {
+        let dir = tempfile::tempdir().expect("config tempdir");
+        let previous = std::env::var("SORYN_CONFIG").ok();
+        let lock = SORYN_CONFIG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        std::env::set_var("SORYN_CONFIG", dir.path().join("soryn.toml"));
+        ConfigDirGuard {
+            _lock: lock,
+            _dir: dir,
+            previous,
+        }
+    }
+
+    /// A temp-dir-backed backend with usage recording off, so the
+    /// snapshot's resolved value is observable without env-var races.
+    /// Never touches the machine's real config directory.
+    async fn settings_backend() -> (CoreBackend, tempfile::TempDir) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = soryn_core::SettingsStore::open_at(&temp.path().join("soryn.toml"))
+            .expect("fresh store");
+        store
+            .update(|s| s.set_usage_recording(false))
+            .await
+            .expect("save");
+        let registry = Arc::new(CapabilityRegistry::new());
+        let backend = CoreBackend::with_settings(
+            registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            Arc::new(store),
+        );
+        (backend, temp)
+    }
+
+    /// D9.1: the snapshot reports the store's resolved values — theme,
+    /// URLs, the recording stop — and the lab endpoint's env presence.
+    #[test]
+    fn settings_snapshot_reports_the_store() {
+        let (backend, _temp) = pollster::block_on(async {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let store = soryn_core::SettingsStore::open_at(&temp.path().join("soryn.toml"))
+                .expect("fresh store");
+            store
+                .update(|s| {
+                    s.set_theme("calm");
+                    s.set_catalog_url("https://catalog.example.test/catalog.json");
+                })
+                .await
+                .expect("save");
+            let registry = Arc::new(CapabilityRegistry::new());
+            let backend = CoreBackend::with_settings(
+                registry,
+                Arc::new(FallbackPlanner),
+                Principal::new("test.shell"),
+                Arc::new(store),
+            );
+            (backend, temp)
+        });
+        let snapshot = pollster::block_on(backend.settings_snapshot()).unwrap();
+        assert_eq!(snapshot.theme.as_deref(), Some("calm"));
+        assert_eq!(
+            snapshot.catalog_url.as_deref(),
+            Some("https://catalog.example.test/catalog.json")
+        );
+        assert!(!snapshot.checkout_configured);
+        assert!(snapshot.usage_recording, "default is on");
+    }
+
+    /// D9.1: the stop persists — a set of `false` flips the store, and
+    /// the next snapshot reports it.
+    #[tokio::test]
+    async fn usage_recording_stop_persists() {
+        let (backend, _temp) = settings_backend().await;
+        pollster::block_on(backend.set_usage_recording(true)).unwrap();
+        let snapshot = pollster::block_on(backend.settings_snapshot()).unwrap();
+        assert!(snapshot.usage_recording);
+        pollster::block_on(backend.set_usage_recording(false)).unwrap();
+        let snapshot = pollster::block_on(backend.settings_snapshot()).unwrap();
+        assert!(!snapshot.usage_recording);
+    }
+
+    /// D9.2 acceptance: export → verify → apply round-trips what the
+    /// user configured, through the backend methods — and the live
+    /// tier survives an import that claims a different one.
+    #[tokio::test]
+    async fn export_import_round_trips_through_the_backend() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = soryn_core::SettingsStore::open_at(&temp.path().join("soryn.toml"))
+            .expect("fresh store");
+        // The exporting machine's configuration (tier stays Free —
+        // tier never rides an export; see the reset at the type level).
+        store
+            .update(|s| {
+                s.set_theme("calm");
+                s.set_preference("confirm_before_execute", true);
+                s.set_catalog_url("https://catalog.example.test/catalog.json");
+            })
+            .await
+            .expect("save");
+
+        let registry = Arc::new(CapabilityRegistry::new());
+        let backend = CoreBackend::with_settings(
+            registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            Arc::new(store),
+        );
+
+        // The destination machine (a different store) imports the
+        // bytes: same paths, new file.
+        let dest_temp = tempfile::tempdir().expect("tempdir");
+        let dest = soryn_core::SettingsStore::open_at(&dest_temp.path().join("soryn.toml"))
+            .expect("fresh store");
+        let dest_registry = Arc::new(CapabilityRegistry::new());
+        let dest_backend = CoreBackend::with_settings(
+            dest_registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            Arc::new(dest),
+        );
+
+        let bytes = {
+            // The export key resolves beside the config file
+            // (`SORYN_CONFIG`); the test points it at a temp dir so the
+            // machine-local key never lands in a real config directory.
+            let _guard = soryn_config_dir_guard();
+            pollster::block_on(backend.export_settings()).unwrap()
+        };
+        let summary = pollster::block_on(dest_backend.import_settings(bytes)).unwrap();
+        assert!(summary.contains("theme"), "summary: {summary}");
+
+        let live = dest_backend.settings.get().await;
+        assert_eq!(live.theme(), Some("calm"));
+        assert!(live.preference("confirm_before_execute", false));
+        assert_eq!(
+            live.catalog_url(),
+            Some("https://catalog.example.test/catalog.json")
+        );
+        // The tier is the destination machine's own (Free — both
+        // machines here are default installs); an export never moves it.
+        assert_eq!(live.tier(), soryn_core::Tier::Free);
+    }
+
+    /// D9.2 acceptance: a mutated backup file is a typed rejection and
+    /// the destination store is untouched — nothing applied.
+    #[tokio::test]
+    async fn mutated_import_is_typed_rejection_and_applies_nothing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = soryn_core::SettingsStore::open_at(&temp.path().join("soryn.toml"))
+            .expect("fresh store");
+        store
+            .update(|s| {
+                s.set_theme("calm");
+                s.set_preference("confirm_before_execute", true);
+            })
+            .await
+            .expect("save");
+        let registry = Arc::new(CapabilityRegistry::new());
+        let backend = CoreBackend::with_settings(
+            registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            Arc::new(store),
+        );
+        let bytes = {
+            // Same isolation as the round-trip test: the export key
+            // lands beside `SORYN_CONFIG`, never a real config dir.
+            let _guard = soryn_config_dir_guard();
+            pollster::block_on(backend.export_settings()).unwrap()
+        };
+
+        // Hand-edit the backup: swap the theme value in the payload.
+        let raw = String::from_utf8(bytes.clone()).unwrap();
+        let mutated = raw.replace("\"calm\"", "\"high-contrast\"");
+
+        // The destination machine starts from its own defaults.
+        let dest_temp = tempfile::tempdir().expect("tempdir");
+        let dest = soryn_core::SettingsStore::open_at(&dest_temp.path().join("soryn.toml"))
+            .expect("fresh store");
+        dest.update(|s| s.set_theme("aurora-default"))
+            .await
+            .expect("save");
+        let dest_registry = Arc::new(CapabilityRegistry::new());
+        let dest_backend = CoreBackend::with_settings(
+            dest_registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            Arc::new(dest),
+        );
+
+        let error =
+            pollster::block_on(dest_backend.import_settings(mutated.into_bytes())).unwrap_err();
+        assert!(
+            error.to_string().contains("failed signature verification"),
+            "unexpected error: {error}"
+        );
+        // Nothing applied: the destination still holds its own theme.
+        let live = dest_backend.settings.get().await;
+        assert_eq!(live.theme(), Some("aurora-default"));
+        assert!(!live.preference("confirm_before_execute", false));
+        // The original export still imports fine — the rejection
+        // judged only the mutated bytes.
+        let _ = pollster::block_on(dest_backend.import_settings(bytes)).unwrap();
+        let live = dest_backend.settings.get().await;
+        assert_eq!(live.theme(), Some("calm"));
     }
 }

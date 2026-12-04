@@ -9,10 +9,11 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub mod bridges;
 pub mod core_bridge;
+pub mod scene_bridge;
 
 /// One search result from the local index.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,8 +22,19 @@ pub struct SearchHit {
     pub path: String,
     /// Retrieval score, higher is better.
     pub score: f64,
-    /// Short excerpt shown under the path.
+    /// Short excerpt shown under the path. Empty until extraction runs
+    /// at index time — the pane says so honestly rather than faking one.
     pub snippet: String,
+    /// Query terms that matched this hit (D7.1 reason lines). Empty for
+    /// payloads from an older core — reason lines render only when the
+    /// data exists, never invented.
+    pub matched_terms: Vec<String>,
+    /// Which index sides produced the hit (e.g. `bm25`); reason-line
+    /// input. Empty for older payloads.
+    pub sources: Vec<String>,
+    /// Content-type key (document/note/image/code/other) used for
+    /// grouping; empty for older payloads (ungrouped rendering).
+    pub content_type: String,
 }
 
 /// The result of a hybrid search call.
@@ -30,6 +42,93 @@ pub struct SearchHit {
 pub struct SearchResponse {
     pub query: String,
     pub hits: Vec<SearchHit>,
+    /// Docs excluded from a date-scoped query only because no date was
+    /// recorded for them at index time (D7.2 honesty counter). `0` for
+    /// older payloads without the field.
+    pub date_unknown_skipped: u64,
+}
+
+/// The palette's typed permission state for one capability (D6.1). The
+/// label is computed in the registry's own gate order — policy deny,
+/// then scope, then tier — so it predicts what `registry.invoke` will
+/// enforce for the same principal. The palette renders the label; it
+/// never decides permissions itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionState {
+    /// Every required scope is granted, tier satisfied, no policy deny.
+    Allowed,
+    /// A required scope is not granted to this principal: invoking
+    /// returns the typed permission denial naming this scope.
+    NeedsApproval { scope: String },
+    /// The install's entitlement does not meet the capability's tier
+    /// requirement; the tier panel's upgrade/import path is the fix.
+    TierLocked { required_tier: String },
+    /// A signed admin policy denies this principal this capability —
+    /// binding even when scopes and tier would allow.
+    DeniedByPolicy { policy_id: String },
+}
+
+/// One palette row: the capability card plus its typed permission
+/// state, as of the snapshot call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteCapabilityState {
+    /// Registry capability name, e.g. `search.query`.
+    pub id: String,
+    /// One-line description from the capability card.
+    pub description: String,
+    /// The typed permission state (D6.1), computed in gate order.
+    pub state: PermissionState,
+}
+
+/// One per-kind row of a `lab.usage_timings` response (stage-2
+/// pipeline), view-ready. The pipeline's own order is slowest median
+/// cadence first — the "slowest capability" ranking; "top by recent
+/// use" re-ranks by `last_ms` descending.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KindTimingRow {
+    pub kind: String,
+    pub count: u64,
+    pub last_ms: u64,
+    pub gap_median_ms: f64,
+    pub gap_p90_ms: f64,
+}
+
+/// Parse a `lab.usage_timings` capability payload into view rows.
+/// Pure so malformed backend payloads fail here, not in a widget.
+/// Rows arrive in the pipeline's order (slowest cadence first) and are
+/// returned unchanged — ranking for the "recent" quick action is a
+/// separate pure sort on `last_ms`.
+pub fn parse_usage_timings(value: Value) -> Result<Vec<KindTimingRow>, BackendError> {
+    let kinds = value
+        .get("kinds")
+        .and_then(Value::as_array)
+        .ok_or_else(|| BackendError::CapabilityFailed {
+            capability: "lab.usage_timings".to_string(),
+            message: "output missing 'kinds' array".to_string(),
+        })?;
+    let mut rows = Vec::with_capacity(kinds.len());
+    for kind in kinds {
+        let name = kind.get("kind").and_then(Value::as_str).ok_or_else(|| {
+            BackendError::CapabilityFailed {
+                capability: "lab.usage_timings".to_string(),
+                message: "kind row missing 'kind'".to_string(),
+            }
+        })?;
+        rows.push(KindTimingRow {
+            kind: name.to_string(),
+            count: kind.get("count").and_then(Value::as_u64).unwrap_or(0),
+            last_ms: kind.get("last_ms").and_then(Value::as_u64).unwrap_or(0),
+            gap_median_ms: kind
+                .get("gap_median_ms")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            gap_p90_ms: kind
+                .get("gap_p90_ms")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+        });
+    }
+    Ok(rows)
 }
 
 /// The install's tier state for the shell's tier surface (D6.4): the
@@ -83,12 +182,72 @@ pub enum BackendError {
     PermissionDenied { missing_scope: String },
     #[error("tier denied: this capability requires the '{required_tier}' tier")]
     TierDenied { required_tier: String },
+    #[error("denied by policy '{policy_id}': rule denies '{capability}' — {rule}")]
+    PolicyDenied {
+        capability: String,
+        policy_id: String,
+        rule: String,
+    },
     #[error("capability '{capability}' failed: {message}")]
     CapabilityFailed { capability: String, message: String },
     #[error("capability '{name}' is not registered")]
     CapabilityMissing { name: String },
     #[error("backend unavailable: {reason}")]
     Unavailable { reason: String },
+}
+
+/// A search request (D7.2): the query text plus optional scoped
+/// filters. All filters optional — an all-`None` request is an unscoped
+/// query. The strings are the user-typed values; the capability
+/// validates them (unknown type keys and bad dates fail typed there).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SearchRequest {
+    pub query: String,
+    /// Path-prefix filter on doc ids.
+    pub directory: Option<String>,
+    /// Content-type key (document/note/image/code/other).
+    pub content_type: Option<String>,
+    /// Inclusive ISO date lower bound (`YYYY-MM-DD`).
+    pub after: Option<String>,
+}
+
+impl SearchRequest {
+    /// The capability input JSON: base fields plus `filters` only when
+    /// at least one is set, so unscoped queries look exactly like they
+    /// did before D7.2.
+    pub fn to_capability_input(&self) -> Value {
+        let mut input = json!({ "query": self.query });
+        let mut filters = serde_json::Map::new();
+        if let Some(directory) = self.directory.as_deref().filter(|d| !d.trim().is_empty()) {
+            filters.insert("directory".into(), json!(directory.trim()));
+        }
+        if let Some(kind) = self
+            .content_type
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+        {
+            filters.insert("type".into(), json!(kind.trim()));
+        }
+        if let Some(after) = self.after.as_deref().filter(|a| !a.trim().is_empty()) {
+            filters.insert("after".into(), json!(after.trim()));
+        }
+        if !filters.is_empty() {
+            input["filters"] = Value::Object(filters);
+        }
+        input
+    }
+
+    /// True when any filter is set — the shell's "scoped" indicator.
+    pub fn is_scoped(&self) -> bool {
+        self.directory
+            .as_deref()
+            .is_some_and(|d| !d.trim().is_empty())
+            || self
+                .content_type
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+            || self.after.as_deref().is_some_and(|a| !a.trim().is_empty())
+    }
 }
 
 /// Boxed async output; keeps the trait object-safe so the shell holds
@@ -99,8 +258,22 @@ pub type BackendFuture<T> = Pin<Box<dyn Future<Output = Result<T, BackendError>>
 /// Every call is async so the in-process bridge and a later gRPC client
 /// both fit without shell changes.
 pub trait ShellBackend: Send + Sync {
-    /// Hybrid BM25/vector search over the local index.
-    fn search(&self, query: String) -> BackendFuture<SearchResponse>;
+    /// Hybrid BM25/vector search over the local index, with optional
+    /// scoped filters (D7.2).
+    fn search(&self, request: SearchRequest) -> BackendFuture<SearchResponse>;
+
+    /// The saved searches (D7.2), oldest first, from the local settings
+    /// store. Local-only I/O: a file read, never a network call.
+    fn saved_searches(&self) -> BackendFuture<Vec<soryn_core::SavedSearch>>;
+
+    /// Persist a saved search (replace-by-name) and return the updated
+    /// list. A blank name or query is a typed backend error, not a
+    /// silent no-op.
+    fn save_search(
+        &self,
+        name: String,
+        request: SearchRequest,
+    ) -> BackendFuture<Vec<soryn_core::SavedSearch>>;
 
     /// Local chat with cited answers.
     fn chat(&self, message: String) -> BackendFuture<ChatResponse>;
@@ -115,6 +288,20 @@ pub trait ShellBackend: Send + Sync {
 
     /// The capability catalog, for the command palette and status line.
     fn catalog(&self) -> BackendFuture<Vec<soryn_core::CapabilityMetadata>>;
+
+    /// The palette snapshot (D6.1): every registered capability with
+    /// its typed permission state as of this call — the same state the
+    /// registry's invoke gate will enforce for this principal, read in
+    /// the same precedence (policy, then scope, then tier).
+    fn palette_state(&self) -> BackendFuture<Vec<PaletteCapabilityState>>;
+
+    /// Invoke one capability by name through the registry's permission
+    /// bridge (D6.1) — the same gate path `search`/`chat` take: admin
+    /// policy deny first, then scope, then tier, then the handler. A
+    /// denial arrives typed; the palette renders it, never a silent
+    /// failure. Input is the caller's responsibility — the palette
+    /// sends `{}` for capabilities without a pane flow.
+    fn invoke_capability(&self, name: String, input: Value) -> BackendFuture<Value>;
 
     /// The install's tier state (D6.4): entitlements plus the settings
     /// tier, for the tier panel and status-bar badge.
@@ -149,6 +336,49 @@ pub trait ShellBackend: Send + Sync {
     /// digest, publisher signature, identity. Nothing touches the
     /// plugin directory until all pass.
     fn plugin_catalog_install(&self, name: String) -> BackendFuture<PluginInstallOutcome>;
+
+    /// Apply a built-in scene theme by name (stage 8, D8.1) and
+    /// persist the choice. The apply goes through the registry's
+    /// permission bridge — the same gate every capability takes
+    /// (policy, scope, tier) — so a denial arrives typed and nothing
+    /// persists. Returns the applied theme name.
+    fn apply_theme(&self, theme: String) -> BackendFuture<String>;
+
+    /// The boot restore (stage 8, D8.1): re-apply the persisted theme
+    /// so the look comes back without a restart-bound re-selection.
+    /// `Ok(None)` when nothing is persisted or the persisted name no
+    /// longer applies — a stale theme never blocks startup (the
+    /// zero-config no-lockout rule); the failure is logged backend-side.
+    fn restore_theme(&self) -> BackendFuture<Option<String>>;
+
+    /// The settings read (D9.1): one snapshot of what the indexed
+    /// settings view renders — persisted theme, checkout/catalog
+    /// configuration, the usage-recording stop's state, and whether a
+    /// lab endpoint is configured. A local file/env read, never a
+    /// network call.
+    fn settings_snapshot(&self) -> BackendFuture<crate::view::settings::SettingsSnapshot>;
+
+    /// Persist the analytics-privacy stop (D9.1): `true` records the
+    /// shell's session usage events (in-memory, session-local), `false`
+    /// stops recording them. The choice persists in the local settings
+    /// store; it changes recording behavior only — no data is deleted.
+    fn set_usage_recording(&self, enabled: bool) -> BackendFuture<()>;
+
+    /// Export the settings (D9.2) as signed file bytes: the tier is
+    /// dropped at the type level, the signature is Ed25519 over the
+    /// canonical payload, and the machine-local signing key is created
+    /// on first export. The caller writes the bytes to the user-picked
+    /// destination — this call does no dialog I/O.
+    fn export_settings(&self) -> BackendFuture<Vec<u8>>;
+
+    /// Import settings (D9.2) from picked file bytes: verify the
+    /// signature before anything is applied, then apply everything the
+    /// user configured except the tier (license-derived on every
+    /// machine). Every rejection is typed — a mutated, wrong-version,
+    /// or malformed file is an error and nothing is written. The
+    /// returned summary names what moved, for the Backup section's
+    /// outcome line.
+    fn import_settings(&self, bytes: Vec<u8>) -> BackendFuture<String>;
 }
 
 /// Parse a capability's JSON output into [`SearchResponse`].
@@ -175,17 +405,48 @@ pub fn parse_search_response(query: &str, value: Value) -> Result<SearchResponse
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        // D7.1 additive fields: absent in older payloads → typed
+        // defaults, so old cores and new shells (and vice versa) parse.
+        let matched_terms = string_list(hit.get("matched_terms"));
+        let sources = string_list(hit.get("sources"));
+        let content_type = hit
+            .get("content_type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         parsed.push(SearchHit {
             path: path.to_string(),
             score,
             snippet,
+            matched_terms,
+            sources,
+            content_type,
         });
     }
 
     Ok(SearchResponse {
         query: query.to_string(),
         hits: parsed,
+        date_unknown_skipped: value
+            .get("date_unknown_skipped")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
     })
+}
+
+/// String-array field with a typed default: missing/null/non-array
+/// entries parse to empty rather than failing the whole response.
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Parse a capability's JSON output into [`ChatResponse`].
@@ -223,9 +484,11 @@ mod tests {
     fn search_response_parses_hits() {
         let payload = json!({
             "hits": [
-                {"path": "~/scans/invoice-12.pdf", "score": 0.91, "snippet": "total: $1,200"},
+                {"path": "~/scans/invoice-12.pdf", "score": 0.91, "snippet": "total: $1,200",
+                 "matched_terms": ["invoice", "total"], "sources": ["bm25"], "content_type": "document"},
                 {"path": "~/notes/quarter.md", "score": 0.42}
-            ]
+            ],
+            "date_unknown_skipped": 2
         });
         let response = parse_search_response("invoice", payload).unwrap();
         assert_eq!(response.query, "invoice");
@@ -233,6 +496,25 @@ mod tests {
         assert_eq!(response.hits[0].path, "~/scans/invoice-12.pdf");
         assert_eq!(response.hits[0].score, 0.91);
         assert_eq!(response.hits[1].snippet, "");
+        // Reason surface parses when present, defaults when absent.
+        assert_eq!(response.hits[0].matched_terms, vec!["invoice", "total"]);
+        assert_eq!(response.hits[0].sources, vec!["bm25"]);
+        assert_eq!(response.hits[0].content_type, "document");
+        assert!(response.hits[1].matched_terms.is_empty());
+        assert_eq!(response.date_unknown_skipped, 2);
+    }
+
+    /// An older core without the D7.1/D7.2 fields still parses.
+    #[test]
+    fn search_response_without_reason_fields_defaults_empty() {
+        let payload = json!({
+            "hits": [{"path": "~/notes/quarter.md", "score": 0.42}]
+        });
+        let response = parse_search_response("quarter", payload).unwrap();
+        assert!(response.hits[0].matched_terms.is_empty());
+        assert!(response.hits[0].sources.is_empty());
+        assert_eq!(response.hits[0].content_type, "");
+        assert_eq!(response.date_unknown_skipped, 0);
     }
 
     #[test]

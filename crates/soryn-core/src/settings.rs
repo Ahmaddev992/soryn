@@ -38,10 +38,32 @@ use tokio::sync::Mutex;
 use crate::config_path::default_config_path;
 use crate::error::{CoreError, CoreResult};
 
+impl Default for Settings {
+    /// The zero-config install: Free tier, every analytics-privacy
+    /// control at its honest default — recording ON (the feature works
+    /// zero-config; the privacy stop is a user action, not a default).
+    /// Hand-written so absent-file loads and serde-parsed files share
+    /// one source of defaults (the derived Default would default the
+    /// recording flag OFF — disagreeing with `default_true`).
+    fn default() -> Self {
+        Self {
+            tier: Tier::default(),
+            flags: Flags::default(),
+            preferences: Preferences::default(),
+            checkout_url: String::new(),
+            catalog_url: String::new(),
+            usage_recording: true,
+            theme: String::new(),
+            saved_searches: Vec::new(),
+        }
+    }
+}
+
 /// The `[settings]` section of `soryn.toml`. Every field optional in the
 /// file: a missing key falls back to its typed default, so new keys can
-/// ship without migrating existing files.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// ship without migrating existing files; the typed default is the
+/// zero-config install (Free tier, recording ON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     /// License tier state. Free until a signed license file (D6.3) says
     /// otherwise; `SORYN_TIER` overrides for CI.
@@ -69,6 +91,49 @@ pub struct Settings {
     /// browse time, not store-open time).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     catalog_url: String,
+    /// Analytics-privacy control (D9.1): whether the shell records its
+    /// session usage events for the palette's quick actions and the
+    /// lab timing pipelines. Default ON (the feature works zero-config);
+    /// OFF stops recording — the in-memory log empties and stays empty,
+    /// nothing is written anywhere (the log was never on disk), and the
+    /// quick actions render their honest empty state. `SORYN_USAGE_OFF=1`
+    /// overrides for CI. Session-local data only: no network anywhere.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    usage_recording: bool,
+    /// The active scene theme (stage 8, D8.1): the name of the built-in
+    /// scene preset the user selected — `aurora-default`, `calm`,
+    /// `high-contrast`, or `reduced-motion`. Empty/absent is the default
+    /// look. A name the current build does not ship is ignored at boot
+    /// (warning log, default look) — a theme that fails to resolve must
+    /// never block startup, matching the zero-config no-lockout rule.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    theme: String,
+    /// Saved searches (D7.2 of the 0.3 plan): the user's named query +
+    /// scoped-filter combinations, local to this machine's `soryn.toml`
+    /// like every other setting here. Newest last; capped at 20 with
+    /// replace-by-name so the section can never grow unbounded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    saved_searches: Vec<SavedSearch>,
+}
+
+/// One saved search (D7.2): a named query plus its scoped filters.
+/// Every filter optional — a saved search can be just the query text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSearch {
+    /// Display name; the replace key when saving.
+    pub name: String,
+    /// The query text.
+    pub query: String,
+    /// Path-prefix filter on doc ids (e.g. `~/scans`), if scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
+    /// Content-type key (document/note/image/code/other), if scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// Inclusive ISO date lower bound (`YYYY-MM-DD`), if scoped. Stored
+    /// as the ISO string the user typed — validated at query time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
 }
 
 /// License tier state. Runtime entitlements, not compile-time features —
@@ -132,6 +197,12 @@ impl Settings {
         self.flags.entries.insert(key.to_string(), value);
     }
 
+    /// How many feature flags are set (stage-9 D9.2: the import
+    /// summary's count — what moved, never its contents).
+    pub fn flag_count(&self) -> usize {
+        self.flags.entries.len()
+    }
+
     /// A preference's value: the map when set, else `default`.
     pub fn preference(&self, key: &str, default: bool) -> bool {
         self.preferences
@@ -144,6 +215,12 @@ impl Settings {
     /// Set a preference in memory; [`SettingsStore::save`] persists it.
     pub fn set_preference(&mut self, key: &str, value: bool) {
         self.preferences.entries.insert(key.to_string(), value);
+    }
+
+    /// How many preferences are set (stage-9 D9.2: the import
+    /// summary's count — what moved, never its contents).
+    pub fn preference_count(&self) -> usize {
+        self.preferences.entries.len()
     }
 
     /// The configured Paddle checkout URL (D6.5), if any. Read by the
@@ -168,6 +245,24 @@ impl Settings {
         (!url.is_empty()).then_some(url)
     }
 
+    /// The analytics-privacy setting (D9.1): whether the shell records
+    /// session usage events. Default ON; OFF is the privacy stop.
+    pub fn usage_recording(&self) -> bool {
+        self.usage_recording
+    }
+
+    /// Set the analytics-privacy setting in memory;
+    /// [`SettingsStore::update`] persists it.
+    pub fn set_usage_recording(&mut self, enabled: bool) {
+        self.usage_recording = enabled;
+    }
+
+    /// Reset tier to the free default — the export path's entitlement
+    /// exclusion (D9.2): a settings backup never carries tier state.
+    pub(crate) fn reset_tier(&mut self) {
+        self.tier = Tier::Free;
+    }
+
     /// Set the catalog URL in memory; [`SettingsStore::save`] persists
     /// it. Validation happens at browse time, for the same reason
     /// `set_checkout_url` defers to open time.
@@ -175,10 +270,64 @@ impl Settings {
         self.catalog_url = url.into();
     }
 
+    /// The active scene theme (stage 8, D8.1), if one is set. Read at
+    /// boot and by the status line; the shell resolves the name against
+    /// the built-in preset list at apply time.
+    pub fn theme(&self) -> Option<&str> {
+        let theme = self.theme.trim();
+        (!theme.is_empty()).then_some(theme)
+    }
+
+    /// Set the scene theme in memory; [`SettingsStore::save`] persists
+    /// it. Accepts anything — resolution against the built-in list
+    /// happens at apply time (an unknown name is ignored at boot, never
+    /// a startup failure).
+    pub fn set_theme(&mut self, theme: impl Into<String>) {
+        self.theme = theme.into();
+    }
+
     /// Promote to Pro in memory. The license file (D6.3) is what earns
     /// this call; the store persists the outcome.
     pub fn set_tier(&mut self, tier: Tier) {
         self.tier = tier;
+    }
+
+    /// The saved searches (D7.2), oldest first, in file order.
+    pub fn saved_searches(&self) -> &[SavedSearch] {
+        &self.saved_searches
+    }
+
+    /// Add (or replace by name) a saved search in memory;
+    /// [`SettingsStore::save`] persists it. A blank name or query is
+    /// rejected — an unnamed search cannot be re-invoked. The list is
+    /// capped at [`SAVED_SEARCHES_CAP`]; saving beyond the cap drops
+    /// the oldest entry.
+    pub fn add_saved_search(&mut self, search: SavedSearch) -> Result<(), SettingsError> {
+        let name = search.name.trim();
+        let query = search.query.trim();
+        if name.is_empty() {
+            return Err(SettingsError::InvalidSearch(
+                "saved search needs a name".into(),
+            ));
+        }
+        if query.is_empty() {
+            return Err(SettingsError::InvalidSearch(
+                "saved search needs a query".into(),
+            ));
+        }
+        let search = SavedSearch {
+            name: name.to_string(),
+            query: query.to_string(),
+            ..search
+        };
+        self.saved_searches
+            .retain(|existing| existing.name != search.name);
+        self.saved_searches.push(search);
+        if self.saved_searches.len() > SAVED_SEARCHES_CAP {
+            let overflow = self.saved_searches.len() - SAVED_SEARCHES_CAP;
+            self.saved_searches.drain(..overflow);
+        }
+        Ok(())
     }
 
     /// Pure resolution: file values first, `SORYN_TIER` wins when the
@@ -196,12 +345,44 @@ impl Settings {
                 other => tracing::warn!(value = %other, "ignoring unrecognized {TIER_ENV}"),
             }
         }
+        // Analytics-privacy override (D9.1): `SORYN_USAGE_OFF=1` stops
+        // usage recording for the run, file or no file. The same
+        // ignore-with-a-warning rule as the tier override — a typo in a
+        // CI env var never takes an install down.
+        if let Some(off) = env(USAGE_OFF_ENV) {
+            match off.trim() {
+                "1" | "true" => resolved.usage_recording = false,
+                "0" | "false" | "" => {}
+                other => {
+                    tracing::warn!(value = %other, "ignoring unrecognized {USAGE_OFF_ENV}")
+                }
+            }
+        }
         resolved
     }
 }
 
 /// Env override for tier state, the CI counterpart of `[settings] tier`.
 pub const TIER_ENV: &str = "SORYN_TIER";
+
+/// Env override for the analytics-privacy setting (D9.1): `SORYN_USAGE_OFF=1`
+/// stops session usage recording for the run — the CI counterpart of
+/// `[settings] usage_recording`. Any other value is ignored with a warning.
+pub const USAGE_OFF_ENV: &str = "SORYN_USAGE_OFF";
+
+/// Serde default for `usage_recording`: the field defaults ON.
+fn default_true() -> bool {
+    true
+}
+
+/// Serde skip condition for `usage_recording`: omit when at its default.
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// Saved-search list cap (D7.2): old entries drop oldest-first, so the
+/// `[settings]` section stays bounded no matter how much it is used.
+pub const SAVED_SEARCHES_CAP: usize = 20;
 
 /// File-backed settings store: loads `[settings]` from `soryn.toml`,
 /// applies the env override, and saves changes back without disturbing
@@ -321,6 +502,8 @@ pub enum SettingsError {
     Serialize(String),
     #[error("settings file could not be written: {0}")]
     Write(String),
+    #[error("invalid saved search: {0}")]
+    InvalidSearch(String),
 }
 
 #[cfg(test)]
@@ -444,6 +627,49 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// Stage 8 (D8.1) persistence round-trip: the theme lands in the
+    /// `[settings]` section, survives a store reopen, and a save into a
+    /// file holding sibling sections and comments preserves them —
+    /// a theme switch never disturbs the model config sharing the file.
+    #[test]
+    fn theme_setting_round_trips_and_preserves_siblings() {
+        let path = tmp_path("soryn-settings-theme");
+        std::fs::write(
+            &path,
+            "# my config\n[models]\nchat = 'm/chat'\n\n[settings]\ntier = 'free'\n",
+        )
+        .expect("write config");
+        let settings = load_settings_file(&path).expect("parses");
+        assert_eq!(settings.theme(), None, "no theme set is the None state");
+
+        save_settings_file(&path, {
+            let mut s = settings;
+            s.set_theme("calm");
+            s
+        })
+        .expect("save");
+
+        let raw = std::fs::read_to_string(&path).expect("read back");
+        assert!(raw.contains("# my config"), "comment survived: {raw}");
+        assert!(raw.contains("chat = 'm/chat'"), "[models] survived: {raw}");
+        assert!(raw.contains("calm"), "theme value survived: {raw}");
+
+        let reloaded = load_settings_file(&path).expect("re-parse");
+        assert_eq!(reloaded.theme(), Some("calm"));
+
+        // Clearing the theme returns to the None state (skip-serializing
+        // keeps the file free of an empty key).
+        save_settings_file(&path, {
+            let mut s = reloaded;
+            s.set_theme("");
+            s
+        })
+        .expect("save cleared");
+        let cleared = load_settings_file(&path).expect("re-parse");
+        assert_eq!(cleared.theme(), None);
+        std::fs::remove_file(&path).ok();
+    }
+
     /// The store's update path: mutate + persist under one lock, and a
     /// failed save rolls the in-memory change back so memory and disk
     /// never disagree.
@@ -477,5 +703,100 @@ mod tests {
         // Rolled back: the in-memory tier never claimed Pro.
         assert_eq!(store.get().await.tier(), Tier::Free);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn sample_search(name: &str, query: &str) -> SavedSearch {
+        SavedSearch {
+            name: name.to_string(),
+            query: query.to_string(),
+            directory: Some("~/scans".to_string()),
+            content_type: Some("document".to_string()),
+            after: Some("2026-01-01".to_string()),
+        }
+    }
+
+    /// D7.2 acceptance: a saved search round-trips through the settings
+    /// store — save → reload → identical, filters included.
+    #[tokio::test]
+    async fn saved_searches_round_trip_through_the_store() {
+        let path = tmp_path("soryn-saved-searches-roundtrip");
+        std::fs::remove_file(&path).ok();
+        let store = SettingsStore::open_at(&path).expect("opens as defaults");
+
+        let updated = store
+            .update(|s| {
+                s.add_saved_search(sample_search("invoices", "invoice total"))
+                    .expect("valid search")
+            })
+            .await
+            .expect("save");
+        assert_eq!(updated.saved_searches().len(), 1);
+        assert_eq!(updated.saved_searches()[0].name, "invoices");
+        assert_eq!(
+            updated.saved_searches()[0].content_type.as_deref(),
+            Some("document")
+        );
+
+        // A fresh store over the same file sees the same entry.
+        let reloaded = SettingsStore::open_at(&path).expect("re-opens");
+        let searches = reloaded.get().await.saved_searches().to_vec();
+        assert_eq!(searches, vec![sample_search("invoices", "invoice total")]);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn saving_replaces_by_name_and_rejects_blanks() {
+        let mut settings = Settings::default();
+        settings
+            .add_saved_search(sample_search("invoices", "invoice total"))
+            .expect("first save");
+        settings
+            .add_saved_search(sample_search("invoices", "invoice overdue"))
+            .expect("replace");
+        assert_eq!(settings.saved_searches().len(), 1);
+        assert_eq!(settings.saved_searches()[0].query, "invoice overdue");
+
+        let mut blank = sample_search("  ", "query");
+        blank.query = "q".to_string();
+        assert!(matches!(
+            settings.add_saved_search(blank),
+            Err(SettingsError::InvalidSearch(_))
+        ));
+        let mut no_query = sample_search("name", "   ");
+        no_query.name = "name".to_string();
+        assert!(matches!(
+            settings.add_saved_search(no_query),
+            Err(SettingsError::InvalidSearch(_))
+        ));
+        assert_eq!(settings.saved_searches().len(), 1);
+    }
+
+    #[test]
+    fn saved_searches_cap_at_twenty_dropping_oldest() {
+        let mut settings = Settings::default();
+        for index in 0..SAVED_SEARCHES_CAP as i32 + 5 {
+            settings
+                .add_saved_search(sample_search(&format!("s{index}"), "q"))
+                .expect("save");
+        }
+        assert_eq!(settings.saved_searches().len(), SAVED_SEARCHES_CAP);
+        // The five oldest are gone; the newest twenty remain in order.
+        assert_eq!(settings.saved_searches()[0].name, "s5");
+        assert_eq!(
+            settings.saved_searches().last().expect("non-empty").name,
+            "s24"
+        );
+    }
+
+    /// A settings file without saved searches (pre-stage-7) parses with
+    /// an empty list — no migration.
+    #[test]
+    fn older_files_without_saved_searches_parse() {
+        let path = tmp_path("soryn-saved-searches-legacy");
+        std::fs::write(&path, "[settings]\ntier = 'pro'\n").expect("write config");
+        let settings = load_settings_file(&path).expect("parses");
+        assert!(settings.saved_searches().is_empty());
+        assert_eq!(settings.tier(), Tier::Pro);
+        std::fs::remove_file(&path).ok();
     }
 }

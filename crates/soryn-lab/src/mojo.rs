@@ -86,6 +86,13 @@ impl crate::capability::LabBackend for MojoLab {
     ) -> crate::capability::BackendFuture<'_, soryn_ipc::labpb::lab::RankResponse> {
         self.inner.rank(request)
     }
+
+    fn usage_timings(
+        &self,
+        request: soryn_ipc::labpb::lab::UsageTimingsRequest,
+    ) -> crate::capability::BackendFuture<'_, soryn_ipc::labpb::lab::UsageTimingsResponse> {
+        self.inner.usage_timings(request)
+    }
 }
 
 #[cfg(test)]

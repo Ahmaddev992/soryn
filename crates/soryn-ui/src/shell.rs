@@ -13,19 +13,28 @@ use iced::{
 };
 
 use crate::backend::{
-    BackendError, ChatResponse, PluginCatalogSnapshot, PluginInstallOutcome, SearchResponse,
-    ShellBackend, TierStateSnapshot,
+    parse_usage_timings, BackendError, ChatResponse, PaletteCapabilityState, PermissionState,
+    PluginCatalogSnapshot, PluginInstallOutcome, SearchResponse, ShellBackend, TierStateSnapshot,
 };
 use crate::view::catalog::{CatalogPanel, InstallState};
 use crate::view::chat::ChatSession;
-use crate::view::palette::{CommandPalette, PaletteAction};
+use crate::view::palette::{
+    recent_line, slowest_line, CommandPalette, PaletteAction, PaletteEntry, PaletteOutcome,
+};
 use crate::view::plan_strip::{PlanStrip, StripStatus};
-use crate::view::search::{SearchState, SearchStatus};
+use crate::view::search::{
+    group_hits, preview_line, reason_line, FilterField, SearchState, SearchStatus,
+};
+use crate::view::settings::{SettingsSection, SettingsView, TransferState};
+use crate::view::theme::{self as theme_vm, THEME_NAMES};
 use crate::view::tier::TierPanel;
+use crate::view::usage::{now_ms, UsageLog};
+use serde_json::{json, Value};
 use soryn_core::{CapabilityMetadata, ExecutionReport, Principal};
 
 const INK: Color = Color::from_rgb(0.88, 0.90, 0.96);
 const MUTED: Color = Color::from_rgb(0.55, 0.58, 0.68);
+const ERROR: Color = Color::from_rgb(0.90, 0.38, 0.38);
 const SURFACE: Color = Color::from_rgb(0.07, 0.08, 0.12);
 const SURFACE_RAISED: Color = Color::from_rgb(0.11, 0.12, 0.18);
 const ACCENT: Color = Color::from_rgb(0.45, 0.62, 0.98);
@@ -50,6 +59,32 @@ pub struct ShellState {
     /// touch happens only when the user opens the panel.
     plugins: Option<CatalogPanel>,
     plugin_panel_open: bool,
+    /// Session usage events (D6.2): every completed capability
+    /// invocation the shell drives, feeding the palette's quick
+    /// actions. Session-local — no persistence, no network.
+    usage: UsageLog,
+    /// The active scene theme (stage 8, D8.1/D8.2): the built-in preset
+    /// name the user last applied — set by a theme press or a boot
+    /// restore, never derived from the scene's internal style fields, so
+    /// the status line cannot drift from the user's actual choice.
+    /// `false` in the tuple marks a live switch; the boot restore marks
+    /// itself with `restored`.
+    active_theme: String,
+    /// How the active theme arrived: a live switch (false) or the boot
+    /// restore (true) — the status line distinguishes the two honestly.
+    theme_restored: bool,
+    /// The last failed theme apply, if any — the status line keeps the
+    /// typed error visible until the next successful apply.
+    theme_error: Option<String>,
+    /// The indexed settings view (stage 9, D9.1/D9.2): sections,
+    /// deep-link state, the backend snapshot, and the transfer
+    /// outcomes. Projection in `settings_overlay`.
+    settings: SettingsView,
+    /// The resolved usage-recording stop (D9.1): the boot snapshot and
+    /// every toggle/import refresh keep this in sync with the store;
+    /// the record sites read this field, never the file. Starts on —
+    /// the default the store also resolves to.
+    usage_recording: bool,
 }
 
 impl ShellState {
@@ -69,27 +104,63 @@ impl ShellState {
             tier_panel_open: false,
             plugins: None,
             plugin_panel_open: false,
+            usage: UsageLog::new(),
+            // Stage 8: the shell starts on the default look; the boot
+            // task's restore replaces this when a theme is persisted.
+            active_theme: theme_vm::DEFAULT_THEME.to_string(),
+            theme_restored: false,
+            theme_error: None,
+            settings: SettingsView::new(),
+            usage_recording: true,
         }
     }
 
     pub fn boot_task(&self) -> Task<Message> {
-        // Catalog feeds the palette and the tier panel's included-lists;
-        // tier state feeds the badge and panel. Independent loads.
+        // Catalog feeds the tier panel's included-lists; the palette
+        // snapshot (D6.1) feeds the palette with typed permission
+        // states; tier state feeds the badge and panel; the theme
+        // restore (stage 8) re-applies the persisted scene look.
+        // Independent loads.
         let catalog_backend = Arc::clone(&self.backend);
         let tier_backend = Arc::clone(&self.backend);
+        let palette_backend = Arc::clone(&self.backend);
+        let theme_backend = Arc::clone(&self.backend);
+        // D7.2: the saved searches ride the same boot batch — one local
+        // settings read, no network.
+        let saved_backend = Arc::clone(&self.backend);
+        let saved = Task::perform(saved_backend.saved_searches(), |result| match result {
+            Ok(saved) => Message::SavedSearchesLoaded(saved),
+            Err(_) => Message::SavedSearchesLoaded(Vec::new()),
+        });
+        // Stage 9 (D9.1): the settings view's snapshot rides the boot
+        // batch too — one local file/env read; a failure leaves the
+        // sections on their honest loading state, never a wrong value.
+        let settings_backend = Arc::clone(&self.backend);
+        let settings = Task::perform(settings_backend.settings_snapshot(), |result| {
+            Message::SettingsSnapshotLoaded(result)
+        });
         let catalog = Task::perform(catalog_backend.catalog(), |result| match result {
             Ok(catalog) => Message::CatalogLoaded(catalog),
             Err(error) => Message::CatalogFailed(error.to_string()),
         });
         let tier = Task::perform(tier_backend.tier_state(), Message::TierStateLoaded);
-        Task::batch([catalog, tier])
+        let palette = Task::perform(palette_backend.palette_state(), |result| match result {
+            Ok(entries) => Message::PaletteStateLoaded(entries),
+            Err(error) => Message::CatalogFailed(error.to_string()),
+        });
+        let theme = Task::perform(theme_backend.restore_theme(), Message::ThemeRestored);
+        Task::batch([catalog, tier, palette, theme, saved, settings])
     }
 }
 
 /// Every interaction the shell can receive.
 #[derive(Debug, Clone)]
 pub enum Message {
-    OpenPalette,
+    /// Ctrl+K toggles the palette; opening it focuses the command
+    /// input so typing lands immediately — keyboard-first by design.
+    TogglePalette,
+    /// A key the shell ignores — the focus task's no-op map target.
+    Noop,
     /// Escape closes whichever overlay is open (palette first, then
     /// the tier panel) — one key, one exit, no modal traps.
     CloseOverlay,
@@ -97,9 +168,36 @@ pub enum Message {
     PaletteQuery(String),
     PaletteMove(isize),
     PaletteChoose,
+    /// D6.1: the palette snapshot landed — every capability with its
+    /// typed permission state.
+    PaletteStateLoaded(Vec<PaletteCapabilityState>),
+    /// D6.1: a palette-invoked capability's outcome landed.
+    PaletteInvokeDone {
+        name: String,
+        result: Result<Value, BackendError>,
+    },
+    /// D6.2: a quick action was pressed (lab-timing analytics).
+    QuickActionPressed(QuickActionKind),
+    /// D6.2: the quick action's `lab.usage_timings` outcome landed.
+    QuickActionDone {
+        kind: QuickActionKind,
+        result: Result<Value, BackendError>,
+    },
     SearchInput(String),
     SearchSubmit,
     SearchDone(Result<SearchResponse, BackendError>),
+    /// D7.2: a scoped-filter input changed (directory / type / after).
+    SearchFilterInput(FilterField, String),
+    /// D7.2: the saved searches loaded from the local settings store
+    /// (pane start, and after each save).
+    SavedSearchesLoaded(Vec<soryn_core::SavedSearch>),
+    /// D7.2: run the named saved search — restores query + filters and
+    /// submits.
+    SavedSearchRun(String),
+    /// D7.2: save the current query + filters under the query's name.
+    SavedSearchSave,
+    /// D7.2: the save's outcome landed (updated list, or typed error).
+    SavedSearchSaved(Result<Vec<soryn_core::SavedSearch>, BackendError>),
     ChatInput(String),
     ChatSubmit,
     ChatDone(Result<ChatResponse, BackendError>),
@@ -141,22 +239,74 @@ pub enum Message {
         name: String,
         result: Result<PluginInstallOutcome, BackendError>,
     },
+    /// Stage 8 (D8.1): a theme button press — the apply goes through
+    /// the registry capability and the choice persists.
+    ThemePressed(String),
+    /// Stage 8 (D8.1): the theme apply's outcome landed.
+    ThemeApplied(Result<String, BackendError>),
+    /// Stage 8 (D8.1): the boot restore of the persisted theme landed.
+    ThemeRestored(Result<Option<String>, BackendError>),
+    /// Stage 9 (D9.1): the settings view's backend snapshot landed.
+    SettingsSnapshotLoaded(Result<crate::view::settings::SettingsSnapshot, BackendError>),
+    /// Stage 9 (D9.1): a deep link landed on the indexed settings view
+    /// at the named section (tier badge, catalog panel, theme row,
+    /// usage pane, lab config row — any surface can point here).
+    SettingsDeepLink(SettingsSection),
+    /// Stage 9 (D9.1): the status-bar Settings press toggled the view.
+    SettingsToggled,
+    /// Stage 9 (D9.1): the user selected a section in the index.
+    SettingsSectionSelected(SettingsSection),
+    /// Stage 9 (D9.1): the analytics-privacy stop was pressed — the
+    /// opposite of the current resolved state.
+    UsageRecordingToggled,
+    /// Stage 9 (D9.1): the stop's persist outcome landed.
+    UsageRecordingSet(Result<(), BackendError>),
+    /// Stage 9 (D9.2): the export press — backend signs, then the
+    /// bytes are written to the user-picked destination.
+    SettingsExportRequested,
+    /// Stage 9 (D9.2): the signed export bytes landed (or the typed
+    /// failure did).
+    SettingsExportDone(Result<Vec<u8>, BackendError>),
+    /// Stage 9 (D9.2): the user picked a settings-backup file to
+    /// import (`None` is the picker cancel — no state change).
+    SettingsImportFilePicked(Option<PathBuf>),
+    /// Stage 9 (D9.2): the import's verify+apply outcome landed.
+    SettingsImportDone(Result<String, BackendError>),
+}
+
+/// Which stage-2 lab summary the quick action renders (D6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickActionKind {
+    /// The slowest capability by median gap, from the pipeline's own
+    /// first row.
+    Slowest,
+    /// The most recently used capability kinds, re-ranked by last use.
+    Recent,
 }
 
 /// The update loop: pure state transitions plus at most one Task spawn.
 pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
     match message {
-        Message::OpenPalette => {
-            state.palette.open();
-            Task::none()
+        Message::TogglePalette => {
+            if state.palette.is_open() {
+                state.palette.close();
+                Task::none()
+            } else {
+                state.palette.open();
+                text_input::focus::<Message>(PALETTE_INPUT_ID).map(|_| Message::Noop)
+            }
         }
+        Message::Noop => Task::none(),
         Message::CloseOverlay => {
+            // One key, one exit: the topmost overlay closes first.
             if state.palette.is_open() {
                 state.palette.close();
             } else if state.tier_panel_open {
                 state.tier_panel_open = false;
             } else if state.plugin_panel_open {
                 state.plugin_panel_open = false;
+            } else if state.settings.is_open() {
+                state.settings.close();
             }
             Task::none()
         }
@@ -169,28 +319,170 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::PaletteMove(delta) => {
-            state.palette.move_selection(delta);
+            if state.palette.is_open() {
+                state.palette.move_selection(delta);
+            }
             Task::none()
         }
-        Message::PaletteChoose => match state.palette.choose() {
-            Some(PaletteAction::PromptSearch(id)) => {
-                state.search.query_changed(id);
-                submit_search(state)
+        Message::PaletteChoose => {
+            if !state.palette.is_open() {
+                return Task::none();
             }
-            Some(PaletteAction::PromptChat(id)) => {
-                state.chat.draft_changed(format!("Use {id} to answer: "));
-                Task::none()
+            match state.palette.choose() {
+                Some(PaletteAction::PromptSearch(id)) => {
+                    // The pane flow routes through the permission bridge
+                    // inside submit_search; the palette just hands off.
+                    state.palette.close();
+                    state.search.query_changed(id);
+                    submit_search(state)
+                }
+                Some(PaletteAction::PromptChat(id)) => {
+                    state.palette.close();
+                    state.chat.draft_changed(format!("Use {id} to answer: "));
+                    Task::none()
+                }
+                // D6.1: every other capability invokes right here, through
+                // the same permission bridge the panes use — policy, scope,
+                // tier, handler. The palette stays open to render the typed
+                // outcome; a denial is never a silent close.
+                Some(PaletteAction::Invoke(name)) => invoke_capability(state, name),
+                None => Task::none(),
             }
-            None => Task::none(),
-        },
+        }
+        Message::PaletteStateLoaded(entries) => {
+            state
+                .palette
+                .set_entries(entries.into_iter().map(PaletteEntry::from).collect());
+            Task::none()
+        }
+        Message::PaletteInvokeDone { name, result } => {
+            match &result {
+                Ok(output) => {
+                    // The analytics-privacy stop (D9.1): the gate reads
+                    // the resolved setting, not the file — a stop is
+                    // honored from the next event on.
+                    if state.usage_recording {
+                        state.usage.record(&name, now_ms());
+                    }
+                    state
+                        .palette
+                        .invocation_finished(palette_outcome(&name, Ok(output)));
+                }
+                Err(error) => {
+                    state
+                        .palette
+                        .invocation_finished(palette_outcome(&name, Err(error)));
+                }
+            }
+            Task::none()
+        }
+        Message::QuickActionPressed(kind) => {
+            // Inert until the session has usage events — no fake data.
+            if state.usage.is_empty() || state.palette.in_flight().is_some() {
+                return Task::none();
+            }
+            state.palette.invocation_started("lab.usage_timings");
+            let input = state.usage.request_input(now_ms(), 0);
+            let backend = Arc::clone(&state.backend);
+            Task::perform(
+                backend.invoke_capability("lab.usage_timings".to_string(), input),
+                move |result| Message::QuickActionDone { kind, result },
+            )
+        }
+        Message::QuickActionDone { kind, result } => {
+            match &result {
+                Ok(output) => {
+                    // Same gate (D9.1): the quick action's own
+                    // invocation is usage too.
+                    if state.usage_recording {
+                        state.usage.record("lab.usage_timings", now_ms());
+                    }
+                    state.palette.invocation_finished(match parse_usage_timings(output.clone()) {
+                        Ok(rows) => match kind {
+                            QuickActionKind::Slowest => slowest_line(&rows),
+                            QuickActionKind::Recent => recent_line(&rows),
+                        }
+                        .map(|summary| PaletteOutcome::Invoked {
+                            capability: "lab.usage_timings".to_string(),
+                            summary,
+                        })
+                        .unwrap_or_else(|| PaletteOutcome::Denied {
+                            capability: "lab.usage_timings".to_string(),
+                            detail: format!(
+                                "no {} data in the lab output — the pipeline ran but returned no rows",
+                                if kind == QuickActionKind::Slowest {
+                                    "slowest-capability"
+                                } else {
+                                    "recent-use"
+                                }
+                            ),
+                        }),
+                        Err(error) => PaletteOutcome::Denied {
+                            capability: "lab.usage_timings".to_string(),
+                            detail: error.to_string(),
+                        },
+                    });
+                }
+                Err(error) => state.palette.invocation_finished(PaletteOutcome::Denied {
+                    capability: "lab.usage_timings".to_string(),
+                    detail: error.to_string(),
+                }),
+            }
+            Task::none()
+        }
         Message::SearchInput(query) => {
             state.search.query_changed(query);
             Task::none()
         }
         Message::SearchSubmit => submit_search(state),
+        Message::SearchFilterInput(field, value) => {
+            state.search.filter_changed(field, value);
+            Task::none()
+        }
+        Message::SavedSearchesLoaded(saved) => {
+            state.search.saved_searches_loaded(saved);
+            Task::none()
+        }
+        Message::SavedSearchRun(name) => {
+            // Restores query + filters, then the normal submit path —
+            // one permission bridge, no second search path.
+            if state.search.run_saved_search(&name).is_some() {
+                submit_search(state)
+            } else {
+                Task::none()
+            }
+        }
+        Message::SavedSearchSave => {
+            if !state.search.can_save() {
+                return Task::none();
+            }
+            let request = state.search.current_request();
+            let name = request.query.clone();
+            let backend = Arc::clone(&state.backend);
+            Task::perform(backend.save_search(name, request), |result| {
+                Message::SavedSearchSaved(result)
+            })
+        }
+        Message::SavedSearchSaved(result) => match result {
+            Ok(saved) => {
+                state.search.saved_searches_loaded(saved);
+                Task::none()
+            }
+            // A failed save is visible, not silent — same honesty rule
+            // as every other pane error.
+            Err(error) => {
+                state.search.failed(format!("save failed: {error}"));
+                Task::none()
+            }
+        },
         Message::SearchDone(result) => {
-            match result {
-                Ok(response) => state.search.results_arrived(response),
+            match &result {
+                Ok(response) => {
+                    state.search.results_arrived(response.clone());
+                    if state.usage_recording {
+                        state.usage.record("search.query", now_ms());
+                    }
+                }
                 Err(error) => state.search.failed(error.to_string()),
             }
             Task::none()
@@ -207,8 +499,13 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             None => Task::none(),
         },
         Message::ChatDone(result) => {
-            match result {
-                Ok(response) => state.chat.reply_completed(&response),
+            match &result {
+                Ok(response) => {
+                    state.chat.reply_completed(response);
+                    if state.usage_recording {
+                        state.usage.record("chat.respond", now_ms());
+                    }
+                }
                 Err(error) => state.chat.reply_failed(&error.to_string()),
             }
             Task::none()
@@ -244,17 +541,9 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::CatalogLoaded(catalog) => {
-            state.palette.set_entries(
-                catalog
-                    .iter()
-                    .map(|card| crate::view::palette::PaletteEntry {
-                        id: card.name.clone(),
-                        description: card.description.clone(),
-                    })
-                    .collect(),
-            );
             // The tier panel's included-lists derive from the same
-            // catalog — refresh them when it lands or changes.
+            // catalog — refresh them when it lands or changes. (The
+            // palette has its own snapshot: PaletteStateLoaded.)
             if let Some(tier) = &mut state.tier {
                 *tier = tier.clone().with_contents(&catalog);
             }
@@ -440,33 +729,283 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        // Stage 8 (D8.1): a theme press routes through the backend's
+        // permission bridge — the registry gate (policy, scope, tier)
+        // decides, then the choice persists. The press clears any prior
+        // apply failure; the outcome message records the result.
+        Message::ThemePressed(name) => {
+            state.theme_error = None;
+            let backend = Arc::clone(&state.backend);
+            Task::perform(backend.apply_theme(name), Message::ThemeApplied)
+        }
+        Message::ThemeApplied(result) => match result {
+            Ok(theme) => {
+                state.active_theme = theme;
+                state.theme_restored = false;
+                state.theme_error = None;
+                Task::none()
+            }
+            Err(error) => {
+                // A denied or failed apply keeps the previous look and
+                // renders the typed error in the status line — never a
+                // silent failure, never an unapplied-but-claimed theme.
+                state.theme_error = Some(error.to_string());
+                Task::none()
+            }
+        },
+        Message::ThemeRestored(result) => match result {
+            // Nothing persisted or the persisted name did not apply:
+            // stay on the default look, honestly unmarked. A backend
+            // error reads the same way — a restore failure must never
+            // block startup.
+            Ok(Some(theme)) => {
+                state.active_theme = theme;
+                state.theme_restored = true;
+                state.theme_error = None;
+                Task::none()
+            }
+            Ok(None) | Err(_) => Task::none(),
+        },
+        // Stage 9 (D9.1): the settings snapshot landed — the sections
+        // render what is true now, and the recording gate syncs with
+        // the store's resolved value (file value, SORYN_USAGE_OFF
+        // applied).
+        Message::SettingsSnapshotLoaded(result) => match result {
+            Ok(snapshot) => {
+                state.usage_recording = snapshot.usage_recording;
+                state.settings.snapshot_loaded(snapshot);
+                Task::none()
+            }
+            Err(error) => {
+                // No snapshot rather than a wrong one; the failure is
+                // logged, the rest of the shell is unaffected.
+                eprintln!("settings snapshot load failed: {error}");
+                Task::none()
+            }
+        },
+        // The deep-link entry: open the indexed view at the requested
+        // section, closing any other overlay first (one overlay at a
+        // time, same rule the palette presses follow). A fresh
+        // snapshot rides every open so the sections never show a stale
+        // value.
+        Message::SettingsDeepLink(section) => {
+            state.palette.close();
+            state.tier_panel_open = false;
+            state.plugin_panel_open = false;
+            state.settings.deep_link(section);
+            let backend = Arc::clone(&state.backend);
+            Task::perform(backend.settings_snapshot(), |result| {
+                Message::SettingsSnapshotLoaded(result)
+            })
+        }
+        Message::SettingsToggled => {
+            state.settings.toggle();
+            if state.settings.is_open() {
+                let backend = Arc::clone(&state.backend);
+                Task::perform(backend.settings_snapshot(), |result| {
+                    Message::SettingsSnapshotLoaded(result)
+                })
+            } else {
+                Task::none()
+            }
+        }
+        Message::SettingsSectionSelected(section) => {
+            state.settings.select(section);
+            Task::none()
+        }
+        Message::UsageRecordingToggled => {
+            let next = !state.usage_recording;
+            state.usage_recording = next;
+            let backend = Arc::clone(&state.backend);
+            Task::perform(backend.set_usage_recording(next), move |result| {
+                Message::UsageRecordingSet(result)
+            })
+        }
+        Message::UsageRecordingSet(result) => {
+            if let Err(error) = result {
+                // The save failed: revert the optimistic flip so the
+                // stop shows what the store actually holds.
+                state.usage_recording = !state.usage_recording;
+                eprintln!("usage-recording save failed: {error}");
+            }
+            Task::none()
+        }
+        // Stage 9 (D9.2): the export press — the backend produces the
+        // signed bytes, then a save dialog picks the destination.
+        Message::SettingsExportRequested => {
+            let backend = Arc::clone(&state.backend);
+            Task::perform(backend.export_settings(), |result| {
+                Message::SettingsExportDone(result)
+            })
+        }
+        Message::SettingsExportDone(result) => {
+            match result {
+                Ok(bytes) => {
+                    // `show_save_single_file` answers
+                    // `Ok(Some(path))` (chosen), `Ok(None)` (the user
+                    // cancelled — nothing attempted, nothing judged)
+                    // or `Err` (the picker itself failed; same
+                    // degrade-to-cancel rule as the open dialog).
+                    let destination = native_dialog::FileDialog::new()
+                        .add_filter("SORYN settings backup", &["json"])
+                        .set_filename("soryn-settings-backup.json")
+                        .show_save_single_file();
+                    match destination {
+                        // The write is small and one-shot; a failure
+                        // here is I/O (disk, permissions), reported
+                        // typed in the Backup section — the signed
+                        // bytes were correct, the destination was not.
+                        Ok(Some(path)) => match std::fs::write(&path, bytes) {
+                            Ok(()) => state.settings.transfer_finished(TransferState::Exported(
+                                path.display().to_string(),
+                            )),
+                            Err(error) => state
+                                .settings
+                                .transfer_finished(TransferState::ExportFailed(error.to_string())),
+                        },
+                        Ok(None) | Err(_) => {
+                            state
+                                .settings
+                                .transfer_finished(TransferState::ExportFailed(
+                                    "export cancelled — destination not chosen".to_string(),
+                                ));
+                        }
+                    }
+                }
+                Err(error) => state
+                    .settings
+                    .transfer_finished(TransferState::ExportFailed(error.to_string())),
+            }
+            Task::none()
+        }
+        Message::SettingsImportFilePicked(picked) => match picked {
+            Some(path) => match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let backend = Arc::clone(&state.backend);
+                    Task::perform(backend.import_settings(bytes), |result| {
+                        Message::SettingsImportDone(result)
+                    })
+                }
+                Err(error) => {
+                    state
+                        .settings
+                        .transfer_finished(TransferState::ImportUnreadable(error.to_string()));
+                    Task::none()
+                }
+            },
+            None => Task::none(),
+        },
+        Message::SettingsImportDone(result) => {
+            match result {
+                Ok(summary) => {
+                    state
+                        .settings
+                        .transfer_finished(TransferState::Imported(summary));
+                    // The import may have changed the usage-recording
+                    // stop, the catalog URL, or the theme preference —
+                    // refresh the snapshot so the sections show the
+                    // imported truth, not the pre-import one. (The
+                    // theme preference does not re-apply here: the
+                    // stage-8 restore path owns application; the next
+                    // boot or theme press honors the imported value.)
+                    let backend = Arc::clone(&state.backend);
+                    Task::perform(backend.settings_snapshot(), |result| {
+                        Message::SettingsSnapshotLoaded(result)
+                    })
+                }
+                Err(error) => {
+                    state
+                        .settings
+                        .transfer_finished(TransferState::ImportRejected(error.to_string()));
+                    Task::none()
+                }
+            }
+        }
+    }
+}
+
+/// D6.1: fire one capability invocation through the backend's
+/// permission bridge — the registry's gate order (policy, scope,
+/// tier, handler) decides, never the palette. The palette records
+/// the in-flight state so a second Enter is inert until the typed
+/// outcome lands.
+fn invoke_capability(state: &mut ShellState, name: String) -> Task<Message> {
+    state.palette.invocation_started(&name);
+    let backend = Arc::clone(&state.backend);
+    Task::perform(
+        backend.invoke_capability(name.clone(), json!({})),
+        move |result| Message::PaletteInvokeDone {
+            name: name.clone(),
+            result,
+        },
+    )
+}
+
+/// D6.1: the pure mapping from an invocation result to the palette's
+/// typed outcome. A denial renders the backend error's own text —
+/// the missing scope, the required tier, or the policy rule —
+/// verbatim, so the palette says exactly what the gate said.
+fn palette_outcome(name: &str, result: Result<&Value, &BackendError>) -> PaletteOutcome {
+    match result {
+        Ok(output) => PaletteOutcome::Invoked {
+            capability: name.to_string(),
+            summary: summarize_output(output),
+        },
+        Err(error) => PaletteOutcome::Denied {
+            capability: name.to_string(),
+            detail: error.to_string(),
+        },
+    }
+}
+
+/// One honest line about what a completed invocation returned —
+/// counts only, never invented content.
+fn summarize_output(value: &Value) -> String {
+    match value {
+        Value::Array(items) => format!("completed · {} item(s) returned", items.len()),
+        Value::Object(fields) => {
+            if let Some(hits) = fields.get("hits").and_then(Value::as_array) {
+                format!("completed · {} hit(s)", hits.len())
+            } else {
+                format!("completed · {} field(s) returned", fields.len())
+            }
+        }
+        Value::Null => "completed · empty output".to_string(),
+        _ => "completed".to_string(),
     }
 }
 
 fn submit_search(state: &mut ShellState) -> Task<Message> {
-    match state.search.submit() {
-        Some(query) => {
-            let backend = Arc::clone(&state.backend);
-            Task::perform(backend.search(query), Message::SearchDone)
-        }
-        None => Task::none(),
+    if state.search.submit().is_some() {
+        // The request carries the query plus the current scoped filters
+        // (D7.2) — exactly what the pane shows, nothing hidden.
+        let request = state.search.current_request();
+        let backend = Arc::clone(&state.backend);
+        Task::perform(backend.search(request), Message::SearchDone)
+    } else {
+        Task::none()
     }
 }
 
-/// Ctrl+K opens the palette, Escape closes the palette or the tier
-/// panel (whichever is open). Everything else passes through to
-/// focused widgets.
+/// Ctrl+K toggles the palette (opening it focuses the command input),
+/// Enter executes the selection, arrows move it, Escape closes the
+/// palette or the tier panel (whichever is open). Everything else
+/// passes through to focused widgets.
 pub fn keyboard_subscription() -> Subscription<Message> {
     keyboard::on_key_press(|key, modifiers| {
-        if modifiers.control() {
-            if let keyboard::Key::Character(character) = &key {
-                if character.as_str() == "k" {
-                    return Some(Message::OpenPalette);
-                }
-            }
+        if let keyboard::Key::Named(named) = &key {
+            return match named {
+                keyboard::key::Named::ArrowUp => Some(Message::PaletteMove(-1)),
+                keyboard::key::Named::ArrowDown => Some(Message::PaletteMove(1)),
+                keyboard::key::Named::Enter => Some(Message::PaletteChoose),
+                keyboard::key::Named::Escape => Some(Message::CloseOverlay),
+                _ => None,
+            };
         }
-        if let keyboard::Key::Named(keyboard::key::Named::Escape) = key {
-            return Some(Message::CloseOverlay);
+        if let keyboard::Key::Character(character) = &key {
+            if modifiers.control() && character.as_str() == "k" {
+                return Some(Message::TogglePalette);
+            }
         }
         None
     })
@@ -503,6 +1042,9 @@ pub fn view(state: &ShellState) -> Element<'_, Message> {
     } else if state.plugin_panel_open {
         let overlay: Element<Message> = plugin_panel_overlay(state);
         stack![base, overlay].into()
+    } else if state.settings.is_open() {
+        let overlay: Element<Message> = settings_overlay(state);
+        stack![base, overlay].into()
     } else {
         base
     }
@@ -523,6 +1065,21 @@ fn status_bar(state: &ShellState) -> Element<'_, Message> {
     ]
     .spacing(8)
     .push(iced::widget::horizontal_space());
+    // Stage 8 (D8.2): the active scene theme, honestly labeled — the
+    // preset name plus where the look came from ("local preset"; no
+    // inference produced it). A failed apply keeps the typed error
+    // visible until the next successful one.
+    {
+        let label = match &state.theme_error {
+            Some(error) => theme_vm::failed_status_line(&state.active_theme, error),
+            None => theme_vm::status_line(&state.active_theme, state.theme_restored),
+        };
+        bar = bar.push(
+            text(label)
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        );
+    }
     // D6.4: the tier badge — a press opens the tier panel. Rendered
     // only once a backend read has landed; no tier display rather than
     // a wrong one.
@@ -550,6 +1107,18 @@ fn status_bar(state: &ShellState) -> Element<'_, Message> {
                 .style(|_| text::Style { color: Some(MUTED) }),
         )
         .on_press(Message::PluginPanelToggled)
+        .padding(6),
+    );
+    // Stage 9 (D9.1): the Settings badge — a press opens the indexed
+    // settings view at its index (deep links land on sections from
+    // anywhere; the badge is the plain entry).
+    bar = bar.push(
+        button(
+            text("Settings")
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        )
+        .on_press(Message::SettingsToggled)
         .padding(6),
     );
     bar.push(
@@ -679,6 +1248,18 @@ fn search_pane(state: &ShellState) -> Element<'_, Message> {
             body = body.push(text("Searching…").style(|_| text::Style { color: Some(MUTED) }))
         }
         SearchStatus::Results => {
+            // D7.2 honesty: a date-scoped query says what it could not
+            // verify — skipped undated docs are counted, never hidden.
+            if state.search.date_unknown_skipped() > 0 {
+                body = body.push(
+                    text(format!(
+                        "{} file(s) had no recorded date and were skipped by the date filter.",
+                        state.search.date_unknown_skipped()
+                    ))
+                    .size(12)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+                );
+            }
             let hits = state.search.hits();
             if hits.is_empty() {
                 body = body.push(
@@ -686,21 +1267,48 @@ fn search_pane(state: &ShellState) -> Element<'_, Message> {
                         .style(|_| text::Style { color: Some(MUTED) }),
                 );
             }
-            for hit in hits {
-                body = body.push(surface(
-                    column![
+            // D7.1: grouped by content type in display order; within a
+            // group the ranking order is untouched — grouping is
+            // presentation, never re-scoring.
+            for group in group_hits(hits) {
+                body = body.push(
+                    text(format!(
+                        "{} · {}",
+                        group.content_type.label(),
+                        group.hits.len()
+                    ))
+                    .size(12)
+                    .style(|_| text::Style {
+                        color: Some(ACCENT),
+                    }),
+                );
+                for hit in &group.hits {
+                    // D7.1 preview: the extracted snippet, or the honest
+                    // statement that extraction never ran.
+                    let mut card = column![
                         text(hit.path.clone()).style(|_| text::Style {
                             color: Some(ACCENT)
                         }),
-                        text(hit.snippet.clone())
+                        text(preview_line(hit))
                             .size(12)
                             .style(|_| text::Style { color: Some(MUTED) }),
+                    ]
+                    .spacing(2);
+                    // D7.1 reason line: which index side matched and
+                    // which terms scored — only from real scoring
+                    // inputs; absent data renders nothing.
+                    if let Some(reason) = reason_line(hit) {
+                        card = card.push(text(reason).size(11).style(|_| text::Style {
+                            color: Some(Color::from_rgb(0.55, 0.75, 0.6)),
+                        }));
+                    }
+                    card = card.push(
                         text(format!("score {:.2}", hit.score))
                             .size(11)
                             .style(|_| text::Style { color: Some(MUTED) }),
-                    ]
-                    .spacing(2),
-                ));
+                    );
+                    body = body.push(surface(card));
+                }
             }
         }
         SearchStatus::Error(message) => {
@@ -718,37 +1326,203 @@ fn search_pane(state: &ShellState) -> Element<'_, Message> {
         }
     }
 
+    // D7.2 scoped filters: three small inputs under the query. The
+    // strings go to the capability as typed; unknown type keys and bad
+    // dates fail typed there and render in the pane's error state.
+    let filter_row = row![
+        text_input("Directory…", &state.search.filters().directory)
+            .size(12)
+            .width(Length::Fill)
+            .on_input(|value| Message::SearchFilterInput(FilterField::Directory, value)),
+        text_input(
+            "Type (document/note/image/code/other)…",
+            &state.search.filters().content_type
+        )
+        .size(12)
+        .width(Length::Fill)
+        .on_input(|value| Message::SearchFilterInput(FilterField::Type, value)),
+        text_input("After (YYYY-MM-DD)…", &state.search.filters().after)
+            .size(12)
+            .width(Length::Fill)
+            .on_input(|value| Message::SearchFilterInput(FilterField::After, value)),
+    ]
+    .spacing(6);
+
+    // D7.2 saved searches: one button per saved entry plus save. The
+    // save button appears only when there is something meaningfully new
+    // to save (state.can_save); the list is the settings store's.
+    let mut saved_row = row![].spacing(6);
+    for saved in state.search.saved_searches() {
+        saved_row = saved_row.push(
+            button(text(saved.name.clone()).size(12))
+                .on_press(Message::SavedSearchRun(saved.name.clone()))
+                .padding(6),
+        );
+    }
+    if state.search.can_save() {
+        saved_row = saved_row.push(
+            button(text("Save this search").size(12))
+                .on_press(Message::SavedSearchSave)
+                .padding(6),
+        );
+    }
+
     column![
         pane_title("Search"),
         scrollable(body).height(Length::Fill),
         text_input("Search…", state.search.query())
             .on_input(Message::SearchInput)
             .on_submit(Message::SearchSubmit),
+        filter_row,
+        saved_row,
     ]
     .spacing(8)
     .into()
+}
+
+/// The palette's command-input widget id — focused when the palette
+/// opens, so keystrokes land in the filter immediately.
+const PALETTE_INPUT_ID: &str = "palette-command-input";
+
+/// Palette entry button style: quiet surface normally, a subtle
+/// accent highlight on the selected row — never the default filled
+/// blue, which painted whole scroll rows.
+fn palette_entry_style(selected: bool) -> button::Style {
+    button::Style {
+        background: Some(Background::Color(if selected {
+            Color::from_rgba(0.35, 0.45, 0.95, 0.20)
+        } else {
+            Color::from_rgba(0.0, 0.0, 0.0, 0.0)
+        })),
+        border: Border {
+            radius: 6.0.into(),
+            width: if selected { 1.0 } else { 0.0 },
+            color: ACCENT,
+        },
+        text_color: INK,
+        ..button::Style::default()
+    }
 }
 
 fn palette_overlay(state: &ShellState) -> Element<'_, Message> {
     let filtered = state.palette.filtered();
     let no_matches = filtered.is_empty();
     let selected = state.palette.selected_index();
+    let in_flight = state.palette.in_flight().is_some();
+
+    // D6.2 quick actions: the session's own usage events through the
+    // `lab.usage_timings` pipeline. Inert — honest empty state — until
+    // the session has recorded events; disabled while an invocation is
+    // in flight (one gate round at a time). The privacy stop (D9.1)
+    // deep-links from here: "no usage recorded" is often a choice, and
+    // the choice lives in the settings view.
+    let quick_row: Element<'_, Message> = if state.usage.is_empty() {
+        if !state.usage_recording {
+            // Recording is off — say that plainly instead of implying
+            // nothing has run yet.
+            row![
+                text("Usage recording is off — quick actions stay empty until it resumes.")
+                    .size(12)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+                button(
+                    text("Settings → analytics privacy")
+                        .size(12)
+                        .style(|_| text::Style { color: Some(MUTED) }),
+                )
+                .on_press(Message::SettingsDeepLink(SettingsSection::AnalyticsPrivacy))
+                .padding(4),
+            ]
+            .spacing(8)
+            .into()
+        } else {
+            text("No usage recorded this session yet — quick actions appear once capabilities run.")
+                .size(12)
+                .style(|_| text::Style { color: Some(MUTED) })
+                .into()
+        }
+    } else {
+        row![
+            button(text("slowest capability").size(12))
+                .on_press_maybe(
+                    (!in_flight).then_some(Message::QuickActionPressed(QuickActionKind::Slowest))
+                )
+                .padding(6),
+            button(text("top by recent use").size(12))
+                .on_press_maybe(
+                    (!in_flight).then_some(Message::QuickActionPressed(QuickActionKind::Recent))
+                )
+                .padding(6),
+        ]
+        .spacing(8)
+        .into()
+    };
+
+    // Stage 8 (D8.1): the theme row — the four first-party scene presets,
+    // each pressed through the registry's permission bridge. The active
+    // theme's button is disabled (it is the live look); while any
+    // capability invocation is in flight, theme presses pause with the
+    // quick actions — one gate round at a time.
+    let mut theme_buttons = row![text("theme")
+        .size(12)
+        .style(|_| text::Style { color: Some(MUTED) })]
+    .spacing(8);
+    for name in THEME_NAMES {
+        let is_active = state.active_theme == name && state.theme_error.is_none();
+        theme_buttons = theme_buttons.push(
+            button(text(theme_vm::button_label(name)).size(12))
+                .on_press_maybe(
+                    (!in_flight && !is_active).then_some(Message::ThemePressed(name.to_string())),
+                )
+                .padding(6),
+        );
+    }
+    let theme_row: Element<'_, Message> = theme_buttons.into();
+
     let mut entries = column![].spacing(2);
     for (index, entry) in filtered.iter().enumerate() {
         let marker = if index == selected { "▸" } else { " " };
+        // D6.1: the typed permission state inline — computed in the
+        // registry's own gate order, so the label predicts the gate.
+        let (state_line, state_color) = match &entry.state {
+            PermissionState::Allowed => (None, MUTED),
+            PermissionState::NeedsApproval { scope } => {
+                (Some(format!("needs approval · {scope}")), MUTED)
+            }
+            PermissionState::TierLocked { required_tier } => (
+                Some(format!("tier-locked · requires {required_tier}")),
+                MUTED,
+            ),
+            PermissionState::DeniedByPolicy { policy_id } => {
+                (Some(format!("denied by policy · {policy_id}")), ERROR)
+            }
+        };
+        // Two compact lines per entry: id + inline permission label,
+        // then the description. Width-bound buttons, custom styling —
+        // the default filled style paints whole scroll rows blue.
+        let mut header_row = row![
+            text(format!("{marker} {}", entry.id)).style(|_| text::Style { color: Some(INK) })
+        ]
+        .spacing(8);
+        if let Some(line) = state_line {
+            header_row = header_row.push(text(line).size(11).style(move |_| text::Style {
+                color: Some(state_color),
+            }));
+        }
         entries = entries.push(
             button(
-                row![
-                    text(format!("{marker} {}", entry.id))
-                        .style(|_| text::Style { color: Some(INK) }),
+                column![
+                    header_row,
                     text(entry.description.clone())
-                        .size(12)
-                        .style(|_| text::Style { color: Some(MUTED) }),
+                        .size(11)
+                        .style(|_| { text::Style { color: Some(MUTED) } })
                 ]
-                .spacing(8),
+                .spacing(2)
+                .width(Length::Fill),
             )
-            .on_press(Message::PaletteChoose)
-            .padding(6),
+            .width(Length::Fill)
+            .on_press_maybe((!in_flight).then_some(Message::PaletteChoose))
+            .padding(6)
+            .style(move |_, _| palette_entry_style(index == selected)),
         );
     }
     if no_matches {
@@ -756,29 +1530,62 @@ fn palette_overlay(state: &ShellState) -> Element<'_, Message> {
             .push(text("No matching commands.").style(|_| text::Style { color: Some(MUTED) }));
     }
 
+    // D6.1: the invocation outcome line — in-flight, typed summary,
+    // or the typed denial verbatim (scope named, tier named, or the
+    // policy rule quoted). A denial keeps the palette open.
+    let outcome_line: Option<Element<'_, Message>> = if let Some(name) = state.palette.in_flight() {
+        Some(
+            text(format!("invoking {name}…"))
+                .size(12)
+                .style(|_| text::Style { color: Some(MUTED) })
+                .into(),
+        )
+    } else {
+        state.palette.outcome().map(|outcome| match outcome {
+            PaletteOutcome::Invoked { summary, .. } => text(summary.clone())
+                .size(12)
+                .style(|_| text::Style {
+                    color: Some(ACCENT),
+                })
+                .into(),
+            PaletteOutcome::Denied { detail, .. } => text(detail.clone())
+                .size(12)
+                .style(|_| text::Style { color: Some(ERROR) })
+                .into(),
+        })
+    };
+
     // Dimmed full-size backdrop with the palette box on top; Escape and
     // Ctrl+K close it (keyboard subscription).
+    let mut box_column = column![
+        text_input("Type a command…", state.palette.query())
+            .on_input(Message::PaletteQuery)
+            // The focused input consumes Enter for submit — the palette's
+            // execute key lives here, not only in the key subscription.
+            .on_submit(Message::PaletteChoose)
+            .id(text_input::Id::new(PALETTE_INPUT_ID))
+            .width(Length::Fill),
+        theme_row,
+        quick_row,
+        scrollable(entries).height(Length::Fixed(280.0)),
+    ]
+    .spacing(8);
+    if let Some(line) = outcome_line {
+        box_column = box_column.push(line);
+    }
     container(
-        container(
-            column![
-                text_input("Type a command…", state.palette.query())
-                    .on_input(Message::PaletteQuery)
-                    .width(Length::Fill),
-                scrollable(entries).height(Length::Shrink),
-            ]
-            .spacing(8),
-        )
-        .padding(12)
-        .max_width(480)
-        .style(|_| container::Style {
-            background: Some(Background::Color(SURFACE_RAISED)),
-            border: Border {
-                radius: 10.0.into(),
-                width: 1.0,
-                color: ACCENT,
-            },
-            ..container::Style::default()
-        }),
+        container(box_column)
+            .padding(12)
+            .max_width(480)
+            .style(|_| container::Style {
+                background: Some(Background::Color(SURFACE_RAISED)),
+                border: Border {
+                    radius: 10.0.into(),
+                    width: 1.0,
+                    color: ACCENT,
+                },
+                ..container::Style::default()
+            }),
     )
     .width(Length::Fill)
     .height(Length::Fill)
@@ -934,6 +1741,18 @@ fn tier_panel_overlay(state: &ShellState) -> Element<'_, Message> {
         }
     }
 
+    // Stage 9 (D9.1): the tier panel's settings deep link — checkout
+    // and license configuration live in the indexed settings view.
+    body = body.push(
+        button(
+            text("Settings → tier & upgrade")
+                .size(11)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        )
+        .on_press(Message::SettingsDeepLink(SettingsSection::TierUpgrade))
+        .padding(4),
+    );
+
     body = body.push(
         text("Escape to close")
             .size(11)
@@ -1079,6 +1898,18 @@ fn plugin_panel_overlay(state: &ShellState) -> Element<'_, Message> {
     let list = scrollable(rows).height(Length::Fill).width(Length::Fill);
     body = body.push(list);
 
+    // Stage 9 (D9.1): the catalog panel's settings deep link — the
+    // catalog URL's configuration lives in the indexed settings view.
+    body = body.push(
+        button(
+            text("Settings → plugin catalog")
+                .size(11)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        )
+        .on_press(Message::SettingsDeepLink(SettingsSection::Catalog))
+        .padding(4),
+    );
+
     body = body.push(
         text("Escape to close — the catalog read is SORYN's one network touch; no user data leaves the device")
             .size(11)
@@ -1104,6 +1935,246 @@ fn plugin_panel_overlay(state: &ShellState) -> Element<'_, Message> {
     .into()
 }
 
+/// The indexed settings view (stage 9, D9.1/D9.2): the one surface
+/// where every configuration deep-link target resolves. The index runs
+/// down the left; the active section renders on the right, its env
+/// override documented inline. Nothing here decides anything — the
+/// snapshot is a backend read, actions route through the same backend
+/// bridge as every other pane, and the transfer states render what
+/// soryn-core's verify/apply path reported.
+fn settings_overlay(state: &ShellState) -> Element<'_, Message> {
+    let mut body = column![].spacing(10).max_width(720);
+
+    body = body.push(
+        text("Settings")
+            .size(24)
+            .style(|_| text::Style { color: Some(INK) }),
+    );
+
+    // The index: every section, one press per deep-link target.
+    let mut index = column![].spacing(2);
+    for section in SettingsSection::ALL {
+        let active = state.settings.active_section() == section;
+        index = index.push(
+            button(
+                text(format!("{}. {}", section.index_number(), section.title()))
+                    .size(13)
+                    .style(move |_| text::Style {
+                        color: Some(if active { ACCENT } else { MUTED }),
+                    }),
+            )
+            .on_press(Message::SettingsSectionSelected(section))
+            .padding(4),
+        );
+    }
+
+    let mut detail = column![].spacing(8).width(Length::Fill);
+    let section = state.settings.active_section();
+    detail = detail.push(
+        text(section.title())
+            .size(18)
+            .style(|_| text::Style { color: Some(INK) }),
+    );
+    // What the deep link resolves to — the same line the linking
+    // surfaces' tooltips name, from one source.
+    detail = detail.push(
+        text(section.resolves_to())
+            .size(13)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+    // The env override, documented inline per the D9.1 acceptance.
+    detail = detail.push(
+        text(format!("Environment: {}", section.env_override()))
+            .size(12)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    // The section body — honest loading state until a snapshot lands,
+    // then the live values the backend read.
+    match state.settings.snapshot() {
+        None => {
+            detail = detail.push(
+                text("Reading settings…")
+                    .size(13)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+            )
+        }
+        Some(snapshot) => detail = detail.push(settings_section_body(state, section, snapshot)),
+    }
+
+    body = body.push(row![index, detail].spacing(24).width(Length::Fill));
+
+    body = body.push(
+        text("Escape to close")
+            .size(11)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    container(container(body).padding(16).style(|_| container::Style {
+        background: Some(Background::Color(SURFACE_RAISED)),
+        border: Border {
+            radius: 10.0.into(),
+            width: 1.0,
+            color: ACCENT,
+        },
+        ..container::Style::default()
+    }))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// One section's body from the live snapshot: the values, the action
+/// that resolves the deep link, and — for Backup — the transfer state.
+/// Every value rendered is from the backend read; nothing is invented.
+fn settings_section_body<'a>(
+    state: &'a ShellState,
+    section: SettingsSection,
+    snapshot: &'a crate::view::settings::SettingsSnapshot,
+) -> Element<'a, Message> {
+    let lines = match section {
+        SettingsSection::TierUpgrade => {
+            let tier_line = if snapshot.checkout_configured {
+                "Checkout is configured — the tier panel's Upgrade action opens it."
+            } else {
+                "Checkout is not configured — the tier panel's Upgrade action reports that honestly."
+            };
+            vec![tier_line.to_string()]
+        }
+        SettingsSection::Catalog => match &snapshot.catalog_url {
+            Some(url) => vec![format!("Catalog source: {url}")],
+            None => vec![
+                "No catalog URL is set — the catalog panel shows the honest empty state."
+                    .to_string(),
+            ],
+        },
+        SettingsSection::Presets => match &snapshot.theme {
+            Some(theme) => vec![format!("Active theme: {theme} (persisted)")],
+            None => vec!["Default look — no theme persisted yet.".to_string()],
+        },
+        SettingsSection::AnalyticsPrivacy => {
+            // The live gate, not the boot snapshot: the toggle updates
+            // `state.usage_recording` synchronously, so the section
+            // text says what the gate holds right now.
+            let recording = state.usage_recording;
+            vec![format!(
+                "Usage recording is {}. Session events {}.",
+                if recording { "ON" } else { "OFF" },
+                if recording {
+                    "feed the palette's quick actions"
+                } else {
+                    "are not recorded at all"
+                }
+            )]
+        }
+        SettingsSection::LabEndpoint => {
+            vec![if snapshot.lab_endpoint_configured {
+                "A lab endpoint is configured — the analytics pipelines register behind it."
+                    .to_string()
+            } else {
+                "No lab endpoint is configured — lab capabilities report the honest unavailable state."
+                    .to_string()
+            }]
+        }
+        SettingsSection::Backup => {
+            vec![match state.settings.transfer() {
+                TransferState::Idle => "No export or import attempted this session.".to_string(),
+                TransferState::Exported(path) => format!("Exported to {path}."),
+                TransferState::ExportFailed(reason) => format!("Export failed: {reason}"),
+                TransferState::Imported(summary) => format!("Import applied: {summary}."),
+                TransferState::ImportRejected(reason) => {
+                    format!("Import rejected — nothing applied: {reason}")
+                }
+                TransferState::ImportUnreadable(reason) => {
+                    format!("Import file could not be read: {reason}")
+                }
+            }]
+        }
+    };
+
+    let mut body = column![].spacing(6);
+    for line in lines {
+        body = body.push(
+            text(line)
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        );
+    }
+
+    // The actions that resolve the section's deep link — the same
+    // presses the linking surfaces offer, one bridge each.
+    let mut actions = row![].spacing(8);
+    match section {
+        SettingsSection::TierUpgrade => {
+            actions = actions.push(
+                button(text("Open tier panel").style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::TierPanelToggled)
+                    .padding(8),
+            );
+        }
+        SettingsSection::Catalog => {
+            actions = actions.push(
+                button(text("Open catalog panel").style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::PluginPanelToggled)
+                    .padding(8),
+            );
+        }
+        SettingsSection::Presets => {
+            for name in THEME_NAMES {
+                actions = actions.push(
+                    button(text(name).style(|_| text::Style { color: Some(INK) }))
+                        .on_press(Message::ThemePressed(name.to_string()))
+                        .padding(6),
+                );
+            }
+        }
+        SettingsSection::AnalyticsPrivacy => {
+            let label = if state.usage_recording {
+                "Stop recording usage"
+            } else {
+                "Resume recording usage"
+            };
+            actions = actions.push(
+                button(text(label).style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::UsageRecordingToggled)
+                    .padding(8),
+            );
+        }
+        SettingsSection::LabEndpoint => {
+            // Configuration only — the endpoint is read at assembly;
+            // the docs line is the runbook, there is no live swap.
+        }
+        SettingsSection::Backup => {
+            actions = actions.push(
+                button(text("Export settings…").style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::SettingsExportRequested)
+                    .padding(8),
+            );
+            actions = actions.push(
+                button(text("Import settings…").style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::SettingsImportFilePicked(
+                        // Same synchronous-picker rule as the license
+                        // import: `None` is the user cancelling, and a
+                        // picker failure degrades to the same cancel.
+                        native_dialog::FileDialog::new()
+                            .add_filter("SORYN settings backup", &["json"])
+                            .show_open_single_file()
+                            .unwrap_or(None),
+                    ))
+                    .padding(8),
+            );
+        }
+    }
+    body = body.push(actions);
+
+    surface(body)
+}
+
 fn surface(content: impl Into<Element<'static, Message>>) -> Element<'static, Message> {
     container(content)
         .padding(10)
@@ -1121,4 +2192,148 @@ fn surface(content: impl Into<Element<'static, Message>>) -> Element<'static, Me
 /// The theme is fixed dark; the scene layer carries the light.
 pub fn theme() -> Theme {
     theme::Theme::Dark
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::settings::SettingsSnapshot;
+    use std::sync::Arc;
+
+    /// A minimal backend over an empty registry — the state-dump tests
+    /// drive pure shell transitions, no capability invocation, no
+    /// network, no settings file I/O.
+    fn shell() -> ShellState {
+        let registry = Arc::new(soryn_core::CapabilityRegistry::new());
+        let backend = crate::backend::core_bridge::CoreBackend::new(
+            registry,
+            Arc::new(soryn_core::FallbackPlanner),
+            Principal::new("test.shell"),
+        );
+        ShellState::new(Arc::new(backend), Principal::new("test.shell"))
+    }
+
+    /// One update step, discarding the returned task — the state-dump
+    /// tests drive shell transitions, not side effects.
+    fn step(state: &mut ShellState, message: Message) {
+        let _ = update(state, message);
+    }
+
+    /// D9.1 acceptance: every deep-link target resolves — the view
+    /// opens on the requested section for every section in the index.
+    #[test]
+    fn every_deep_link_target_resolves() {
+        for section in SettingsSection::ALL {
+            let mut state = shell();
+            let task = update(&mut state, Message::SettingsDeepLink(section));
+            // A deep link opens a snapshot refresh (the task is that
+            // refresh); the view is open and on the requested section.
+            let _ = task;
+            assert!(
+                state.settings.is_open(),
+                "{section:?} did not open the view"
+            );
+            assert_eq!(
+                state.settings.active_section(),
+                section,
+                "deep link landed on the wrong section"
+            );
+            // The other overlays stayed closed — one overlay at a time.
+            assert!(!state.tier_panel_open);
+            assert!(!state.plugin_panel_open);
+        }
+    }
+
+    /// The snapshot landing populates the view and syncs the
+    /// recording gate (the file/env-resolved value, not a guess).
+    #[test]
+    fn snapshot_load_populates_sections_and_recording_gate() {
+        let mut state = shell();
+        assert!(state.settings.snapshot().is_none());
+        step(
+            &mut state,
+            Message::SettingsSnapshotLoaded(Ok(SettingsSnapshot {
+                theme: Some("calm".to_string()),
+                checkout_configured: true,
+                catalog_url: Some("https://catalog.example.test/catalog.json".to_string()),
+                usage_recording: false,
+                lab_endpoint_configured: false,
+            })),
+        );
+        let snapshot = state.settings.snapshot().expect("snapshot loaded");
+        assert_eq!(snapshot.theme.as_deref(), Some("calm"));
+        assert!(snapshot.checkout_configured);
+        // The gate synced with the snapshot — recording is off.
+        assert!(!state.usage_recording);
+    }
+
+    /// The analytics-privacy stop: pressing it flips the gate
+    /// immediately and persists (the persist task is spawned); a
+    /// failed save reverts the flip.
+    #[test]
+    fn usage_recording_stop_flips_then_reverts_on_failure() {
+        let mut state = shell();
+        assert!(state.usage_recording);
+        step(&mut state, Message::UsageRecordingToggled);
+        assert!(!state.usage_recording, "the stop is optimistic-persisted");
+        // The failed save reverts — the gate shows what the store
+        // holds, not what a failed write claimed.
+        step(
+            &mut state,
+            Message::UsageRecordingSet(Err(BackendError::Unavailable {
+                reason: "disk full".to_string(),
+            })),
+        );
+        assert!(state.usage_recording, "a failed save must revert the flip");
+    }
+
+    /// With recording stopped, completed invocations record nothing —
+    /// the session usage log stays empty (the quick actions' honest
+    /// empty state).
+    #[test]
+    fn stopped_recording_records_no_usage_events() {
+        let mut state = shell();
+        state.usage_recording = false;
+        step(
+            &mut state,
+            Message::SearchDone(Ok(SearchResponse {
+                query: "q".to_string(),
+                hits: Vec::new(),
+                date_unknown_skipped: 0,
+            })),
+        );
+        assert!(state.usage.is_empty(), "no events while recording is off");
+        // And on: the same result records.
+        state.usage_recording = true;
+        step(
+            &mut state,
+            Message::SearchDone(Ok(SearchResponse {
+                query: "q".to_string(),
+                hits: Vec::new(),
+                date_unknown_skipped: 0,
+            })),
+        );
+        assert_eq!(state.usage.len(), 1);
+    }
+
+    /// A rejected import renders the typed reason and nothing else
+    /// changed — the transfer state is the record, no partial apply.
+    #[test]
+    fn import_rejection_renders_typed_and_applies_nothing() {
+        let mut state = shell();
+        step(
+            &mut state,
+            Message::SettingsImportDone(Err(BackendError::CapabilityFailed {
+                capability: "settings.import".to_string(),
+                message: "settings export failed signature verification — the file was modified or corrupted"
+                    .to_string(),
+            })),
+        );
+        match state.settings.transfer() {
+            TransferState::ImportRejected(reason) => {
+                assert!(reason.contains("signature verification"));
+            }
+            other => panic!("expected ImportRejected, got {other:?}"),
+        }
+    }
 }
