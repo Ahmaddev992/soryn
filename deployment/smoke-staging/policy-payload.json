@@ -1,0 +1,7 @@
+{
+  "policy_id": "smoke-baseline",
+  "issued_at": 1767139200,
+  "rules": [
+    { "capability": "net.*" }
+  ]
+}

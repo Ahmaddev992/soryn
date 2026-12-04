@@ -54,6 +54,19 @@ jobs:
           cargo clippy -p soryn-ai --features download -- -D warnings
           cargo test -p soryn-ai --features download
 
+      # D8.4: the unattended provisioning script signs the smoke fixtures'
+      # license and policy into a clean install dir and preflights the
+      # result — the CI half of the silent-install acceptance. The
+      # clean-Windows-machine run itself is the owner/VM record, never
+      # claimed here. The real soryn-ui binary from the workspace build
+      # is installed over the staging stub, so the preflighted layout is
+      # the app's actual shape.
+      - name: Deployment provisioning smoke (D8.4)
+        run: |
+          cargo build -q -p soryn-core --bin soryn-provision
+          SORYN_APP_BINARY=target/debug/soryn-ui ./deployment/provision-install.sh \
+            /tmp/soryn-provision-smoke deployment/smoke-staging
+
   measurement:
     name: stage-5 measurement benches
     runs-on: ubuntu-latest

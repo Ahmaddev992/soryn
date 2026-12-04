@@ -31,3 +31,9 @@ open = "5"
 
 [dev-dependencies]
 tokio.workspace = true
+
+# D8.4: the deployment provisioning tool. Separate binary, never
+# distributed in the release ZIP — the shipped app never signs.
+[[bin]]
+name = "soryn-provision"
+path = "src/bin/soryn-provision.rs"
