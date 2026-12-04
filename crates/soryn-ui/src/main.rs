@@ -25,8 +25,23 @@ fn main() -> ExitCode {
 }
 
 fn gui_main() -> iced::Result {
+    let search_service = Arc::new(soryn_ai::SearchService::new());
+    // Dogfood seed (off by default): `SORYN_DEMO_CORPUS=1` seeds the same
+    // scripted documents the headless session uses, so the search pane
+    // can be exercised in a live shell before folder indexing ships.
+    // No effect on normal launches and CI — the index stays empty.
+    if std::env::var("SORYN_DEMO_CORPUS").as_deref() == Ok("1") {
+        search_service.add_document(
+            "~/scans/invoice-0012.pdf",
+            "Invoice 0012 from Acme Corp, total due 1500, due March 3",
+        );
+        search_service.add_document(
+            "~/scans/invoice-0013.pdf",
+            "Invoice 0013 from Globex, total due 900, due April 11",
+        );
+    }
     let backend = CoreBackend::new(
-        core_bridge::stage1_registry(Arc::new(soryn_ai::SearchService::new())),
+        core_bridge::stage1_registry(search_service),
         Arc::new(soryn_core::FallbackPlanner),
         Principal::new("soryn.shell"),
     );
