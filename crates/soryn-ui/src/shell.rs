@@ -14,13 +14,15 @@ use iced::{
 
 use crate::backend::{
     parse_usage_timings, BackendError, ChatResponse, PaletteCapabilityState, PermissionState,
-    PluginCatalogSnapshot, PluginInstallOutcome, SearchResponse, ShellBackend, TierStateSnapshot,
+    PlanPreviewSnapshot, PluginCatalogSnapshot, PluginInstallOutcome, SearchResponse, ShellBackend,
+    TierStateSnapshot,
 };
 use crate::view::catalog::{CatalogPanel, InstallState};
 use crate::view::chat::ChatSession;
 use crate::view::palette::{
     recent_line, slowest_line, CommandPalette, PaletteAction, PaletteEntry, PaletteOutcome,
 };
+use crate::view::plan_preview::{permission_label, PlanPreview};
 use crate::view::plan_strip::{PlanStrip, StripStatus};
 use crate::view::search::{
     group_hits, preview_line, reason_line, FilterField, SearchState, SearchStatus,
@@ -48,6 +50,10 @@ pub struct ShellState {
     search: SearchState,
     palette: CommandPalette,
     strip: Option<PlanStrip>,
+    /// The pending plan awaiting approval (D1.2): `Some` while the
+    /// preview overlay is open — nothing executes until the user
+    /// approves; a rejection disposes the whole struct.
+    plan_preview: Option<PlanPreview>,
     /// The capability catalog as loaded — the tier panel's included-lists
     /// derive from its `required_tier` metadata (D6.4), never hardcoded.
     catalog: Vec<CapabilityMetadata>,
@@ -99,6 +105,7 @@ impl ShellState {
             search: SearchState::new(),
             palette: CommandPalette::new(),
             strip: None,
+            plan_preview: None,
             catalog: Vec::new(),
             tier: None,
             tier_panel_open: false,
@@ -171,11 +178,6 @@ pub enum Message {
     /// D6.1: the palette snapshot landed — every capability with its
     /// typed permission state.
     PaletteStateLoaded(Vec<PaletteCapabilityState>),
-    /// D6.1: a palette-invoked capability's outcome landed.
-    PaletteInvokeDone {
-        name: String,
-        result: Result<Value, BackendError>,
-    },
     /// D6.2: a quick action was pressed (lab-timing analytics).
     QuickActionPressed(QuickActionKind),
     /// D6.2: the quick action's `lab.usage_timings` outcome landed.
@@ -204,6 +206,19 @@ pub enum Message {
     IntentInput(String),
     IntentSubmit,
     IntentDone(Result<ExecutionReport, BackendError>),
+    /// D1.2: the intent's plan preview landed — the shell opens the
+    /// approve / reorder / reject overlay, or reports the typed
+    /// planning failure in the strip.
+    IntentPreviewed(Result<PlanPreviewSnapshot, BackendError>),
+    /// D1.2: the previewed plan was approved — run it through the
+    /// executor, in the order the user left it.
+    PlanApproved,
+    /// D1.2: the previewed plan was rejected — dispose it cleanly,
+    /// nothing executed, no residue.
+    PlanRejected,
+    /// D1.2: move the selected step (Alt+↑/↓) — reorder the pending
+    /// plan before approval.
+    PlanStepMove(isize),
     CatalogLoaded(Vec<CapabilityMetadata>),
     CatalogFailed(String),
     /// D6.4: toggle the tier panel (badge press or palette entry).
@@ -288,6 +303,10 @@ pub enum QuickActionKind {
 pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
     match message {
         Message::TogglePalette => {
+            // The preview is the topmost overlay: Ctrl+K disposes it —
+            // redirecting to the palette rejects the pending plan, it
+            // never leaves it pending behind another overlay.
+            state.plan_preview = None;
             if state.palette.is_open() {
                 state.palette.close();
                 Task::none()
@@ -298,8 +317,11 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
         }
         Message::Noop => Task::none(),
         Message::CloseOverlay => {
-            // One key, one exit: the topmost overlay closes first.
-            if state.palette.is_open() {
+            // One key, one exit: the topmost overlay closes first. On
+            // the preview, Escape is a rejection — nothing executed.
+            if state.plan_preview.is_some() {
+                state.plan_preview = None;
+            } else if state.palette.is_open() {
                 state.palette.close();
             } else if state.tier_panel_open {
                 state.tier_panel_open = false;
@@ -319,12 +341,26 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::PaletteMove(delta) => {
-            if state.palette.is_open() {
+            if let Some(preview) = state.plan_preview.as_mut() {
+                // The preview owns the arrows while it is open: move
+                // the step cursor.
+                preview.move_selection(delta);
+            } else if state.palette.is_open() {
                 state.palette.move_selection(delta);
             }
             Task::none()
         }
+        Message::PlanStepMove(delta) => {
+            if let Some(preview) = state.plan_preview.as_mut() {
+                preview.move_step(delta);
+            }
+            Task::none()
+        }
         Message::PaletteChoose => {
+            // The preview owns Enter while it is open: approve the plan.
+            if state.plan_preview.is_some() {
+                return update(state, Message::PlanApproved);
+            }
             if !state.palette.is_open() {
                 return Task::none();
             }
@@ -341,11 +377,21 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                     state.chat.draft_changed(format!("Use {id} to answer: "));
                     Task::none()
                 }
-                // D6.1: every other capability invokes right here, through
-                // the same permission bridge the panes use — policy, scope,
-                // tier, handler. The palette stays open to render the typed
-                // outcome; a denial is never a silent close.
-                Some(PaletteAction::Invoke(name)) => invoke_capability(state, name),
+                // D1.2: every other capability plans first — the shell
+                // previews the step (capability, description, permission
+                // requirements) and nothing executes until approval. The
+                // gate still runs per step at execution; the preview only
+                // predicts it, computed in the same registry gate order
+                // the palette rows show.
+                Some(PaletteAction::Invoke(name)) => {
+                    state.palette.close();
+                    let backend = Arc::clone(&state.backend);
+                    let principal = state.principal.clone();
+                    Task::perform(
+                        backend.preview_intent(format!("run {name}"), json!({}), principal),
+                        Message::IntentPreviewed,
+                    )
+                }
                 None => Task::none(),
             }
         }
@@ -353,27 +399,6 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             state
                 .palette
                 .set_entries(entries.into_iter().map(PaletteEntry::from).collect());
-            Task::none()
-        }
-        Message::PaletteInvokeDone { name, result } => {
-            match &result {
-                Ok(output) => {
-                    // The analytics-privacy stop (D9.1): the gate reads
-                    // the resolved setting, not the file — a stop is
-                    // honored from the next event on.
-                    if state.usage_recording {
-                        state.usage.record(&name, now_ms());
-                    }
-                    state
-                        .palette
-                        .invocation_finished(palette_outcome(&name, Ok(output)));
-                }
-                Err(error) => {
-                    state
-                        .palette
-                        .invocation_finished(palette_outcome(&name, Err(error)));
-                }
-            }
             Task::none()
         }
         Message::QuickActionPressed(kind) => {
@@ -520,14 +545,66 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                 return Task::none();
             }
             state.intent_draft = String::new();
+            // D1.2: an intent plans first and previews — nothing runs
+            // until the plan is approved.
             let backend = Arc::clone(&state.backend);
             let principal = state.principal.clone();
-            Task::perform(backend.submit_intent(text, principal), Message::IntentDone)
+            Task::perform(
+                backend.preview_intent(text, Value::Null, principal),
+                Message::IntentPreviewed,
+            )
+        }
+        Message::IntentPreviewed(result) => {
+            match result {
+                Ok(snapshot) => {
+                    // The plan renders before anything executes.
+                    state.plan_preview = Some(PlanPreview::from_snapshot(snapshot));
+                }
+                Err(error) => {
+                    // An unplannable intent never opens a preview: the
+                    // strip shows why, nothing guessed, nothing run.
+                    state.plan_preview = None;
+                    state.strip = Some(PlanStrip {
+                        steps: Vec::new(),
+                        status: StripStatus::Interrupted(error.to_string()),
+                    });
+                }
+            }
+            Task::none()
+        }
+        Message::PlanApproved => {
+            // Approval is the executor's job: the previewed steps, in
+            // the order the user left them, through the full registry
+            // gate per step. The preview closes now; the strip reports.
+            if let Some(preview) = state.plan_preview.take() {
+                let steps = preview.approved_plan().steps;
+                let backend = Arc::clone(&state.backend);
+                let principal = state.principal.clone();
+                Task::perform(backend.execute_plan(steps, principal), Message::IntentDone)
+            } else {
+                Task::none()
+            }
+        }
+        Message::PlanRejected => {
+            // A rejection disposes the plan cleanly: no execution, no
+            // residue — the state dump is exactly what it was before.
+            state.plan_preview = None;
+            Task::none()
         }
         Message::IntentDone(result) => {
             match result {
                 Ok(report) => {
                     state.strip = Some(PlanStrip::from_report(&report));
+                    // D1.2: an approved plan's executed capabilities are
+                    // usage like any other — the quick actions read the
+                    // session log, so the record follows the run.
+                    if state.usage_recording {
+                        for record in &report.trace {
+                            if matches!(record.outcome, soryn_core::StepOutcome::Executed { .. }) {
+                                state.usage.record(&record.capability, now_ms());
+                            }
+                        }
+                    }
                 }
                 Err(error) => {
                     // An unplannable intent is honest empty output: the
@@ -924,57 +1001,6 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
     }
 }
 
-/// D6.1: fire one capability invocation through the backend's
-/// permission bridge — the registry's gate order (policy, scope,
-/// tier, handler) decides, never the palette. The palette records
-/// the in-flight state so a second Enter is inert until the typed
-/// outcome lands.
-fn invoke_capability(state: &mut ShellState, name: String) -> Task<Message> {
-    state.palette.invocation_started(&name);
-    let backend = Arc::clone(&state.backend);
-    Task::perform(
-        backend.invoke_capability(name.clone(), json!({})),
-        move |result| Message::PaletteInvokeDone {
-            name: name.clone(),
-            result,
-        },
-    )
-}
-
-/// D6.1: the pure mapping from an invocation result to the palette's
-/// typed outcome. A denial renders the backend error's own text —
-/// the missing scope, the required tier, or the policy rule —
-/// verbatim, so the palette says exactly what the gate said.
-fn palette_outcome(name: &str, result: Result<&Value, &BackendError>) -> PaletteOutcome {
-    match result {
-        Ok(output) => PaletteOutcome::Invoked {
-            capability: name.to_string(),
-            summary: summarize_output(output),
-        },
-        Err(error) => PaletteOutcome::Denied {
-            capability: name.to_string(),
-            detail: error.to_string(),
-        },
-    }
-}
-
-/// One honest line about what a completed invocation returned —
-/// counts only, never invented content.
-fn summarize_output(value: &Value) -> String {
-    match value {
-        Value::Array(items) => format!("completed · {} item(s) returned", items.len()),
-        Value::Object(fields) => {
-            if let Some(hits) = fields.get("hits").and_then(Value::as_array) {
-                format!("completed · {} hit(s)", hits.len())
-            } else {
-                format!("completed · {} field(s) returned", fields.len())
-            }
-        }
-        Value::Null => "completed · empty output".to_string(),
-        _ => "completed".to_string(),
-    }
-}
-
 fn submit_search(state: &mut ShellState) -> Task<Message> {
     if state.search.submit().is_some() {
         // The request carries the query plus the current scoped filters
@@ -989,12 +1015,20 @@ fn submit_search(state: &mut ShellState) -> Task<Message> {
 
 /// Ctrl+K toggles the palette (opening it focuses the command input),
 /// Enter executes the selection, arrows move it, Escape closes the
-/// palette or the tier panel (whichever is open). Everything else
-/// passes through to focused widgets.
+/// topmost overlay — the plan preview first (a rejection), then the
+/// palette or panels. With the preview open, Alt+↑/↓ reorder the
+/// selected step. Everything else passes through to focused widgets.
 pub fn keyboard_subscription() -> Subscription<Message> {
     keyboard::on_key_press(|key, modifiers| {
         if let keyboard::Key::Named(named) = &key {
             return match named {
+                // D1.2: Alt+arrows reorder the previewed plan's steps;
+                // plain arrows move the cursor. The update loop routes
+                // by what is open, so these double as palette keys.
+                keyboard::key::Named::ArrowUp if modifiers.alt() => Some(Message::PlanStepMove(-1)),
+                keyboard::key::Named::ArrowDown if modifiers.alt() => {
+                    Some(Message::PlanStepMove(1))
+                }
                 keyboard::key::Named::ArrowUp => Some(Message::PaletteMove(-1)),
                 keyboard::key::Named::ArrowDown => Some(Message::PaletteMove(1)),
                 keyboard::key::Named::Enter => Some(Message::PaletteChoose),
@@ -1033,7 +1067,12 @@ pub fn view(state: &ShellState) -> Element<'_, Message> {
     })
     .into();
 
-    if state.palette.is_open() {
+    if state.plan_preview.is_some() {
+        // The plan preview is the topmost overlay: nothing executes
+        // behind it, and it owns the keyboard.
+        let overlay: Element<Message> = plan_preview_overlay(state);
+        stack![base, overlay].into()
+    } else if state.palette.is_open() {
         let overlay: Element<Message> = palette_overlay(state);
         stack![base, overlay].into()
     } else if state.tier_panel_open {
@@ -1586,6 +1625,89 @@ fn palette_overlay(state: &ShellState) -> Element<'_, Message> {
                 },
                 ..container::Style::default()
             }),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// The plan preview overlay (D1.2): the plan's steps — capability,
+/// description, permission requirements — rendered before anything
+/// executes. Keyboard-first: ↑/↓ move the cursor, Alt+↑/↓ reorder the
+/// selected step, Enter approves, Escape rejects. Buttons carry the
+/// same two decisions for pointer users; the keyboard never needs them.
+fn plan_preview_overlay(state: &ShellState) -> Element<'_, Message> {
+    let Some(preview) = &state.plan_preview else {
+        return column![].into();
+    };
+    let selected = preview.selected_index();
+
+    let mut rows = column![].spacing(2);
+    for (index, step) in preview.steps().iter().enumerate() {
+        let marker = if index == selected { "▸" } else { " " };
+        let mut header = row![text(format!("{marker} {}", step.capability))
+            .style(|_| text::Style { color: Some(INK) })]
+        .spacing(8);
+        // The typed permission state inline — same wording, same gate
+        // order as the palette rows; a policy denial reads as an error.
+        if let Some(line) = permission_label(&step.permission) {
+            let denied = matches!(step.permission, PermissionState::DeniedByPolicy { .. });
+            header = header.push(text(line).size(11).style(move |_| text::Style {
+                color: Some(if denied { ERROR } else { MUTED }),
+            }));
+        }
+        rows = rows.push(
+            column![
+                header,
+                text(step.description.clone())
+                    .size(11)
+                    .style(|_| text::Style { color: Some(MUTED) })
+            ]
+            .spacing(2),
+        );
+    }
+
+    container(
+        container(
+            column![
+                text(format!(
+                    "Plan · {} step(s) · nothing runs until you approve",
+                    preview.steps().len()
+                ))
+                .size(14)
+                .style(|_| text::Style { color: Some(INK) }),
+                scrollable(rows).height(Length::Fixed(280.0)),
+                row![
+                    button(text("Approve (Enter)"))
+                        .on_press(Message::PlanApproved)
+                        .padding(6),
+                    button(text("Reject (Esc)"))
+                        .on_press(Message::PlanRejected)
+                        .padding(6),
+                ]
+                .spacing(8),
+                text("↑/↓ select · Alt+↑/↓ move step · Enter approve · Escape reject")
+                    .size(11)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+            ]
+            .spacing(8),
+        )
+        .padding(12)
+        .max_width(480)
+        .style(|_| container::Style {
+            background: Some(Background::Color(SURFACE_RAISED)),
+            border: Border {
+                radius: 10.0.into(),
+                width: 1.0,
+                color: ACCENT,
+            },
+            ..container::Style::default()
+        }),
     )
     .width(Length::Fill)
     .height(Length::Fill)
@@ -2335,5 +2457,159 @@ mod tests {
             }
             other => panic!("expected ImportRejected, got {other:?}"),
         }
+    }
+    // D1.2 fixtures ------------------------------------------------------
+
+    use crate::backend::PlanPreviewStep;
+    use soryn_core::{ExecutionRecord, Plan, PlanStep, RunStatus, StepOutcome};
+
+    /// A two-step preview snapshot: the second capability behind an
+    /// ungranted scope, so the permission-requirements row is exercised.
+    fn preview_snapshot() -> PlanPreviewSnapshot {
+        PlanPreviewSnapshot {
+            steps: vec![
+                PlanPreviewStep {
+                    capability: "a.first".to_string(),
+                    description: "the first step".to_string(),
+                    input: serde_json::json!({"which": "a"}),
+                    permission: PermissionState::Allowed,
+                },
+                PlanPreviewStep {
+                    capability: "b.second".to_string(),
+                    description: "the second step".to_string(),
+                    input: serde_json::json!({"which": "b"}),
+                    permission: PermissionState::NeedsApproval {
+                        scope: "fs.read".to_string(),
+                    },
+                },
+            ],
+        }
+    }
+
+    /// A completed two-step report matching the fixture's capabilities,
+    /// for the strip side of the approval flow.
+    fn report_fixture() -> ExecutionReport {
+        ExecutionReport {
+            plan: Plan {
+                steps: vec![
+                    PlanStep {
+                        capability: "a.first".to_string(),
+                        input: serde_json::json!({"which": "a"}),
+                    },
+                    PlanStep {
+                        capability: "b.second".to_string(),
+                        input: serde_json::json!({"which": "b"}),
+                    },
+                ],
+            },
+            status: RunStatus::Completed,
+            trace: vec![
+                ExecutionRecord {
+                    step: 0,
+                    capability: "a.first".to_string(),
+                    outcome: StepOutcome::Executed {
+                        output: serde_json::json!({"ok": true}),
+                    },
+                    duration_ms: 2,
+                },
+                ExecutionRecord {
+                    step: 1,
+                    capability: "b.second".to_string(),
+                    outcome: StepOutcome::Executed {
+                        output: serde_json::json!({"ok": true}),
+                    },
+                    duration_ms: 3,
+                },
+            ],
+        }
+    }
+
+    /// D1.2 acceptance: the preview renders for a planned intent, and a
+    /// rejection disposes cleanly — the state dump afterwards is exactly
+    /// what it was before the preview existed: no pending plan, no
+    /// strip, nothing executed.
+    #[test]
+    fn plan_preview_renders_and_rejection_disposes_cleanly() {
+        let mut state = shell();
+        step(&mut state, Message::IntentPreviewed(Ok(preview_snapshot())));
+        let preview = state.plan_preview.as_ref().expect("preview opened");
+        assert_eq!(preview.steps().len(), 2);
+        assert_eq!(
+            preview.steps()[1].permission,
+            PermissionState::NeedsApproval {
+                scope: "fs.read".to_string()
+            }
+        );
+        // Escape (CloseOverlay) is a rejection: dispose, run nothing.
+        step(&mut state, Message::CloseOverlay);
+        assert!(state.plan_preview.is_none(), "rejection disposes the plan");
+        assert!(state.strip.is_none(), "a rejection runs no strip");
+    }
+
+    /// D1.2 acceptance: approval closes the preview and the report lands
+    /// in the existing strip path — approve runs the plan.
+    #[test]
+    fn approved_plan_closes_the_preview_and_lands_in_the_strip() {
+        let mut state = shell();
+        step(&mut state, Message::IntentPreviewed(Ok(preview_snapshot())));
+        // Approval spawns the execution task; the state dump records the
+        // transition, the task is discarded (no capability runs here —
+        // the executor's contract is tested in core).
+        let task = update(&mut state, Message::PlanApproved);
+        let _ = task;
+        assert!(state.plan_preview.is_none(), "approval closes the preview");
+        step(&mut state, Message::IntentDone(Ok(report_fixture())));
+        let strip = state.strip.as_ref().expect("strip rendered");
+        assert_eq!(strip.status, StripStatus::Completed);
+        assert_eq!(strip.steps.len(), 2);
+        // Executed capabilities are usage like any other invocation.
+        assert_eq!(state.usage.len(), 2);
+    }
+
+    /// D1.2 acceptance: reordering keys move the pending plan's steps
+    /// within bounds — honored order changes, out-of-bounds are inert.
+    #[test]
+    fn reorder_keys_move_steps_within_bounds() {
+        let mut state = shell();
+        step(&mut state, Message::IntentPreviewed(Ok(preview_snapshot())));
+        step(&mut state, Message::PlanStepMove(1));
+        let order: Vec<_> = state
+            .plan_preview
+            .as_ref()
+            .unwrap()
+            .steps()
+            .iter()
+            .map(|s| s.capability.as_str())
+            .collect();
+        assert_eq!(order, vec!["b.second", "a.first"]);
+        // The cursor followed the moved step to row 1. Moving up swaps
+        // it back (the cursor follows again, landing on row 0); a
+        // further move up is out of bounds — inert, never a panic.
+        step(&mut state, Message::PlanStepMove(-1));
+        step(&mut state, Message::PlanStepMove(-1));
+        let order: Vec<_> = state
+            .plan_preview
+            .as_ref()
+            .unwrap()
+            .steps()
+            .iter()
+            .map(|s| s.capability.as_str())
+            .collect();
+        assert_eq!(order, vec!["a.first", "b.second"]);
+        assert_eq!(state.plan_preview.as_ref().unwrap().selected_index(), 0);
+    }
+
+    /// A failed preview never opens the overlay — the typed planning
+    /// error lands in the strip, nothing guessed.
+    #[test]
+    fn failed_preview_opens_nothing_and_reports_typed() {
+        let mut state = shell();
+        step(
+            &mut state,
+            Message::IntentPreviewed(Err(BackendError::UnknownIntent)),
+        );
+        assert!(state.plan_preview.is_none());
+        let strip = state.strip.as_ref().expect("typed failure rendered");
+        assert!(matches!(strip.status, StripStatus::Interrupted(_)));
     }
 }

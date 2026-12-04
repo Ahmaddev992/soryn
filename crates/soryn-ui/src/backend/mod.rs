@@ -80,6 +80,30 @@ pub struct PaletteCapabilityState {
     pub state: PermissionState,
 }
 
+/// One row of a plan preview (D1.2): what the planned step will invoke,
+/// what it is, and the typed permission state the registry's gate will
+/// enforce for it — the preview predicts the gate, it never bypasses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanPreviewStep {
+    /// Registry capability name, e.g. `search.query`.
+    pub capability: String,
+    /// One-line description from the capability card.
+    pub description: String,
+    /// The input the planned step will hand the capability.
+    pub input: Value,
+    /// Typed permission state (D6.1 gate order), as of the preview call.
+    pub permission: PermissionState,
+}
+
+/// The plan a preview Intent produced (D1.2): steps in planned order,
+/// each with its capability card and permission requirements. Pure data —
+/// approval hands the steps back to [`ShellBackend::execute_plan`] in the
+/// order the user left them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanPreviewSnapshot {
+    pub steps: Vec<PlanPreviewStep>,
+}
+
 /// One per-kind row of a `lab.usage_timings` response (stage-2
 /// pipeline), view-ready. The pipeline's own order is slowest median
 /// cadence first — the "slowest capability" ranking; "top by recent
@@ -178,6 +202,8 @@ pub struct ChatResponse {
 pub enum BackendError {
     #[error("intent could not be parsed into a plan")]
     UnknownIntent,
+    #[error("invalid plan: {message}")]
+    InvalidPlan { message: String },
     #[error("permission denied: missing scope '{missing_scope}'")]
     PermissionDenied { missing_scope: String },
     #[error("tier denied: this capability requires the '{required_tier}' tier")]
@@ -283,6 +309,31 @@ pub trait ShellBackend: Send + Sync {
     fn submit_intent(
         &self,
         text: String,
+        principal: soryn_core::Principal,
+    ) -> BackendFuture<soryn_core::ExecutionReport>;
+
+    /// Plan an intent and validate it WITHOUT executing anything (D1.2)
+    /// — the preview the shell shows before approval. Every step arrives
+    /// with its capability card and typed permission state, computed in
+    /// the registry's own gate order so the preview predicts the gate.
+    /// `payload` is the intent's structured context (paths, options, …);
+    /// a planned step carries it as the step input.
+    fn preview_intent(
+        &self,
+        text: String,
+        payload: Value,
+        principal: soryn_core::Principal,
+    ) -> BackendFuture<PlanPreviewSnapshot>;
+
+    /// Execute the approved plan (D1.2) — the previewed steps, in the
+    /// order the user left them. The executor validates the plan against
+    /// the catalog first: a reordered or edited plan naming an
+    /// unregistered capability is rejected typed and nothing runs. Each
+    /// step still passes the full registry gate (policy, scope, tier) —
+    /// approval is not a bypass.
+    fn execute_plan(
+        &self,
+        steps: Vec<soryn_core::PlanStep>,
         principal: soryn_core::Principal,
     ) -> BackendFuture<soryn_core::ExecutionReport>;
 
