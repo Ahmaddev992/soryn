@@ -1,2 +1,7 @@
 # Rust build output
 /target
+
+# Marketplace review-store run output (regenerable via
+# marketplace/assemble-catalog.sh; the signed catalog draft under
+# marketplace/catalog-draft/ is the committed artifact of record)
+/marketplace-review/

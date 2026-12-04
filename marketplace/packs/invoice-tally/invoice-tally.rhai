@@ -13,15 +13,15 @@
 // EDIT: the file to tally. The manifest grants /scans by default; a
 // different folder means editing the grant in plugin.toml too, and the
 // facade re-checks the path against it on every read.
-let INVOICE_PATH = "/scans/invoices.txt"
+let INVOICE_PATH = "/scans/invoices.txt";
 
-let content = app.v1.fs.read(INVOICE_PATH)
+let content = app.v1.fs.read(INVOICE_PATH);
 
 // The format is the one the e2e fixture uses: one "Invoice NNNN"
 // header per invoice. Split on the header word; the count is the
 // splits minus the leading fragment.
-let parts = content.text.split("Invoice")
-let count = parts.len() - 1
+let parts = content.text.split("Invoice");
+let count = parts.len() - 1;
 
 #{
     path: content.path,
