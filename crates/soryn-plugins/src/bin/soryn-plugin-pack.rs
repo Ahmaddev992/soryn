@@ -56,8 +56,158 @@ fn run(args: &[String]) -> Result<String, soryn_plugins::PluginError> {
                 manifest.capabilities.requested_scopes().len(),
             ))
         }
+        // --- D7.3 review pipeline (owner-run, local-only) ---
+        Some("submit") => {
+            let [input, store_dir] = two_args(args)?;
+            let bytes = std::fs::read(input).map_err(|err| {
+                soryn_plugins::PluginError::Package(format!("failed to read {input}: {err}"))
+            })?;
+            let store = soryn_plugins::SubmissionStore::open(std::path::Path::new(store_dir));
+            let (id, report) = store.submit(&bytes)?;
+            Ok(render_report(&id, &report))
+        }
+        Some("report") => {
+            let [id, store_dir] = two_args(args)?;
+            let store = soryn_plugins::SubmissionStore::open(std::path::Path::new(store_dir));
+            let report = store.report_for(id)?;
+            Ok(render_report(id, &report))
+        }
+        Some("approve") => {
+            // approve <submission-id> <store-dir> <key-file> <publisher-id> [--first-party]
+            let [id, store_dir, key_file, publisher_id] = four_args(args)?;
+            let allow_first_party = std::env::args().any(|arg| arg == "--first-party");
+            let store = soryn_plugins::SubmissionStore::open(std::path::Path::new(store_dir));
+            let key = soryn_plugins::load_signing_key(std::path::Path::new(key_file))?;
+            let approval = store.approve(id, &key, publisher_id, allow_first_party)?;
+            Ok(format!(
+                "approved {id}: signed package {} sidecar {} (publisher '{publisher_id}')",
+                approval.signed_package_path.display(),
+                approval.signature_path.display(),
+            ))
+        }
+        Some("reject") => {
+            // reject <submission-id> <store-dir> <reason...>
+            let (id, store_dir) = (args[2].as_str(), args[3].as_str());
+            let reason = args.get(4..).unwrap_or(&[]).join(" ");
+            if reason.trim().is_empty() {
+                return Err(soryn_plugins::PluginError::ReviewFlow(
+                    "reject requires a reason: reject <id> <store-dir> <reason...>".into(),
+                ));
+            }
+            let store = soryn_plugins::SubmissionStore::open(std::path::Path::new(store_dir));
+            store.reject(id, &reason)?;
+            Ok(format!("rejected {id}: {reason}"))
+        }
+        Some("ledger") => {
+            let [store_dir] = one_arg(args)?;
+            let store = soryn_plugins::SubmissionStore::open(std::path::Path::new(store_dir));
+            let mut out = String::new();
+            for record in store.ledger()? {
+                out.push_str(&render_ledger_record(&record));
+            }
+            if out.is_empty() {
+                out.push_str("(empty ledger)\n");
+            }
+            Ok(out)
+        }
         _ => Err(soryn_plugins::PluginError::Package(
-            "usage: soryn-plugin-pack <pack|unpack> <args>".into(),
+            "usage: soryn-plugin-pack <pack|unpack|submit|report|approve|reject|ledger> <args>"
+                .into(),
+        )),
+    }
+}
+
+/// One line per ledger record, human-readable, same order as stored.
+fn render_ledger_record(record: &soryn_plugins::LedgerRecord) -> String {
+    match &record.action {
+        soryn_plugins::LedgerAction::Submitted {
+            submission_id,
+            plugin_name,
+            plugin_version,
+            verdict,
+        } => format!(
+            "{ts} submitted {submission_id} {plugin_name} v{plugin_version} [{verdict}]\n",
+            ts = record.recorded_at_unix,
+        ),
+        soryn_plugins::LedgerAction::Approved {
+            submission_id,
+            publisher_id,
+            first_party_publisher,
+            signed_package,
+            ..
+        } => format!(
+            "{ts} approved  {submission_id} publisher '{publisher_id}'{} -> {signed_package}\n",
+            if *first_party_publisher {
+                " (first-party gate exercised)"
+            } else {
+                ""
+            },
+            ts = record.recorded_at_unix,
+        ),
+        soryn_plugins::LedgerAction::Rejected {
+            submission_id,
+            reason,
+        } => format!(
+            "{ts} rejected  {submission_id}: {reason}\n",
+            ts = record.recorded_at_unix,
+        ),
+    }
+}
+
+/// The automated report as the reviewer reads it before deciding.
+fn render_report(id: &str, report: &soryn_plugins::review::ReviewReport) -> String {
+    let mut out = format!("submission {id}\n");
+    for check in &report.checks {
+        match &check.outcome {
+            soryn_plugins::review::CheckOutcome::Passed => {
+                out.push_str(&format!("  pass     {}\n", check.name))
+            }
+            soryn_plugins::review::CheckOutcome::Failed(rejection) => {
+                out.push_str(&format!("  FAIL     {}: {rejection}\n", check.name))
+            }
+            soryn_plugins::review::CheckOutcome::Advisory(rejection) => {
+                out.push_str(&format!("  advisory {}: {rejection}\n", check.name))
+            }
+        }
+    }
+    if report.is_clean() {
+        out.push_str("verdict: clean (advisories do not block approval)\n");
+    } else {
+        out.push_str("verdict: FAILED — approval refused\n");
+    }
+    out
+}
+
+/// Exactly four positional arguments after the subcommand, plus the
+/// optional `--first-party` flag (checked separately by the caller).
+fn four_args(args: &[String]) -> Result<[&str; 4], soryn_plugins::PluginError> {
+    let flag = args.get(6).map(String::as_str);
+    let ok = match args.get(2..6) {
+        Some(vals) if vals.len() == 4 => {
+            matches!(args.len(), 6 | 7) && flag.is_none_or(|f| f == "--first-party")
+        }
+        _ => false,
+    };
+    match ok {
+        true => Ok([
+            args[2].as_str(),
+            args[3].as_str(),
+            args[4].as_str(),
+            args[5].as_str(),
+        ]),
+        false => Err(soryn_plugins::PluginError::Package(
+            "expected exactly four arguments after the subcommand (optional --first-party last)"
+                .into(),
+        )),
+    }
+}
+
+/// Exactly one positional argument after the subcommand.
+fn one_arg(args: &[String]) -> Result<[&str; 1], soryn_plugins::PluginError> {
+    match args.get(2) {
+        Some(a) if args.len() == 3 => Ok([a.as_str()]),
+        _ => Err(soryn_plugins::PluginError::Package(
+            "expected exactly one argument after the subcommand".into(),
         )),
     }
 }

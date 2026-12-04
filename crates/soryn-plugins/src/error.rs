@@ -198,6 +198,12 @@ pub enum PluginError {
     /// instead of "the file is broken".
     #[error("plugin package format version {found} is not supported: this build reads version {supported}")]
     PackageVersion { found: u32, supported: u32 },
+    /// The review pipeline's store/flow failed: an unreadable
+    /// submission, a dirty package offered for approval, a first-party
+    /// gate not passed, a double approval. Distinct from `Package` —
+    /// the pipeline's state, not the package bytes, is what failed.
+    #[error("plugin review pipeline: {0}")]
+    ReviewFlow(String),
 }
 
 impl PluginError {
@@ -215,6 +221,7 @@ impl PluginError {
             PluginError::SignatureBad => "signature_bad",
             PluginError::PublisherUntrusted => "publisher_untrusted",
             PluginError::PackageVersion { .. } => "package_version",
+            PluginError::ReviewFlow(_) => "review_flow",
         }
     }
 
