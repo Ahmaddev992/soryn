@@ -5817,6 +5817,7 @@ dependencies = [
  "bytemuck",
  "iced",
  "native-dialog",
+ "png 0.18.1",
  "pollster",
  "serde",
  "serde_json",

@@ -633,4 +633,50 @@ mod tests {
         let second = renderer.read_frame_rgba(&default_scene.params()).unwrap();
         assert_eq!(first, second);
     }
+
+    /// Golden-render QA evidence (D4.1): with SORYN_QA_EVIDENCE_DIR set,
+    /// renders the default look and a preset-styled scene at one viewport
+    /// and writes before/after PNGs. Adapter-gated like the pixel test.
+    #[test]
+    fn qa_evidence_writes_before_and_after_renders() {
+        let Some(dir) = std::env::var_os("SORYN_QA_EVIDENCE_DIR") else {
+            return; // evidence capture is opt-in; CI runs without it
+        };
+        let Some(renderer) = SceneRenderer::try_new(1280, 720) else {
+            eprintln!("no wgpu adapter — QA evidence capture skipped");
+            return;
+        };
+
+        let write_png = |path: &std::path::Path, rgba: &[u8]| {
+            let file = std::fs::File::create(path).expect("create evidence png");
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 1280, 720);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("png header");
+            writer.write_image_data(rgba).expect("png data");
+        };
+
+        let mut scene = AuroraScene::new(256, 42, MotionPolicy::Animated);
+        let before = renderer.read_frame_rgba(&scene.params()).unwrap();
+        let preset = crate::scene::preset::ScenePreset::from_value(&serde_json::json!({
+            "schema_version": 1,
+            "name": "warm-ember",
+            "camera": { "zoom": 1.2 },
+            "materials": {
+                "gradient_start": [0.30, 0.05, 0.05],
+                "gradient_end": [0.50, 0.10, 0.10],
+                "particle": { "color": [0.60, 0.35, 0.20], "alpha": 0.5 }
+            },
+            "compositing": { "particle_count": 256, "seed": 42, "drift_amplitude": 0.2 }
+        }))
+        .expect("evidence preset must validate");
+        scene.apply_preset(&preset);
+        let after = renderer.read_frame_rgba(&scene.params()).unwrap();
+
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create evidence dir");
+        write_png(&dir.join("tc-1-before.png"), &before);
+        write_png(&dir.join("tc-1-after.png"), &after);
+        assert_ne!(before, after, "the preset must change the rendered frame");
+    }
 }

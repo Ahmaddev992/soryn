@@ -37,6 +37,11 @@ tokio.workspace = true
 # no embedded webview, no custom dialog code.
 native-dialog = "0.7"
 
+[dev-dependencies]
+# D4.1 QA: the golden-render evidence test writes before/after PNGs at
+# equal viewport when SORYN_QA_EVIDENCE_DIR is set.
+png = "0.18"
+
 [[bin]]
 name = "soryn-ui"
 path = "src/main.rs"
