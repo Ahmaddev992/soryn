@@ -48,6 +48,7 @@ mod manifest;
 mod package;
 mod registry;
 pub mod review;
+mod review_store;
 mod runtime;
 mod sandbox;
 mod signature;
@@ -74,6 +75,10 @@ pub use package::{
     PACKAGE_EXTENSION, PACKAGE_FORMAT_VERSION, PACKAGE_MAGIC,
 };
 pub use registry::register_plugin_capability;
+pub use review_store::{
+    load_signing_key, public_key_hex, trust_store_for, Approval, LedgerAction, LedgerRecord,
+    SubmissionId as StoreSubmissionId, SubmissionStore,
+};
 pub use runtime::{InvocationLog, InvocationRecord, PluginBridge, PluginRuntime};
 pub use sandbox::{
     HelperSpec, ProcessSandbox, SandboxError, SandboxLimits, SandboxProcess, SpawnSandbox,
