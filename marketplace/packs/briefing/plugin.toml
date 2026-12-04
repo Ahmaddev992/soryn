@@ -1,0 +1,6 @@
+name = "briefing"
+version = "0.1.0"
+description = "Searches your local index for a topic you pick and summarizes the hits on-device"
+
+[quota]
+operations = 50_000

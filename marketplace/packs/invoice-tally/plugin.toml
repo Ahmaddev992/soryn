@@ -1,0 +1,12 @@
+name = "invoice-tally"
+version = "0.1.0"
+description = "Counts the invoice headers in a scans file through the app.v1.fs facade"
+
+[capabilities]
+# The folder the tally reads from. Absolute, per the review pipeline's
+# servability rule; the facade re-checks the path against this grant at
+# every read. Edit the folder here and in the script together.
+fs_read = ["/scans"]
+
+[quota]
+operations = 50_000

@@ -149,8 +149,27 @@ fn run(args: &[String]) -> Result<String, soryn_plugins::PluginError> {
             }
             Ok(out)
         }
+        // --- D7.4 catalog listing signature (owner-run, local-only) ---
+        //
+        // sign-catalog <catalog.json> <key-file> — sign the listing's
+        // exact bytes and print the sidecar as canonical JSON. The
+        // second of the catalog's two signatures: packages carry their
+        // own D7.2 publisher signatures; this vouches for the listing.
+        Some("sign-catalog") => {
+            let [catalog_file, key_file] = two_args(args)?;
+            let bytes = std::fs::read(catalog_file).map_err(|err| {
+                soryn_plugins::PluginError::Catalog(format!(
+                    "failed to read {catalog_file}: {err}"
+                ))
+            })?;
+            let key = soryn_plugins::load_signing_key(std::path::Path::new(key_file))?;
+            let signature = soryn_plugins::sign_catalog(&bytes, &key);
+            serde_json::to_string(&signature).map_err(|err| {
+                soryn_plugins::PluginError::Catalog(format!("sidecar serialize: {err}"))
+            })
+        }
         _ => Err(soryn_plugins::PluginError::Package(
-            "usage: soryn-plugin-pack <pack|unpack|submit|report|approve|reject|ledger|purchase|split> <args>"
+            "usage: soryn-plugin-pack <pack|unpack|submit|report|approve|reject|ledger|purchase|split|sign-catalog> <args>"
                 .into(),
         )),
     }
