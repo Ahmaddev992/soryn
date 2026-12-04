@@ -17,7 +17,8 @@ use soryn_core::{CoreError, Intent, Planner, Principal};
 
 use super::{
     parse_chat_response, parse_search_response, BackendError, BackendFuture, ChatResponse,
-    PluginCatalogSnapshot, PluginInstallOutcome, SearchResponse, ShellBackend, TierStateSnapshot,
+    PaletteCapabilityState, PermissionState, PluginCatalogSnapshot, PluginInstallOutcome,
+    SearchResponse, ShellBackend, TierStateSnapshot,
 };
 
 use crate::scene::model::AuroraScene;
@@ -120,6 +121,15 @@ impl CoreBackend {
             CoreError::TierDenied { required, .. } => BackendError::TierDenied {
                 required_tier: required.to_string(),
             },
+            CoreError::PolicyDenied {
+                capability,
+                policy_id,
+                rule,
+            } => BackendError::PolicyDenied {
+                capability,
+                policy_id,
+                rule,
+            },
             CoreError::CapabilityFailed {
                 capability,
                 message,
@@ -134,7 +144,7 @@ impl CoreBackend {
         }
     }
 
-    fn invoke_capability(&self, name: &'static str, input: Value) -> BackendFuture<Value> {
+    fn invoke_typed(&self, name: &'static str, input: Value) -> BackendFuture<Value> {
         let registry = Arc::clone(&self.registry);
         let principal = self.principal.clone();
         Box::pin(async move {
@@ -144,11 +154,65 @@ impl CoreBackend {
                 .map_err(Self::map_core_error)
         })
     }
+
+    /// The palette's one invocation path (D6.1): through
+    /// `registry.invoke`, so the admin policy's deny rules, the scope
+    /// check, and the tier check all apply exactly as they do to a
+    /// plan step. There is no second gate and no bypass.
+    fn invoke_by_name(&self, name: String, input: Value) -> BackendFuture<Value> {
+        let registry = Arc::clone(&self.registry);
+        let principal = self.principal.clone();
+        Box::pin(async move {
+            registry
+                .invoke(&name, &principal, input)
+                .await
+                .map_err(Self::map_core_error)
+        })
+    }
+}
+
+/// One capability's typed permission state (D6.1), computed in the
+/// registry's own gate order so the label predicts what
+/// `CapabilityRegistry::invoke` will enforce for this principal:
+/// policy deny first, then the first missing scope, then tier. Pure —
+/// the agreement tests in this file run it against real `invoke` calls.
+fn permission_state_for(
+    metadata: &soryn_core::CapabilityMetadata,
+    principal: &Principal,
+    permissions: &soryn_core::PermissionStore,
+    entitlements: &soryn_core::Entitlements,
+    policy: Option<&soryn_core::EnforcedPolicy>,
+) -> PermissionState {
+    if let Some(enforced) = policy {
+        if enforced.denies(&metadata.name, principal).is_some() {
+            return PermissionState::DeniedByPolicy {
+                policy_id: enforced.policy_id.clone(),
+            };
+        }
+    }
+    if let Some(scope) = metadata
+        .required_scopes
+        .iter()
+        .find(|scope| !permissions.is_granted(principal, scope))
+    {
+        return PermissionState::NeedsApproval {
+            scope: scope.to_string(),
+        };
+    }
+    if let Some(required) = metadata
+        .required_tier
+        .filter(|tier| !entitlements.satisfies(Some(*tier)))
+    {
+        return PermissionState::TierLocked {
+            required_tier: required.to_string(),
+        };
+    }
+    PermissionState::Allowed
 }
 
 impl ShellBackend for CoreBackend {
     fn search(&self, query: String) -> BackendFuture<SearchResponse> {
-        let invocation = self.invoke_capability(SEARCH_CAPABILITY, json!({ "query": query }));
+        let invocation = self.invoke_typed(SEARCH_CAPABILITY, json!({ "query": query }));
         Box::pin(async move {
             let payload = invocation.await?;
             let echoed_query = payload["query"].as_str().unwrap_or_default().to_string();
@@ -157,7 +221,7 @@ impl ShellBackend for CoreBackend {
     }
 
     fn chat(&self, message: String) -> BackendFuture<ChatResponse> {
-        let invocation = self.invoke_capability(CHAT_CAPABILITY, json!({ "message": message }));
+        let invocation = self.invoke_typed(CHAT_CAPABILITY, json!({ "message": message }));
         Box::pin(async move {
             let payload = invocation.await?;
             parse_chat_response(payload)
@@ -184,6 +248,38 @@ impl ShellBackend for CoreBackend {
     fn catalog(&self) -> BackendFuture<Vec<soryn_core::CapabilityMetadata>> {
         let registry = Arc::clone(&self.registry);
         Box::pin(async move { Ok(registry.list().await) })
+    }
+
+    fn palette_state(&self) -> BackendFuture<Vec<PaletteCapabilityState>> {
+        let registry = Arc::clone(&self.registry);
+        let principal = self.principal.clone();
+        Box::pin(async move {
+            let catalog = registry.list().await;
+            let permissions_guard = registry.permissions();
+            let permissions = permissions_guard
+                .read()
+                .expect("permission store mutex poisoned");
+            let entitlements = registry.current_entitlements();
+            let policy = registry.current_policy();
+            Ok(catalog
+                .iter()
+                .map(|metadata| PaletteCapabilityState {
+                    id: metadata.name.clone(),
+                    description: metadata.description.clone(),
+                    state: permission_state_for(
+                        metadata,
+                        &principal,
+                        &permissions,
+                        &entitlements,
+                        policy.as_ref(),
+                    ),
+                })
+                .collect())
+        })
+    }
+
+    fn invoke_capability(&self, name: String, input: Value) -> BackendFuture<Value> {
+        self.invoke_by_name(name, input)
     }
 
     fn tier_state(&self) -> BackendFuture<TierStateSnapshot> {
@@ -709,5 +805,156 @@ mod tests {
         assert_eq!(output, json!({"ok": true}));
         // Scope independence: a capability with no requirements is open.
         assert!(Scope::new("shell.ui") != Scope::new("other"));
+    }
+
+    fn free_entitlements() -> soryn_core::Entitlements {
+        soryn_core::Entitlements::from_license_state(&soryn_core::LicenseState::Free {
+            reason: soryn_core::FreeReason::NoLicenseFile,
+        })
+    }
+
+    #[test]
+    fn palette_snapshot_agrees_with_invoke_gates() {
+        // D6.1 agreement discipline: every palette label predicts what
+        // `invoke` enforces for the same principal — the registry's own
+        // gate order. An Allowed label means the gate lets the call
+        // through (a handler's own failure is honest in any state).
+        let registry = stage1_registry(corpus_service());
+        soryn_core::install_entitlements(&registry, free_entitlements());
+        pollster::block_on(registry.register(RegisteredCapability::new(
+            soryn_core::CapabilityMetadata::new("test.open", "0.1.0", "open echo"),
+            |input: Value| async move { Ok(input) },
+        )))
+        .unwrap();
+        pollster::block_on(
+            registry.register(RegisteredCapability::new(
+                soryn_core::CapabilityMetadata::new("test.gated", "0.1.0", "scope-gated echo")
+                    .requiring(Scope::new("secret.scope")),
+                |input: Value| async move { Ok(input) },
+            )),
+        )
+        .unwrap();
+        pollster::block_on(
+            registry.register(RegisteredCapability::new(
+                soryn_core::CapabilityMetadata::new("test.pro", "0.1.0", "pro echo")
+                    .requiring_tier(soryn_core::Tier::Pro),
+                |input: Value| async move { Ok(input) },
+            )),
+        )
+        .unwrap();
+
+        let backend = CoreBackend::new(
+            Arc::clone(&registry),
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+        );
+        let states = pollster::block_on(backend.palette_state()).unwrap();
+        let state_of = |name: &str| {
+            states
+                .iter()
+                .find(|s| s.id == name)
+                .unwrap_or_else(|| panic!("{name} missing from the palette snapshot"))
+                .state
+                .clone()
+        };
+        assert_eq!(state_of("test.open"), PermissionState::Allowed);
+        assert_eq!(
+            state_of("test.gated"),
+            PermissionState::NeedsApproval {
+                scope: "secret.scope".to_string()
+            }
+        );
+        assert_eq!(
+            state_of("test.pro"),
+            PermissionState::TierLocked {
+                required_tier: "pro".to_string()
+            }
+        );
+
+        // The same principal's invocations agree, typed.
+        let denied =
+            pollster::block_on(backend.invoke_capability("test.gated".to_string(), json!({})))
+                .unwrap_err();
+        assert_eq!(
+            denied,
+            BackendError::PermissionDenied {
+                missing_scope: "secret.scope".to_string()
+            }
+        );
+        let tiered =
+            pollster::block_on(backend.invoke_capability("test.pro".to_string(), json!({})))
+                .unwrap_err();
+        assert_eq!(
+            tiered,
+            BackendError::TierDenied {
+                required_tier: "pro".to_string()
+            }
+        );
+        let open = pollster::block_on(
+            backend.invoke_capability("test.open".to_string(), json!({"ok": true})),
+        )
+        .unwrap();
+        assert_eq!(open, json!({"ok": true}));
+    }
+
+    #[test]
+    fn policy_denied_capability_agrees_with_invoke() {
+        // D6.1: a machine policy's deny rule renders denied-by-policy
+        // in the palette and denies typed at invoke — the rule quoted,
+        // never a silent failure.
+        let registry = stage1_registry(corpus_service());
+        soryn_core::install_entitlements(&registry, free_entitlements());
+        pollster::block_on(registry.register(RegisteredCapability::new(
+            soryn_core::CapabilityMetadata::new("test.open", "0.1.0", "open echo"),
+            |input: Value| async move { Ok(input) },
+        )))
+        .unwrap();
+        soryn_core::install_policy(
+            &registry,
+            Some(soryn_core::EnforcedPolicy::from_payload(
+                soryn_core::PolicyPayload {
+                    policy_id: "test-policy".to_string(),
+                    issued_at: 0,
+                    expires_at: None,
+                    rules: vec![soryn_core::PolicyRule {
+                        capability: "test.open".to_string(),
+                        principal: None,
+                    }],
+                },
+            )),
+        );
+
+        let backend = CoreBackend::new(
+            Arc::clone(&registry),
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+        );
+        let states = pollster::block_on(backend.palette_state()).unwrap();
+        let state = states
+            .iter()
+            .find(|s| s.id == "test.open")
+            .expect("test.open in the palette snapshot");
+        assert_eq!(
+            state.state,
+            PermissionState::DeniedByPolicy {
+                policy_id: "test-policy".to_string()
+            }
+        );
+
+        let denied =
+            pollster::block_on(backend.invoke_capability("test.open".to_string(), json!({})))
+                .unwrap_err();
+        match denied {
+            BackendError::PolicyDenied {
+                capability,
+                policy_id,
+                rule,
+            } => {
+                assert_eq!(capability, "test.open");
+                assert_eq!(policy_id, "test-policy");
+                assert!(rule.contains("any principal"), "{rule}");
+            }
+            other => panic!("expected PolicyDenied, got {other:?}"),
+        }
     }
 }

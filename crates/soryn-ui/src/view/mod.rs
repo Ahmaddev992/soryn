@@ -9,3 +9,4 @@ pub mod palette;
 pub mod plan_strip;
 pub mod search;
 pub mod tier;
+pub mod usage;

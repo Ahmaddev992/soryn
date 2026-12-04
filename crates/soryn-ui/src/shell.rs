@@ -13,19 +13,24 @@ use iced::{
 };
 
 use crate::backend::{
-    BackendError, ChatResponse, PluginCatalogSnapshot, PluginInstallOutcome, SearchResponse,
-    ShellBackend, TierStateSnapshot,
+    parse_usage_timings, BackendError, ChatResponse, PaletteCapabilityState, PermissionState,
+    PluginCatalogSnapshot, PluginInstallOutcome, SearchResponse, ShellBackend, TierStateSnapshot,
 };
 use crate::view::catalog::{CatalogPanel, InstallState};
 use crate::view::chat::ChatSession;
-use crate::view::palette::{CommandPalette, PaletteAction};
+use crate::view::palette::{
+    recent_line, slowest_line, CommandPalette, PaletteAction, PaletteEntry, PaletteOutcome,
+};
 use crate::view::plan_strip::{PlanStrip, StripStatus};
 use crate::view::search::{SearchState, SearchStatus};
 use crate::view::tier::TierPanel;
+use crate::view::usage::{now_ms, UsageLog};
+use serde_json::{json, Value};
 use soryn_core::{CapabilityMetadata, ExecutionReport, Principal};
 
 const INK: Color = Color::from_rgb(0.88, 0.90, 0.96);
 const MUTED: Color = Color::from_rgb(0.55, 0.58, 0.68);
+const ERROR: Color = Color::from_rgb(0.90, 0.38, 0.38);
 const SURFACE: Color = Color::from_rgb(0.07, 0.08, 0.12);
 const SURFACE_RAISED: Color = Color::from_rgb(0.11, 0.12, 0.18);
 const ACCENT: Color = Color::from_rgb(0.45, 0.62, 0.98);
@@ -50,6 +55,10 @@ pub struct ShellState {
     /// touch happens only when the user opens the panel.
     plugins: Option<CatalogPanel>,
     plugin_panel_open: bool,
+    /// Session usage events (D6.2): every completed capability
+    /// invocation the shell drives, feeding the palette's quick
+    /// actions. Session-local — no persistence, no network.
+    usage: UsageLog,
 }
 
 impl ShellState {
@@ -69,27 +78,39 @@ impl ShellState {
             tier_panel_open: false,
             plugins: None,
             plugin_panel_open: false,
+            usage: UsageLog::new(),
         }
     }
 
     pub fn boot_task(&self) -> Task<Message> {
-        // Catalog feeds the palette and the tier panel's included-lists;
-        // tier state feeds the badge and panel. Independent loads.
+        // Catalog feeds the tier panel's included-lists; the palette
+        // snapshot (D6.1) feeds the palette with typed permission
+        // states; tier state feeds the badge and panel. Independent
+        // loads.
         let catalog_backend = Arc::clone(&self.backend);
         let tier_backend = Arc::clone(&self.backend);
+        let palette_backend = Arc::clone(&self.backend);
         let catalog = Task::perform(catalog_backend.catalog(), |result| match result {
             Ok(catalog) => Message::CatalogLoaded(catalog),
             Err(error) => Message::CatalogFailed(error.to_string()),
         });
         let tier = Task::perform(tier_backend.tier_state(), Message::TierStateLoaded);
-        Task::batch([catalog, tier])
+        let palette = Task::perform(palette_backend.palette_state(), |result| match result {
+            Ok(entries) => Message::PaletteStateLoaded(entries),
+            Err(error) => Message::CatalogFailed(error.to_string()),
+        });
+        Task::batch([catalog, tier, palette])
     }
 }
 
 /// Every interaction the shell can receive.
 #[derive(Debug, Clone)]
 pub enum Message {
-    OpenPalette,
+    /// Ctrl+K toggles the palette; opening it focuses the command
+    /// input so typing lands immediately — keyboard-first by design.
+    TogglePalette,
+    /// A key the shell ignores — the focus task's no-op map target.
+    Noop,
     /// Escape closes whichever overlay is open (palette first, then
     /// the tier panel) — one key, one exit, no modal traps.
     CloseOverlay,
@@ -97,6 +118,21 @@ pub enum Message {
     PaletteQuery(String),
     PaletteMove(isize),
     PaletteChoose,
+    /// D6.1: the palette snapshot landed — every capability with its
+    /// typed permission state.
+    PaletteStateLoaded(Vec<PaletteCapabilityState>),
+    /// D6.1: a palette-invoked capability's outcome landed.
+    PaletteInvokeDone {
+        name: String,
+        result: Result<Value, BackendError>,
+    },
+    /// D6.2: a quick action was pressed (lab-timing analytics).
+    QuickActionPressed(QuickActionKind),
+    /// D6.2: the quick action's `lab.usage_timings` outcome landed.
+    QuickActionDone {
+        kind: QuickActionKind,
+        result: Result<Value, BackendError>,
+    },
     SearchInput(String),
     SearchSubmit,
     SearchDone(Result<SearchResponse, BackendError>),
@@ -143,13 +179,29 @@ pub enum Message {
     },
 }
 
+/// Which stage-2 lab summary the quick action renders (D6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickActionKind {
+    /// The slowest capability by median gap, from the pipeline's own
+    /// first row.
+    Slowest,
+    /// The most recently used capability kinds, re-ranked by last use.
+    Recent,
+}
+
 /// The update loop: pure state transitions plus at most one Task spawn.
 pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
     match message {
-        Message::OpenPalette => {
-            state.palette.open();
-            Task::none()
+        Message::TogglePalette => {
+            if state.palette.is_open() {
+                state.palette.close();
+                Task::none()
+            } else {
+                state.palette.open();
+                text_input::focus::<Message>(PALETTE_INPUT_ID).map(|_| Message::Noop)
+            }
         }
+        Message::Noop => Task::none(),
         Message::CloseOverlay => {
             if state.palette.is_open() {
                 state.palette.close();
@@ -169,28 +221,119 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::PaletteMove(delta) => {
-            state.palette.move_selection(delta);
+            if state.palette.is_open() {
+                state.palette.move_selection(delta);
+            }
             Task::none()
         }
-        Message::PaletteChoose => match state.palette.choose() {
-            Some(PaletteAction::PromptSearch(id)) => {
-                state.search.query_changed(id);
-                submit_search(state)
+        Message::PaletteChoose => {
+            if !state.palette.is_open() {
+                return Task::none();
             }
-            Some(PaletteAction::PromptChat(id)) => {
-                state.chat.draft_changed(format!("Use {id} to answer: "));
-                Task::none()
+            match state.palette.choose() {
+                Some(PaletteAction::PromptSearch(id)) => {
+                    // The pane flow routes through the permission bridge
+                    // inside submit_search; the palette just hands off.
+                    state.palette.close();
+                    state.search.query_changed(id);
+                    submit_search(state)
+                }
+                Some(PaletteAction::PromptChat(id)) => {
+                    state.palette.close();
+                    state.chat.draft_changed(format!("Use {id} to answer: "));
+                    Task::none()
+                }
+                // D6.1: every other capability invokes right here, through
+                // the same permission bridge the panes use — policy, scope,
+                // tier, handler. The palette stays open to render the typed
+                // outcome; a denial is never a silent close.
+                Some(PaletteAction::Invoke(name)) => invoke_capability(state, name),
+                None => Task::none(),
             }
-            None => Task::none(),
-        },
+        }
+        Message::PaletteStateLoaded(entries) => {
+            state
+                .palette
+                .set_entries(entries.into_iter().map(PaletteEntry::from).collect());
+            Task::none()
+        }
+        Message::PaletteInvokeDone { name, result } => {
+            match &result {
+                Ok(output) => {
+                    state.usage.record(&name, now_ms());
+                    state
+                        .palette
+                        .invocation_finished(palette_outcome(&name, Ok(output)));
+                }
+                Err(error) => {
+                    state
+                        .palette
+                        .invocation_finished(palette_outcome(&name, Err(error)));
+                }
+            }
+            Task::none()
+        }
+        Message::QuickActionPressed(kind) => {
+            // Inert until the session has usage events — no fake data.
+            if state.usage.is_empty() || state.palette.in_flight().is_some() {
+                return Task::none();
+            }
+            state.palette.invocation_started("lab.usage_timings");
+            let input = state.usage.request_input(now_ms(), 0);
+            let backend = Arc::clone(&state.backend);
+            Task::perform(
+                backend.invoke_capability("lab.usage_timings".to_string(), input),
+                move |result| Message::QuickActionDone { kind, result },
+            )
+        }
+        Message::QuickActionDone { kind, result } => {
+            match &result {
+                Ok(output) => {
+                    state.usage.record("lab.usage_timings", now_ms());
+                    state.palette.invocation_finished(match parse_usage_timings(output.clone()) {
+                        Ok(rows) => match kind {
+                            QuickActionKind::Slowest => slowest_line(&rows),
+                            QuickActionKind::Recent => recent_line(&rows),
+                        }
+                        .map(|summary| PaletteOutcome::Invoked {
+                            capability: "lab.usage_timings".to_string(),
+                            summary,
+                        })
+                        .unwrap_or_else(|| PaletteOutcome::Denied {
+                            capability: "lab.usage_timings".to_string(),
+                            detail: format!(
+                                "no {} data in the lab output — the pipeline ran but returned no rows",
+                                if kind == QuickActionKind::Slowest {
+                                    "slowest-capability"
+                                } else {
+                                    "recent-use"
+                                }
+                            ),
+                        }),
+                        Err(error) => PaletteOutcome::Denied {
+                            capability: "lab.usage_timings".to_string(),
+                            detail: error.to_string(),
+                        },
+                    });
+                }
+                Err(error) => state.palette.invocation_finished(PaletteOutcome::Denied {
+                    capability: "lab.usage_timings".to_string(),
+                    detail: error.to_string(),
+                }),
+            }
+            Task::none()
+        }
         Message::SearchInput(query) => {
             state.search.query_changed(query);
             Task::none()
         }
         Message::SearchSubmit => submit_search(state),
         Message::SearchDone(result) => {
-            match result {
-                Ok(response) => state.search.results_arrived(response),
+            match &result {
+                Ok(response) => {
+                    state.search.results_arrived(response.clone());
+                    state.usage.record("search.query", now_ms());
+                }
                 Err(error) => state.search.failed(error.to_string()),
             }
             Task::none()
@@ -207,8 +350,11 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             None => Task::none(),
         },
         Message::ChatDone(result) => {
-            match result {
-                Ok(response) => state.chat.reply_completed(&response),
+            match &result {
+                Ok(response) => {
+                    state.chat.reply_completed(response);
+                    state.usage.record("chat.respond", now_ms());
+                }
                 Err(error) => state.chat.reply_failed(&error.to_string()),
             }
             Task::none()
@@ -244,17 +390,9 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::CatalogLoaded(catalog) => {
-            state.palette.set_entries(
-                catalog
-                    .iter()
-                    .map(|card| crate::view::palette::PaletteEntry {
-                        id: card.name.clone(),
-                        description: card.description.clone(),
-                    })
-                    .collect(),
-            );
             // The tier panel's included-lists derive from the same
-            // catalog — refresh them when it lands or changes.
+            // catalog — refresh them when it lands or changes. (The
+            // palette has its own snapshot: PaletteStateLoaded.)
             if let Some(tier) = &mut state.tier {
                 *tier = tier.clone().with_contents(&catalog);
             }
@@ -443,6 +581,57 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
     }
 }
 
+/// D6.1: fire one capability invocation through the backend's
+/// permission bridge — the registry's gate order (policy, scope,
+/// tier, handler) decides, never the palette. The palette records
+/// the in-flight state so a second Enter is inert until the typed
+/// outcome lands.
+fn invoke_capability(state: &mut ShellState, name: String) -> Task<Message> {
+    state.palette.invocation_started(&name);
+    let backend = Arc::clone(&state.backend);
+    Task::perform(
+        backend.invoke_capability(name.clone(), json!({})),
+        move |result| Message::PaletteInvokeDone {
+            name: name.clone(),
+            result,
+        },
+    )
+}
+
+/// D6.1: the pure mapping from an invocation result to the palette's
+/// typed outcome. A denial renders the backend error's own text —
+/// the missing scope, the required tier, or the policy rule —
+/// verbatim, so the palette says exactly what the gate said.
+fn palette_outcome(name: &str, result: Result<&Value, &BackendError>) -> PaletteOutcome {
+    match result {
+        Ok(output) => PaletteOutcome::Invoked {
+            capability: name.to_string(),
+            summary: summarize_output(output),
+        },
+        Err(error) => PaletteOutcome::Denied {
+            capability: name.to_string(),
+            detail: error.to_string(),
+        },
+    }
+}
+
+/// One honest line about what a completed invocation returned —
+/// counts only, never invented content.
+fn summarize_output(value: &Value) -> String {
+    match value {
+        Value::Array(items) => format!("completed · {} item(s) returned", items.len()),
+        Value::Object(fields) => {
+            if let Some(hits) = fields.get("hits").and_then(Value::as_array) {
+                format!("completed · {} hit(s)", hits.len())
+            } else {
+                format!("completed · {} field(s) returned", fields.len())
+            }
+        }
+        Value::Null => "completed · empty output".to_string(),
+        _ => "completed".to_string(),
+    }
+}
+
 fn submit_search(state: &mut ShellState) -> Task<Message> {
     match state.search.submit() {
         Some(query) => {
@@ -453,20 +642,25 @@ fn submit_search(state: &mut ShellState) -> Task<Message> {
     }
 }
 
-/// Ctrl+K opens the palette, Escape closes the palette or the tier
-/// panel (whichever is open). Everything else passes through to
-/// focused widgets.
+/// Ctrl+K toggles the palette (opening it focuses the command input),
+/// Enter executes the selection, arrows move it, Escape closes the
+/// palette or the tier panel (whichever is open). Everything else
+/// passes through to focused widgets.
 pub fn keyboard_subscription() -> Subscription<Message> {
     keyboard::on_key_press(|key, modifiers| {
-        if modifiers.control() {
-            if let keyboard::Key::Character(character) = &key {
-                if character.as_str() == "k" {
-                    return Some(Message::OpenPalette);
-                }
-            }
+        if let keyboard::Key::Named(named) = &key {
+            return match named {
+                keyboard::key::Named::ArrowUp => Some(Message::PaletteMove(-1)),
+                keyboard::key::Named::ArrowDown => Some(Message::PaletteMove(1)),
+                keyboard::key::Named::Enter => Some(Message::PaletteChoose),
+                keyboard::key::Named::Escape => Some(Message::CloseOverlay),
+                _ => None,
+            };
         }
-        if let keyboard::Key::Named(keyboard::key::Named::Escape) = key {
-            return Some(Message::CloseOverlay);
+        if let keyboard::Key::Character(character) = &key {
+            if modifiers.control() && character.as_str() == "k" {
+                return Some(Message::TogglePalette);
+            }
         }
         None
     })
@@ -729,26 +923,107 @@ fn search_pane(state: &ShellState) -> Element<'_, Message> {
     .into()
 }
 
+/// The palette's command-input widget id — focused when the palette
+/// opens, so keystrokes land in the filter immediately.
+const PALETTE_INPUT_ID: &str = "palette-command-input";
+
+/// Palette entry button style: quiet surface normally, a subtle
+/// accent highlight on the selected row — never the default filled
+/// blue, which painted whole scroll rows.
+fn palette_entry_style(selected: bool) -> button::Style {
+    button::Style {
+        background: Some(Background::Color(if selected {
+            Color::from_rgba(0.35, 0.45, 0.95, 0.20)
+        } else {
+            Color::from_rgba(0.0, 0.0, 0.0, 0.0)
+        })),
+        border: Border {
+            radius: 6.0.into(),
+            width: if selected { 1.0 } else { 0.0 },
+            color: ACCENT,
+        },
+        text_color: INK,
+        ..button::Style::default()
+    }
+}
+
 fn palette_overlay(state: &ShellState) -> Element<'_, Message> {
     let filtered = state.palette.filtered();
     let no_matches = filtered.is_empty();
     let selected = state.palette.selected_index();
+    let in_flight = state.palette.in_flight().is_some();
+
+    // D6.2 quick actions: the session's own usage events through the
+    // `lab.usage_timings` pipeline. Inert — honest empty state — until
+    // the session has recorded events; disabled while an invocation is
+    // in flight (one gate round at a time).
+    let quick_row: Element<'_, Message> = if state.usage.is_empty() {
+        text("No usage recorded this session yet — quick actions appear once capabilities run.")
+            .size(12)
+            .style(|_| text::Style { color: Some(MUTED) })
+            .into()
+    } else {
+        row![
+            button(text("slowest capability").size(12))
+                .on_press_maybe(
+                    (!in_flight).then_some(Message::QuickActionPressed(QuickActionKind::Slowest))
+                )
+                .padding(6),
+            button(text("top by recent use").size(12))
+                .on_press_maybe(
+                    (!in_flight).then_some(Message::QuickActionPressed(QuickActionKind::Recent))
+                )
+                .padding(6),
+        ]
+        .spacing(8)
+        .into()
+    };
+
     let mut entries = column![].spacing(2);
     for (index, entry) in filtered.iter().enumerate() {
         let marker = if index == selected { "▸" } else { " " };
+        // D6.1: the typed permission state inline — computed in the
+        // registry's own gate order, so the label predicts the gate.
+        let (state_line, state_color) = match &entry.state {
+            PermissionState::Allowed => (None, MUTED),
+            PermissionState::NeedsApproval { scope } => {
+                (Some(format!("needs approval · {scope}")), MUTED)
+            }
+            PermissionState::TierLocked { required_tier } => (
+                Some(format!("tier-locked · requires {required_tier}")),
+                MUTED,
+            ),
+            PermissionState::DeniedByPolicy { policy_id } => {
+                (Some(format!("denied by policy · {policy_id}")), ERROR)
+            }
+        };
+        // Two compact lines per entry: id + inline permission label,
+        // then the description. Width-bound buttons, custom styling —
+        // the default filled style paints whole scroll rows blue.
+        let mut header_row = row![
+            text(format!("{marker} {}", entry.id)).style(|_| text::Style { color: Some(INK) })
+        ]
+        .spacing(8);
+        if let Some(line) = state_line {
+            header_row = header_row.push(text(line).size(11).style(move |_| text::Style {
+                color: Some(state_color),
+            }));
+        }
         entries = entries.push(
             button(
-                row![
-                    text(format!("{marker} {}", entry.id))
-                        .style(|_| text::Style { color: Some(INK) }),
+                column![
+                    header_row,
                     text(entry.description.clone())
-                        .size(12)
-                        .style(|_| text::Style { color: Some(MUTED) }),
+                        .size(11)
+                        .style(|_| { text::Style { color: Some(MUTED) } })
                 ]
-                .spacing(8),
+                .spacing(2)
+                .width(Length::Fill),
             )
-            .on_press(Message::PaletteChoose)
-            .padding(6),
+            .width(Length::Fill)
+            .on_press_maybe((!in_flight).then_some(Message::PaletteChoose))
+            .padding(6)
+            .style(move |_, _| palette_entry_style(index == selected)),
         );
     }
     if no_matches {
@@ -756,29 +1031,61 @@ fn palette_overlay(state: &ShellState) -> Element<'_, Message> {
             .push(text("No matching commands.").style(|_| text::Style { color: Some(MUTED) }));
     }
 
+    // D6.1: the invocation outcome line — in-flight, typed summary,
+    // or the typed denial verbatim (scope named, tier named, or the
+    // policy rule quoted). A denial keeps the palette open.
+    let outcome_line: Option<Element<'_, Message>> = if let Some(name) = state.palette.in_flight() {
+        Some(
+            text(format!("invoking {name}…"))
+                .size(12)
+                .style(|_| text::Style { color: Some(MUTED) })
+                .into(),
+        )
+    } else {
+        state.palette.outcome().map(|outcome| match outcome {
+            PaletteOutcome::Invoked { summary, .. } => text(summary.clone())
+                .size(12)
+                .style(|_| text::Style {
+                    color: Some(ACCENT),
+                })
+                .into(),
+            PaletteOutcome::Denied { detail, .. } => text(detail.clone())
+                .size(12)
+                .style(|_| text::Style { color: Some(ERROR) })
+                .into(),
+        })
+    };
+
     // Dimmed full-size backdrop with the palette box on top; Escape and
     // Ctrl+K close it (keyboard subscription).
+    let mut box_column = column![
+        text_input("Type a command…", state.palette.query())
+            .on_input(Message::PaletteQuery)
+            // The focused input consumes Enter for submit — the palette's
+            // execute key lives here, not only in the key subscription.
+            .on_submit(Message::PaletteChoose)
+            .id(text_input::Id::new(PALETTE_INPUT_ID))
+            .width(Length::Fill),
+        quick_row,
+        scrollable(entries).height(Length::Fixed(280.0)),
+    ]
+    .spacing(8);
+    if let Some(line) = outcome_line {
+        box_column = box_column.push(line);
+    }
     container(
-        container(
-            column![
-                text_input("Type a command…", state.palette.query())
-                    .on_input(Message::PaletteQuery)
-                    .width(Length::Fill),
-                scrollable(entries).height(Length::Shrink),
-            ]
-            .spacing(8),
-        )
-        .padding(12)
-        .max_width(480)
-        .style(|_| container::Style {
-            background: Some(Background::Color(SURFACE_RAISED)),
-            border: Border {
-                radius: 10.0.into(),
-                width: 1.0,
-                color: ACCENT,
-            },
-            ..container::Style::default()
-        }),
+        container(box_column)
+            .padding(12)
+            .max_width(480)
+            .style(|_| container::Style {
+                background: Some(Background::Color(SURFACE_RAISED)),
+                border: Border {
+                    radius: 10.0.into(),
+                    width: 1.0,
+                    color: ACCENT,
+                },
+                ..container::Style::default()
+            }),
     )
     .width(Length::Fill)
     .height(Length::Fill)
