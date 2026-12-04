@@ -204,6 +204,40 @@ pub enum PluginError {
     /// the pipeline's state, not the package bytes, is what failed.
     #[error("plugin review pipeline: {0}")]
     ReviewFlow(String),
+    /// The catalog manifest (D7.4) is malformed or fails validation:
+    /// bad JSON, an entry with an empty field or a malformed digest.
+    /// Distinct from [`PluginError::Package`] — the listing, not a
+    /// package, is what failed.
+    #[error("plugin catalog manifest: {0}")]
+    Catalog(String),
+    /// The catalog manifest was written by a different format version.
+    /// Distinct from [`PluginError::Catalog`] so the panel can say
+    /// "upgrade SORYN" instead of "the catalog is broken".
+    #[error("catalog manifest format version {found} is not supported: this build reads version {supported}")]
+    CatalogVersion { found: u32, supported: u32 },
+    /// A catalog install was offered a package with no signature
+    /// sidecar. The helper-process path exists for plugins the user
+    /// sideloads; the first-party catalog never vouches for unsigned
+    /// code, so the install is refused rather than downgraded.
+    #[error("catalog package has no publisher signature — refusing install")]
+    CatalogUnsigned,
+    /// The fetched package's SHA-256 did not match the catalog entry's
+    /// pinned digest. Checked first in the install gate, before any
+    /// parsing or disk access — a swapped download never gets further.
+    #[error(
+        "catalog package digest mismatch: entry pins {expected}, fetched bytes hash to {found}"
+    )]
+    CatalogDigestMismatch { expected: String, found: String },
+    /// The package is signed and digests agree, but it is not the
+    /// plugin the catalog entry names — a listing that claims one
+    /// plugin and ships another.
+    #[error("catalog entry says {expected_name} {expected_version}, package is {found_name} {found_version}")]
+    CatalogIdentityMismatch {
+        expected_name: String,
+        expected_version: String,
+        found_name: String,
+        found_version: String,
+    },
 }
 
 impl PluginError {
@@ -222,6 +256,11 @@ impl PluginError {
             PluginError::PublisherUntrusted => "publisher_untrusted",
             PluginError::PackageVersion { .. } => "package_version",
             PluginError::ReviewFlow(_) => "review_flow",
+            PluginError::Catalog(_) => "catalog",
+            PluginError::CatalogVersion { .. } => "catalog_version",
+            PluginError::CatalogUnsigned => "catalog_unsigned",
+            PluginError::CatalogDigestMismatch { .. } => "catalog_digest_mismatch",
+            PluginError::CatalogIdentityMismatch { .. } => "catalog_identity_mismatch",
         }
     }
 

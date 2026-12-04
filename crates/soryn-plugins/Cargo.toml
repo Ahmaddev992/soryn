@@ -49,3 +49,15 @@ windows = { version = "0.62", features = [
     "Win32_System_SystemServices",
     "Win32_System_Threading",
 ] }
+
+# D7.4: the catalog's HTTPS fetcher. The default build compiles no HTTP
+# client at all — the D5.6 `download`-feature rule. Verification and
+# install always compile; only the network touch is gated.
+[dependencies.reqwest]
+version = "0.12"
+optional = true
+default-features = false
+features = ["blocking", "rustls-tls"]
+
+[features]
+catalog-download = ["dep:reqwest"]
