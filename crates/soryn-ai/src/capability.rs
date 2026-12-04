@@ -11,6 +11,7 @@
 //! invoking principal must hold (the shell passes its own `shell.ui`), and
 //! `registry.invoke` denies typed before this code ever runs.
 
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use serde_json::{json, Value};
@@ -22,18 +23,88 @@ use crate::backend::{
     BackendStatus, ChatBackend, EmbeddingBackend, ImageEmbeddingBackend, OcrBackend,
     TranscriptionBackend, UnavailableBackend,
 };
-use crate::bm25::Bm25Index;
+use crate::bm25::{Bm25Index, ScoredMatch};
 use crate::config::ModelDirs;
+use crate::content_type::{content_type, ContentType};
 use crate::embeddings::StubEmbeddingBackend;
 pub use crate::hybrid::ScoredHit;
 
 /// Registry name the shell drives.
 pub const SEARCH_CAPABILITY: &str = "search.query";
 
+/// Scoped filters for a `search.query` call (D7.2). Every field optional;
+/// `None` filters are unscoped. Filters narrow the result set AFTER
+/// scoring — they never change a hit's score, only whether it is shown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchFilters {
+    /// Path-prefix match on the doc id (e.g. `~/scans`).
+    pub directory: Option<String>,
+    /// Content-type key (see [`content_type`]); validated at the
+    /// capability boundary.
+    pub content_type: Option<ContentType>,
+    /// Inclusive lower bound (unix seconds) on the doc's recorded date.
+    pub after: Option<i64>,
+    /// Exclusive upper bound (unix seconds) on the doc's recorded date.
+    pub before: Option<i64>,
+}
+
+impl SearchFilters {
+    /// True when any date bound is set — the case where a doc without a
+    /// recorded date cannot be verified to belong and is excluded
+    /// (reported as skipped, never silently dropped).
+    fn has_date_bounds(&self) -> bool {
+        self.after.is_some() || self.before.is_some()
+    }
+
+    /// Whether one document passes this filter set. `modified` is the
+    /// doc's recorded date, if any. A doc with no recorded date fails a
+    /// date-scoped filter: the index cannot claim it belongs.
+    fn matches(&self, doc_id: &str, modified: Option<i64>) -> bool {
+        if let Some(directory) = &self.directory {
+            if !doc_id.starts_with(directory.as_str()) {
+                return false;
+            }
+        }
+        if let Some(kind) = self.content_type {
+            if content_type(doc_id) != kind {
+                return false;
+            }
+        }
+        if self.has_date_bounds() {
+            let Some(modified) = modified else {
+                return false;
+            };
+            if let Some(after) = self.after {
+                if modified < after {
+                    return false;
+                }
+            }
+            if let Some(before) = self.before {
+                if modified >= before {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Metadata recorded for one indexed document alongside its text.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct DocMeta {
+    /// File modification date (unix seconds), when the caller knows it.
+    /// `None` means the date is unknown — date filters exclude the doc
+    /// and report the exclusion.
+    pub modified: Option<i64>,
+}
+
 /// The search state behind the capability: the lexical index the corpus
 /// is added to, shared by `Arc` across the registry handler.
 pub struct SearchService {
     index: RwLock<Bm25Index>,
+    /// Doc metadata by id; `add_document` resets an entry to defaults
+    /// (a re-indexed doc without meta no longer carries the old date).
+    meta: RwLock<HashMap<String, DocMeta>>,
     default_limit: usize,
 }
 
@@ -47,6 +118,7 @@ impl SearchService {
     pub fn new() -> Self {
         Self {
             index: RwLock::new(Bm25Index::new()),
+            meta: RwLock::new(HashMap::new()),
             default_limit: 10,
         }
     }
@@ -54,19 +126,71 @@ impl SearchService {
     /// Index one document. `doc_id` is what hits show as their path (or
     /// location id) — the shell opens it.
     pub fn add_document(&self, doc_id: impl Into<String>, text: &str) {
+        self.add_document_with_meta(doc_id, text, DocMeta::default());
+    }
+
+    /// Index one document with metadata (D7.2 date filters). A re-index
+    /// replaces both text and metadata exactly.
+    pub fn add_document_with_meta(&self, doc_id: impl Into<String>, text: &str, meta: DocMeta) {
+        let doc_id = doc_id.into();
         self.index
             .write()
             .expect("search index mutex poisoned")
-            .add_document(doc_id, text);
+            .add_document(&doc_id, text);
+        self.meta
+            .write()
+            .expect("search meta mutex poisoned")
+            .insert(doc_id, meta);
     }
 
     /// Query the corpus: up to `limit` hits, best first. An empty index
     /// or a query with no indexed terms answers with no hits, no error.
-    pub fn query(&self, query: &str, limit: usize) -> Vec<ScoredHit> {
-        self.index
-            .read()
-            .expect("search index mutex poisoned")
-            .search(query, limit)
+    pub fn query(&self, query: &str, limit: usize) -> Vec<ScoredMatch> {
+        self.query_filtered(query, limit, None).0
+    }
+
+    /// Query with optional scoped filters (D7.2). Scoring is untouched:
+    /// the full scored set is computed, filters narrow it, then the
+    /// result truncates to `limit` — a filter changes membership, never
+    /// rank. The second return value counts docs excluded only because
+    /// a date-scoped query could not verify their date (no date was
+    /// recorded at index time); the caller reports it rather than
+    /// letting hits disappear silently.
+    pub fn query_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        filters: Option<&SearchFilters>,
+    ) -> (Vec<ScoredMatch>, u64) {
+        let Some(filters) = filters else {
+            let index = self.index.read().expect("search index mutex poisoned");
+            return (index.search_with_terms(query, limit), 0);
+        };
+
+        // Score the whole corpus first: filtering after scoring means a
+        // narrow filter cannot crowd out a hit that would have made the
+        // top `limit` unfiltered.
+        let (index, meta) = (
+            self.index.read().expect("search index mutex poisoned"),
+            self.meta.read().expect("search meta mutex poisoned"),
+        );
+        let corpus = index.len();
+        let mut skipped_unknown_date = 0u64;
+        let mut hits: Vec<ScoredMatch> = index
+            .search_with_terms(query, corpus)
+            .into_iter()
+            .filter(|hit| {
+                let modified = meta.get(&hit.doc_id).and_then(|meta| meta.modified);
+                let date_verifiable = modified.is_some();
+                let kept = filters.matches(&hit.doc_id, modified);
+                if !kept && filters.has_date_bounds() && !date_verifiable {
+                    skipped_unknown_date += 1;
+                }
+                kept
+            })
+            .collect();
+        hits.truncate(limit);
+        (hits, skipped_unknown_date)
     }
 }
 
@@ -74,7 +198,9 @@ impl SearchService {
 ///
 /// Output shape is the contract the shell parses
 /// (`parse_search_response`): `{"query": q, "hits": [{"path", "score",
-/// "snippet"}]}` — the stub stood in for exactly this.
+/// "snippet", "matched_terms", "sources", "content_type"}],
+/// "date_unknown_skipped": n}` — the stage-0 stub stood in for the base
+/// shape; D7.1/D7.2 add fields additively and never remove one.
 pub fn register_search_capability(
     registry: &Arc<CapabilityRegistry>,
     service: Arc<SearchService>,
@@ -82,7 +208,7 @@ pub fn register_search_capability(
 ) -> Result<(), CoreError> {
     let metadata = CapabilityMetadata::new(
         SEARCH_CAPABILITY,
-        "0.2.0",
+        "0.3.0",
         "Hybrid search over the local index (soryn-ai: BM25 lexical side; vector side degrades without a model)",
     )
     .requiring(scope);
@@ -95,9 +221,11 @@ pub fn register_search_capability(
                 .as_u64()
                 .map(|n| n as usize)
                 .unwrap_or(service.default_limit);
+            let filters = parse_search_filters(input.get("filters"))?;
 
-            let hits: Vec<Value> = service
-                .query(&query, limit)
+            let (matches, date_unknown_skipped) =
+                service.query_filtered(&query, limit, filters.as_ref());
+            let hits: Vec<Value> = matches
                 .into_iter()
                 .map(|hit| {
                     json!({
@@ -105,16 +233,122 @@ pub fn register_search_capability(
                         "score": hit.score,
                         // Snippets come from extraction at index time;
                         // the lexical ranker has none to show yet.
-                        "snippet": ""
+                        "snippet": "",
+                        // D7.1 reason surface: which index produced the
+                        // hit and which query terms it matched.
+                        "matched_terms": hit.terms,
+                        "sources": ["bm25"],
+                        "content_type": content_type(&hit.doc_id).key(),
                     })
                 })
                 .collect();
 
-            Ok(json!({ "query": query, "hits": hits }))
+            Ok(json!({
+                "query": query,
+                "hits": hits,
+                "date_unknown_skipped": date_unknown_skipped,
+            }))
         }
     });
 
     pollster::block_on(registry.register(capability))
+}
+
+/// Parse the optional `filters` input object (D7.2). Unknown keys fail
+/// typed — a filter typo that silently matched everything would be an
+/// invisible bug.
+fn parse_search_filters(value: Option<&Value>) -> Result<Option<SearchFilters>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let object = value.as_object().ok_or("filters must be an object")?;
+    let mut filters = SearchFilters::default();
+    for (key, field) in object {
+        match key.as_str() {
+            "directory" => {
+                let directory = field
+                    .as_str()
+                    .filter(|dir| !dir.trim().is_empty())
+                    .ok_or("filters.directory must be a non-empty string")?;
+                filters.directory = Some(directory.trim().to_string());
+            }
+            "type" => {
+                let key = field.as_str().ok_or("filters.type must be a string")?;
+                let kind = ContentType::from_key(key).ok_or_else(|| {
+                    format!(
+                        "filters.type '{key}' is not a content type \
+                             (document, note, image, code, other)"
+                    )
+                })?;
+                filters.content_type = Some(kind);
+            }
+            "after" => {
+                filters.after = Some(
+                    parse_iso_date_utc(
+                        field
+                            .as_str()
+                            .ok_or("filters.after must be an ISO date string")?,
+                    )
+                    .ok_or("filters.after must be an ISO date (YYYY-MM-DD)")?,
+                );
+            }
+            "before" => {
+                filters.before = Some(
+                    parse_iso_date_utc(
+                        field
+                            .as_str()
+                            .ok_or("filters.before must be an ISO date string")?,
+                    )
+                    .ok_or("filters.before must be an ISO date (YYYY-MM-DD)")?,
+                );
+            }
+            other => return Err(format!("unknown filter '{other}'")),
+        }
+    }
+    Ok(Some(filters))
+}
+
+/// Parse an ISO `YYYY-MM-DD` date to unix seconds (UTC midnight). Pure
+/// and dependency-free — proleptic Gregorian via days-from-civil.
+fn parse_iso_date_utc(value: &str) -> Option<i64> {
+    let mut parts = value.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let month_days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if day < 1 || day > month_days[(month - 1) as usize] {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil, inline: months 3..14 roll into
+    // the previous civil year so leap day is always the era's tail.
+    let year_shifted = if month <= 2 { year - 1 } else { year };
+    let era = year_shifted.div_euclid(400);
+    let year_of_era = year_shifted - era * 400;
+    let month_shifted = (month + 9) % 12;
+    let day_of_year = (153 * month_shifted + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * 86_400)
 }
 
 /// Registry names for the stage-2 model-backed capabilities. Natural
@@ -802,5 +1036,174 @@ mod tests {
             }
             other => panic!("expected CapabilityFailed, got {other:?}"),
         }
+    }
+
+    // ---- D7.1/D7.2: reason surface, filters, dates ----
+
+    /// A corpus with dates recorded for the date-filter tests: two docs
+    /// dated, one deliberately without a date.
+    fn service_with_dated_corpus() -> Arc<SearchService> {
+        let service = Arc::new(SearchService::new());
+        service.add_document_with_meta(
+            "~/scans/invoice-jan.pdf",
+            "invoice total due",
+            DocMeta {
+                modified: Some(parse_iso_date_utc("2026-01-15").unwrap()),
+            },
+        );
+        service.add_document_with_meta(
+            "~/scans/invoice-jun.pdf",
+            "invoice total due",
+            DocMeta {
+                modified: Some(parse_iso_date_utc("2026-06-15").unwrap()),
+            },
+        );
+        // No date recorded at index time.
+        service.add_document("~/notes/invoice-list.md", "invoice total due");
+        service
+    }
+
+    fn registry_with(service: Arc<SearchService>) -> Arc<CapabilityRegistry> {
+        let registry = Arc::new(CapabilityRegistry::new());
+        register_search_capability(&registry, service, Scope::new(TEST_SCOPE))
+            .expect("search capability registers");
+        registry
+    }
+
+    #[tokio::test]
+    async fn hits_carry_reason_surface() {
+        let registry = registry_with(service_with_corpus());
+        let user = Principal::new("test.shell");
+        soryn_core::grant_scope(&registry, user.clone(), Scope::new(TEST_SCOPE));
+
+        let out = registry
+            .invoke(SEARCH_CAPABILITY, &user, json!({ "query": "globex" }))
+            .await
+            .unwrap();
+        let hit = &out["hits"][0];
+        assert_eq!(hit["path"], json!("~/scans/invoice-2024-002.pdf"));
+        // Reason line inputs: the scoring side plus the exact terms.
+        assert_eq!(hit["sources"], json!(["bm25"]));
+        assert_eq!(hit["matched_terms"], json!(["globex"]));
+        assert_eq!(hit["content_type"], json!("document"));
+    }
+
+    #[tokio::test]
+    async fn directory_filter_narrows_after_scoring() {
+        let registry = registry_with(service_with_corpus());
+        let user = Principal::new("test.shell");
+        soryn_core::grant_scope(&registry, user.clone(), Scope::new(TEST_SCOPE));
+
+        let out = registry
+            .invoke(
+                SEARCH_CAPABILITY,
+                &user,
+                json!({
+                    "query": "invoice total",
+                    "filters": { "directory": "~/scans" }
+                }),
+            )
+            .await
+            .unwrap();
+        let hits = out["hits"].as_array().unwrap();
+        assert!(hits
+            .iter()
+            .all(|hit| hit["path"].as_str().unwrap().starts_with("~/scans")));
+        assert_eq!(out["date_unknown_skipped"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn type_filter_matches_the_classifier() {
+        let registry = registry_with(service_with_corpus());
+        let user = Principal::new("test.shell");
+        soryn_core::grant_scope(&registry, user.clone(), Scope::new(TEST_SCOPE));
+
+        let out = registry
+            .invoke(
+                SEARCH_CAPABILITY,
+                &user,
+                json!({
+                    "query": "vacation lisbon photos",
+                    "filters": { "type": "note" }
+                }),
+            )
+            .await
+            .unwrap();
+        let hits = out["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["path"], json!("~/notes/lisbon.md"));
+    }
+
+    #[tokio::test]
+    async fn date_filter_excludes_unknown_dates_and_reports_them() {
+        let registry = registry_with(service_with_dated_corpus());
+        let user = Principal::new("test.shell");
+        soryn_core::grant_scope(&registry, user.clone(), Scope::new(TEST_SCOPE));
+
+        let out = registry
+            .invoke(
+                SEARCH_CAPABILITY,
+                &user,
+                json!({
+                    "query": "invoice",
+                    "filters": { "after": "2026-01-01", "before": "2026-02-01" }
+                }),
+            )
+            .await
+            .unwrap();
+        let hits = out["hits"].as_array().unwrap();
+        // Only the January-dated scan is verifiably in range.
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["path"], json!("~/scans/invoice-jan.pdf"));
+        // The undated note is not silently gone: the response says so.
+        assert_eq!(out["date_unknown_skipped"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn unknown_type_key_or_date_is_a_typed_error() {
+        let registry = registry_with(service_with_corpus());
+        let user = Principal::new("test.shell");
+        soryn_core::grant_scope(&registry, user.clone(), Scope::new(TEST_SCOPE));
+
+        let err = registry
+            .invoke(
+                SEARCH_CAPABILITY,
+                &user,
+                json!({ "query": "q", "filters": { "type": "video" } }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not a content type"), "{err}");
+
+        let err = registry
+            .invoke(
+                SEARCH_CAPABILITY,
+                &user,
+                json!({ "query": "q", "filters": { "after": "2026-13-40" } }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("YYYY-MM-DD"), "{err}");
+
+        let err = registry
+            .invoke(
+                SEARCH_CAPABILITY,
+                &user,
+                json!({ "query": "q", "filters": { "kind": "note" } }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown filter"), "{err}");
+    }
+
+    #[test]
+    fn iso_dates_parse_to_utc_midnight() {
+        assert_eq!(parse_iso_date_utc("1970-01-01"), Some(0));
+        assert_eq!(parse_iso_date_utc("2026-01-01"), Some(1_767_225_600));
+        // Leap day exists in leap years, not in common ones.
+        assert!(parse_iso_date_utc("2024-02-29").is_some());
+        assert_eq!(parse_iso_date_utc("2023-02-29"), None);
+        assert_eq!(parse_iso_date_utc("2026-00-10"), None);
+        assert_eq!(parse_iso_date_utc("not-a-date"), None);
     }
 }

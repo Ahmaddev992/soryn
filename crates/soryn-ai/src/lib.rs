@@ -24,6 +24,9 @@ pub mod chat;
 /// Model-directory configuration (D5.4): `soryn.toml` `[models]` table
 /// with `SORYN_*_MODEL_DIR` env override.
 pub mod config;
+/// Content-type classification for indexed paths (D7.1): one classifier
+/// for the capability output, the shell grouping, and the type filter.
+pub mod content_type;
 pub mod embeddings;
 /// Feature-gated ONNX embedding encoder (feature `embeddings`); compiles
 /// to nothing without it, exactly like `chat`, `transcribe`, `vision`.
@@ -52,7 +55,7 @@ pub use backend::{
     BackendInfo, BackendStatus, ChatBackend, ChatDelta, EmbeddingBackend, ImageEmbeddingBackend,
     OcrBackend, Transcript, TranscriptionBackend, UnavailableBackend,
 };
-pub use bm25::{Bm25Index, DEFAULT_B, DEFAULT_K1};
+pub use bm25::{Bm25Index, ScoredMatch, DEFAULT_B, DEFAULT_K1};
 pub use capability::{
     chat_backend_from_dirs, embedding_backend_from_dirs, ocr_backend_from_dirs,
     register_chat_capability, register_embed_text_capability, register_search_capability,
