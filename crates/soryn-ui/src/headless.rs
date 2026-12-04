@@ -62,11 +62,12 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
         AuroraScene::new(particles, 42, MotionPolicy::Animated),
     );
     let registry = assembly.registry;
-    let backend = CoreBackend::new(
+    let mut backend = CoreBackend::new(
         Arc::clone(&registry),
         Arc::new(soryn_core::FallbackPlanner),
         soryn_core::Principal::new("soryn.shell"),
     );
+    backend.with_scene_state(Arc::clone(&assembly.scene));
     backend.grant_shell_scope();
     // The kernel capabilities each require their own `native.<kernel>`
     // scope; the scripted session models the user approving the shell's

@@ -16,14 +16,16 @@ mod preset;
 mod style;
 
 pub use preset::{
-    is_preset_path, CameraSection, CompositingSection, MaterialsSection, ParticleMaterial,
-    PresetError, ScenePreset, DEFAULT_PRESET_NAME, PRESET_FILE_EXTENSION, SCHEMA_VERSION,
+    builtin_presets, is_preset_path, CameraSection, CompositingSection, MaterialsSection,
+    ParticleMaterial, PresetError, ScenePreset, DEFAULT_PRESET_NAME, PRESET_FILE_EXTENSION,
+    SCHEMA_VERSION,
 };
 pub use style::{SceneStyle, PARTICLE_CAPACITY};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preset::{CALM_PRESET_TOML, HIGH_CONTRAST_PRESET_TOML, REDUCED_MOTION_PRESET_TOML};
     use serde_json::json;
 
     fn json_preset(value: serde_json::Value) -> ScenePreset {
@@ -178,6 +180,70 @@ mod tests {
                 .kind(),
             "parse"
         );
+    }
+
+    #[test]
+    fn every_builtin_validates_through_the_loader() {
+        // The stage-8 builtins are loader outputs; this pins the contract
+        // against a future edit that authors a builtin by hand. The
+        // default preset carries an omitted particle_count/seed (it IS
+        // the fresh-assembly look); the stage-8 set pins both.
+        let builtins = builtin_presets();
+        assert_eq!(builtins.len(), 4);
+        assert_eq!(builtins[0].name, DEFAULT_PRESET_NAME);
+        for (index, preset) in builtins.iter().enumerate() {
+            preset
+                .validate()
+                .unwrap_or_else(|error| panic!("builtin #{index} must validate: {error}"));
+            assert_eq!(preset.schema_version, SCHEMA_VERSION);
+        }
+        assert_eq!(
+            builtins[1].name, "calm",
+            "order: default, calm, high-contrast, reduced-motion"
+        );
+        assert_eq!(builtins[2].name, "high-contrast");
+        assert_eq!(builtins[3].name, "reduced-motion");
+        // A theme is a look, not a reseed: the stage-8 builtins omit
+        // particle_count/seed, so switching keeps the live particle field.
+        for preset in &builtins[1..] {
+            assert!(preset.compositing.particle_count.is_none());
+            assert!(preset.compositing.seed.is_none());
+        }
+    }
+
+    #[test]
+    fn builtin_looks_differ_from_the_default() {
+        // Each stage-8 builtin must actually change the look — a theme
+        // identical to the default would be a silent no-op button.
+        let default = ScenePreset::aurora_default();
+        for (name, builtin) in [
+            (
+                "calm",
+                ScenePreset::from_toml_str(CALM_PRESET_TOML).unwrap(),
+            ),
+            (
+                "high-contrast",
+                ScenePreset::from_toml_str(HIGH_CONTRAST_PRESET_TOML).unwrap(),
+            ),
+            (
+                "reduced-motion",
+                ScenePreset::from_toml_str(REDUCED_MOTION_PRESET_TOML).unwrap(),
+            ),
+        ] {
+            assert_ne!(
+                builtin, default,
+                "builtin '{name}' must differ from the default look"
+            );
+        }
+    }
+
+    #[test]
+    fn reduced_motion_builtin_demands_no_motion() {
+        // The look itself is motion-free: zero drift speed and amplitude.
+        // (The motion POLICY is not a preset field — it stays OS-driven.)
+        let reduced = ScenePreset::from_toml_str(REDUCED_MOTION_PRESET_TOML).unwrap();
+        assert_eq!(reduced.compositing.drift_speed, 0.0);
+        assert_eq!(reduced.compositing.drift_amplitude, 0.0);
     }
 
     #[test]

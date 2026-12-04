@@ -10,6 +10,9 @@ authors.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Stage 8 (D8.1): the boot-restore path logs a stale persisted theme
+# (warn, default look) instead of failing startup.
+tracing.workspace = true
 # D4.1: scene presets parse as TOML files (the plugin.toml house pattern)
 # and as JSON capability input; both go through the same typed loader.
 toml = "0.8"

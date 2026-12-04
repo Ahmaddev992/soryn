@@ -23,6 +23,7 @@ use super::{
 
 use crate::scene::model::AuroraScene;
 use crate::scene::preset::ScenePresetState;
+use crate::view::theme::motion_for_theme;
 
 /// The scope a capability must require for the shell principal to invoke
 /// it, and the one the shell's own session is granted at startup.
@@ -42,6 +43,12 @@ pub struct CoreBackend {
     /// what `SORYN_TIER` overrides. Shared with the shell; never the
     /// enforcement source (that is the registry's entitlement handle).
     settings: Arc<soryn_core::SettingsStore>,
+    /// The live scene state (stage 8, D8.1): the preset state the frame
+    /// loop pumps and `scene.preset.apply` mutates. Held for the theme
+    /// motion pairing (`set_scene_motion`) and the builtin list; applies
+    /// themselves still go through the registry capability — the one
+    /// gate — never through this handle directly.
+    scene: Option<Arc<crate::scene::preset::ScenePresetState>>,
 }
 
 impl CoreBackend {
@@ -74,7 +81,113 @@ impl CoreBackend {
             executor,
             principal,
             settings,
+            // Assemblies that own the scene state attach it (with_scene);
+            // registry-only constructions (tests, tooling) run themeless.
+            scene: None,
         }
+    }
+
+    /// Attach the live scene state — the same `Arc` the frame loop pumps
+    /// and `scene.preset.apply` mutates. Called by the composition root
+    /// right after `assemble_shell`; without it the theme motion pairing
+    /// degrades typed (the capability's apply path still works).
+    pub fn with_scene_state(&mut self, scene: Arc<crate::scene::preset::ScenePresetState>) {
+        self.scene = Some(scene);
+    }
+
+    /// The built-in scene preset names, for the shell's theme row.
+    pub fn scene_builtin_names(&self) -> Vec<String> {
+        self.scene
+            .as_ref()
+            .map(|state| state.builtin_names())
+            .unwrap_or_default()
+    }
+
+    /// Mirror the user's theme choice onto the scene's motion policy
+    /// (stage 8, D8.1): `reduced-motion` sets [`MotionPolicy::Reduced`],
+    /// any other theme restores [`MotionPolicy::Animated`]. The freeze
+    /// stays structural in the model's `advance` — this only records the
+    /// user's choice on the scene the frame loop pumps. A backend built
+    /// without scene state is a typed no-op error, never a silent one.
+    pub fn set_scene_motion(&self, theme: &str) -> Result<(), BackendError> {
+        let scene = self
+            .scene
+            .as_ref()
+            .ok_or_else(|| BackendError::Unavailable {
+                reason: "scene state not attached to this backend".to_string(),
+            })?;
+        scene.set_motion(motion_for_theme(theme));
+        Ok(())
+    }
+
+    /// Stage 8 (D8.1): apply a built-in theme by name and persist the
+    /// choice. The apply goes through `registry.invoke` — the same gate
+    /// every capability takes (policy, scope, tier) — then the motion
+    /// pairing runs, then the settings store persists. Order matters:
+    /// a denied apply never persists, and a failed save leaves the
+    /// applied look live while surfacing the error typed.
+    pub fn apply_theme(&self, theme: String) -> BackendFuture<String> {
+        let registry = Arc::clone(&self.registry);
+        let principal = self.principal.clone();
+        let settings = Arc::clone(&self.settings);
+        let scene = self.scene.clone();
+        Box::pin(async move {
+            registry
+                .invoke(
+                    crate::backend::scene_bridge::SCENE_PRESET_APPLY_CAPABILITY,
+                    &principal,
+                    json!({ "name": theme }),
+                )
+                .await
+                .map_err(Self::map_core_error)?;
+            if let Some(scene) = &scene {
+                scene.set_motion(motion_for_theme(&theme));
+            }
+            settings
+                .update(|s| s.set_theme(theme.clone()))
+                .await
+                .map_err(|error| BackendError::Unavailable {
+                    reason: error.to_string(),
+                })?;
+            Ok(theme)
+        })
+    }
+
+    /// Stage 8 (D8.1): the boot restore — re-apply the persisted theme
+    /// so the look comes back without a restart-bound re-selection.
+    /// `None` (not an error) when nothing is persisted or the persisted
+    /// name no longer applies: a stale theme must never block startup,
+    /// matching the zero-config no-lockout rule. The failure is logged,
+    /// the shell stays on the default look.
+    pub fn restore_theme(&self) -> BackendFuture<Option<String>> {
+        let registry = Arc::clone(&self.registry);
+        let principal = self.principal.clone();
+        let settings = Arc::clone(&self.settings);
+        let scene = self.scene.clone();
+        Box::pin(async move {
+            let Some(theme) = settings.get().await.theme().map(str::to_string) else {
+                return Ok(None);
+            };
+            let applied = registry
+                .invoke(
+                    crate::backend::scene_bridge::SCENE_PRESET_APPLY_CAPABILITY,
+                    &principal,
+                    json!({ "name": theme }),
+                )
+                .await;
+            if let Err(error) = applied {
+                tracing::warn!(
+                    theme = %theme,
+                    error = %error,
+                    "persisted scene theme did not apply; staying on the default look"
+                );
+                return Ok(None);
+            }
+            if let Some(scene) = &scene {
+                scene.set_motion(motion_for_theme(&theme));
+            }
+            Ok(Some(theme))
+        })
     }
 
     /// The principal this shell acts as.
@@ -84,12 +197,21 @@ impl CoreBackend {
 
     /// Grant the shell session its scope — the user-approval shortcut for
     /// the shell's own built-ins; plugins and automations get theirs
-    /// through the approval flow instead.
+    /// through the approval flow instead. Stage 8 (D8.1): the shell's
+    /// theme presses drive `scene.preset.apply`, so the scene scope is
+    /// part of the shell grant — the registry gate (policy, tier) still
+    /// runs on every press; a signed admin policy denying the capability
+    /// renders as the palette's typed denial, never a bypass.
     pub fn grant_shell_scope(&self) {
         soryn_core::grant_scope(
             &self.registry,
             self.principal.clone(),
             soryn_core::Scope::new(SHELL_SCOPE),
+        );
+        soryn_core::grant_scope(
+            &self.registry,
+            self.principal.clone(),
+            soryn_core::Scope::new(crate::backend::scene_bridge::SCENE_PRESET_APPLY_CAPABILITY),
         );
     }
 
@@ -280,6 +402,14 @@ impl ShellBackend for CoreBackend {
 
     fn invoke_capability(&self, name: String, input: Value) -> BackendFuture<Value> {
         self.invoke_by_name(name, input)
+    }
+
+    fn apply_theme(&self, theme: String) -> BackendFuture<String> {
+        self.apply_theme(theme)
+    }
+
+    fn restore_theme(&self) -> BackendFuture<Option<String>> {
+        self.restore_theme()
     }
 
     fn tier_state(&self) -> BackendFuture<TierStateSnapshot> {

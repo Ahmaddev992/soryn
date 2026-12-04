@@ -54,6 +54,94 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// `scene.preset.apply`. Stage 8 (scene theming) ships the full set.
 pub const DEFAULT_PRESET_NAME: &str = "aurora-default";
 
+/// The stage-8 built-in presets, authored as TOML and parsed through
+/// [`ScenePreset::from_toml_str`] — the built-ins are loader outputs, not
+/// hand-built structs, so a builtin can never carry a field the loader
+/// would reject. Stage-8's three looks: a calm palette, a high-contrast
+/// variant, and the reduced-motion look (drift parameters at zero; the
+/// motion policy itself stays OS-driven and structural — see the model).
+pub(crate) const CALM_PRESET_TOML: &str = "\
+schema_version = 1
+name = \"calm\"
+
+[camera]
+zoom = 1.0
+
+[materials]
+gradient_start = [0.05, 0.06, 0.11]
+gradient_end = [0.09, 0.08, 0.15]
+
+[materials.particle]
+color = [0.18, 0.24, 0.32]
+alpha = 0.25
+
+[compositing]
+clear_color = [0.02, 0.03, 0.06]
+drift_amplitude = 0.04
+drift_speed = 0.02
+";
+
+pub(crate) const HIGH_CONTRAST_PRESET_TOML: &str = "\
+schema_version = 1
+name = \"high-contrast\"
+
+[camera]
+zoom = 1.0
+
+[materials]
+gradient_start = [0.01, 0.01, 0.02]
+gradient_end = [0.03, 0.03, 0.05]
+
+[materials.particle]
+color = [0.85, 0.88, 0.95]
+alpha = 0.85
+
+[compositing]
+clear_color = [0.0, 0.0, 0.0]
+drift_amplitude = 0.10
+drift_speed = 0.05
+";
+
+pub(crate) const REDUCED_MOTION_PRESET_TOML: &str = "\
+schema_version = 1
+name = \"reduced-motion\"
+
+[camera]
+zoom = 1.0
+
+[materials]
+gradient_start = [0.04, 0.05, 0.09]
+gradient_end = [0.08, 0.07, 0.13]
+
+[materials.particle]
+color = [0.16, 0.20, 0.26]
+alpha = 0.30
+
+[compositing]
+clear_color = [0.02, 0.02, 0.05]
+drift_amplitude = 0.0
+drift_speed = 0.0
+";
+
+/// Every built-in preset this build ships: the stage-0 default first (the
+/// fresh-assembly look), then the stage-8 set. Each is parsed and
+/// validated through the same loader a pack preset goes through; a
+/// builtin that failed validation would panic at construction — a bug
+/// caught at the first scene assembly, never shipped silently.
+pub fn builtin_presets() -> Vec<ScenePreset> {
+    let mut builtins = vec![ScenePreset::aurora_default()];
+    for (name, toml) in [
+        ("calm", CALM_PRESET_TOML),
+        ("high-contrast", HIGH_CONTRAST_PRESET_TOML),
+        ("reduced-motion", REDUCED_MOTION_PRESET_TOML),
+    ] {
+        let preset = ScenePreset::from_toml_str(toml)
+            .unwrap_or_else(|error| panic!("built-in preset '{name}' must validate: {error}"));
+        builtins.push(preset);
+    }
+    builtins
+}
+
 /// Typed preset failures. The `kind()` tag leads the capability's error
 /// string so executor traces and the shell see a structured tag, not a
 /// bare message (house error discipline).
