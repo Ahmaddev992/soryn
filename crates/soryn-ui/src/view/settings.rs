@@ -1,0 +1,298 @@
+//! Settings view-model (D9.1): the one indexed settings view and its
+//! deep-link targets.
+//!
+//! Pure view-model, widget-free — the iced projection lives in
+//! `crate::shell`, same as the tier and catalog panels. The view is an
+//! index of sections; every section is a deep-link target that resolves
+//! to real configuration (the registry surfaces, catalog panel, theme
+//! presets, analytics-privacy stop, lab endpoint), never a placeholder.
+//! Each section documents its env override inline — the resolution
+//! order lives in `soryn-core` (config path, tier, usage-off), and this
+//! surface only reports it.
+//!
+//! Nothing here decides permissions: what a section shows is what the
+//! backend read (a settings snapshot), and actions route through the
+//! same backend bridge the rest of the shell uses.
+
+/// The settings view's index. One section per deep-link target; the
+/// order is the display order — tier first (the surface most linked
+/// from), backup last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    /// Tier and upgrade — deep-links to the tier panel's surfaces: the
+    /// current tier, the upgrade action, license import.
+    #[default]
+    TierUpgrade,
+    /// Plugin catalog — the catalog URL setting and its override, with
+    /// the browse action's home on the catalog panel.
+    Catalog,
+    /// Scene presets — the active theme, the four first-party choices,
+    /// the `MotionPolicy::Reduced` note.
+    Presets,
+    /// Analytics privacy — the usage-recording stop. Session-local
+    /// events only; off means the quick actions render their honest
+    /// empty state.
+    AnalyticsPrivacy,
+    /// Lab endpoint — the `SORYN_LAB_ENDPOINT` configuration the lab
+    /// sidecar registers behind (unset is the honest unavailable state,
+    /// not an error).
+    LabEndpoint,
+    /// Backup & migration (D9.2) — signed export/import of the local
+    /// settings file.
+    Backup,
+}
+
+impl SettingsSection {
+    /// Every section, in display/index order.
+    pub const ALL: [SettingsSection; 6] = [
+        SettingsSection::TierUpgrade,
+        SettingsSection::Catalog,
+        SettingsSection::Presets,
+        SettingsSection::AnalyticsPrivacy,
+        SettingsSection::LabEndpoint,
+        SettingsSection::Backup,
+    ];
+
+    /// The section's index label as the view renders it (`1.` … `6.`).
+    pub fn index_number(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|s| *s == self)
+            .expect("every section appears in ALL")
+            + 1
+    }
+
+    /// The section title.
+    pub fn title(self) -> &'static str {
+        match self {
+            SettingsSection::TierUpgrade => "Tier & upgrade",
+            SettingsSection::Catalog => "Plugin catalog",
+            SettingsSection::Presets => "Scene presets",
+            SettingsSection::AnalyticsPrivacy => "Analytics privacy",
+            SettingsSection::LabEndpoint => "Lab endpoint",
+            SettingsSection::Backup => "Backup & migration",
+        }
+    }
+
+    /// The env override that resolves this section's configuration,
+    /// documented inline per the D9.1 acceptance — the same strings the
+    /// docs table carries, derived from one place.
+    pub fn env_override(self) -> &'static str {
+        match self {
+            SettingsSection::TierUpgrade => "SORYN_TIER overrides the persisted tier for a run; SORYN_CHECKOUT_URL points the upgrade action at another checkout; SORYN_CONFIG moves the whole soryn.toml",
+            SettingsSection::Catalog => "SORYN_CATALOG_URL overrides the persisted catalog URL at browse time; SORYN_CONFIG moves the whole soryn.toml",
+            SettingsSection::Presets => "SORYN_CONFIG moves the whole soryn.toml (the persisted theme lives in its [settings] section)",
+            SettingsSection::AnalyticsPrivacy => "SORYN_USAGE_OFF=1 stops usage recording for the run, file or no file",
+            SettingsSection::LabEndpoint => "SORYN_LAB_ENDPOINT configures the lab sidecar (unix socket path or host:port); unset is the honest unavailable state",
+            SettingsSection::Backup => "SORYN_CONFIG moves the settings file and the machine-local export key together; SORYN_LICENSE_PUBKEY stays license-side and is never read here",
+        }
+    }
+
+    /// The one-line summary of what the section's deep link resolves to.
+    pub fn resolves_to(self) -> &'static str {
+        match self {
+            SettingsSection::TierUpgrade => {
+                "tier panel: current tier, upgrade checkout, license import"
+            }
+            SettingsSection::Catalog => "catalog panel: browse/install the signed plugin catalog",
+            SettingsSection::Presets => {
+                "theme row + scene presets: calm, high-contrast, reduced-motion"
+            }
+            SettingsSection::AnalyticsPrivacy => {
+                "usage-recording stop: session events stay in memory and stop being recorded"
+            }
+            SettingsSection::LabEndpoint => {
+                "lab sidecar configuration: analytics pipelines register behind the endpoint"
+            }
+            SettingsSection::Backup => "signed export/import of this machine's settings (no cloud)",
+        }
+    }
+}
+
+/// What the backend's settings read reported, as the sections render it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SettingsSnapshot {
+    /// The persisted theme name, if any (empty/absent = default look).
+    pub theme: Option<String>,
+    /// The configured checkout URL, if any — empty is the honest
+    /// "checkout not set up" state, per the tier panel's rule.
+    pub checkout_configured: bool,
+    /// The configured catalog URL, if any.
+    pub catalog_url: Option<String>,
+    /// Whether session usage recording is on (the analytics-privacy
+    /// stop's state). Default ON.
+    pub usage_recording: bool,
+    /// Whether a lab sidecar endpoint is configured (env only — the
+    /// lab reads `SORYN_LAB_ENDPOINT` at assembly).
+    pub lab_endpoint_configured: bool,
+}
+
+/// The signed transfer's last outcome (D9.2). Each state maps to a
+/// visible line in the Backup section; nothing here applies bytes —
+/// verification and application live in soryn-core and the bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TransferState {
+    /// Nothing attempted yet (or the section was reopened).
+    #[default]
+    Idle,
+    /// An export succeeded; the message carries the written path.
+    Exported(String),
+    /// An export failed; the typed reason is rendered.
+    ExportFailed(String),
+    /// An import verified and applied; the summary says what moved.
+    Imported(String),
+    /// An import was rejected — mutated, wrong version, malformed. The
+    /// typed reason is rendered and nothing was applied (verify-before-
+    /// apply in soryn-core).
+    ImportRejected(String),
+    /// A picked file could not be read at all (permissions, removal).
+    /// Distinct from a rejection: the file never got far enough to be
+    /// judged.
+    ImportUnreadable(String),
+}
+
+/// The settings view's state: open/closed, the active section, the
+/// snapshot the sections render, and the transfer state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SettingsView {
+    open: bool,
+    active: SettingsSection,
+    snapshot: Option<SettingsSnapshot>,
+    transfer: TransferState,
+}
+
+impl SettingsView {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Deep-link entry: open the view directly on a section. This is
+    /// the resolution path the acceptance names — a deep link from any
+    /// surface lands on the indexed view at the right section.
+    pub fn deep_link(&mut self, section: SettingsSection) {
+        self.open = true;
+        self.active = section;
+    }
+
+    /// Toggle the view from the status-bar button (opens at the index).
+    pub fn toggle(&mut self) {
+        self.open = !self.open;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn active_section(&self) -> SettingsSection {
+        self.active
+    }
+
+    /// Navigate the index.
+    pub fn select(&mut self, section: SettingsSection) {
+        self.active = section;
+    }
+
+    /// The backend snapshot landed.
+    pub fn snapshot_loaded(&mut self, snapshot: SettingsSnapshot) {
+        self.snapshot = Some(snapshot);
+    }
+
+    /// The snapshot the sections render, if a read has landed. A
+    /// section renders its honest loading state before that — nothing
+    /// guessed.
+    pub fn snapshot(&self) -> Option<&SettingsSnapshot> {
+        self.snapshot.as_ref()
+    }
+
+    /// The transfer state (the Backup section's outcome line).
+    pub fn transfer(&self) -> &TransferState {
+        &self.transfer
+    }
+
+    /// Record a transfer outcome (export/import states above).
+    pub fn transfer_finished(&mut self, state: TransferState) {
+        self.transfer = state;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_lists_every_section_in_order() {
+        let sections = SettingsSection::ALL;
+        assert_eq!(sections.len(), 6);
+        assert_eq!(sections[0], SettingsSection::TierUpgrade);
+        assert_eq!(sections[5], SettingsSection::Backup);
+        // Index numbers are 1-based and complete.
+        for (position, section) in sections.iter().enumerate() {
+            assert_eq!(section.index_number(), position + 1);
+        }
+    }
+
+    #[test]
+    fn every_section_documents_an_env_override_and_target() {
+        for section in SettingsSection::ALL {
+            assert!(!section.env_override().is_empty());
+            assert!(!section.resolves_to().is_empty());
+            // The lab section's override names the real env var.
+        }
+        assert!(SettingsSection::LabEndpoint
+            .env_override()
+            .contains("SORYN_LAB_ENDPOINT"));
+        assert!(SettingsSection::AnalyticsPrivacy
+            .env_override()
+            .contains("SORYN_USAGE_OFF"));
+    }
+
+    #[test]
+    fn deep_link_opens_at_the_requested_section() {
+        let mut view = SettingsView::new();
+        assert!(!view.is_open());
+        view.deep_link(SettingsSection::AnalyticsPrivacy);
+        assert!(view.is_open());
+        assert_eq!(view.active_section(), SettingsSection::AnalyticsPrivacy);
+        // A second deep link re-targets without closing.
+        view.deep_link(SettingsSection::Backup);
+        assert!(view.is_open());
+        assert_eq!(view.active_section(), SettingsSection::Backup);
+        view.close();
+        assert!(!view.is_open());
+    }
+
+    #[test]
+    fn snapshot_lands_once_and_sections_render_it() {
+        let mut view = SettingsView::new();
+        assert!(view.snapshot().is_none());
+        view.snapshot_loaded(SettingsSnapshot {
+            theme: Some("calm".to_string()),
+            checkout_configured: false,
+            catalog_url: Some("https://catalog.example.test/catalog.json".to_string()),
+            usage_recording: false,
+            lab_endpoint_configured: false,
+        });
+        let snapshot = view.snapshot().expect("snapshot loaded");
+        assert_eq!(snapshot.theme.as_deref(), Some("calm"));
+        assert!(!snapshot.checkout_configured);
+        assert!(!snapshot.usage_recording);
+    }
+
+    #[test]
+    fn transfer_state_round_trips() {
+        let mut view = SettingsView::new();
+        assert_eq!(view.transfer(), &TransferState::Idle);
+        view.transfer_finished(TransferState::Imported(
+            "flags, preferences, catalog, theme, saved searches".to_string(),
+        ));
+        assert!(matches!(view.transfer(), TransferState::Imported(_)));
+        view.transfer_finished(TransferState::ImportRejected(
+            "settings export failed signature verification".to_string(),
+        ));
+        assert!(matches!(view.transfer(), TransferState::ImportRejected(_)));
+    }
+}

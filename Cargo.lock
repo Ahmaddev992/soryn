@@ -5711,10 +5711,12 @@ name = "soryn-core"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "getrandom 0.2.17",
  "hex",
  "open",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "toml",
@@ -5841,6 +5843,7 @@ dependencies = [
  "soryn-native",
  "soryn-plugins",
  "soryn-scene-preset",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "toml",

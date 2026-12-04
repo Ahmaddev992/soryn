@@ -38,10 +38,32 @@ use tokio::sync::Mutex;
 use crate::config_path::default_config_path;
 use crate::error::{CoreError, CoreResult};
 
+impl Default for Settings {
+    /// The zero-config install: Free tier, every analytics-privacy
+    /// control at its honest default — recording ON (the feature works
+    /// zero-config; the privacy stop is a user action, not a default).
+    /// Hand-written so absent-file loads and serde-parsed files share
+    /// one source of defaults (the derived Default would default the
+    /// recording flag OFF — disagreeing with `default_true`).
+    fn default() -> Self {
+        Self {
+            tier: Tier::default(),
+            flags: Flags::default(),
+            preferences: Preferences::default(),
+            checkout_url: String::new(),
+            catalog_url: String::new(),
+            usage_recording: true,
+            theme: String::new(),
+            saved_searches: Vec::new(),
+        }
+    }
+}
+
 /// The `[settings]` section of `soryn.toml`. Every field optional in the
 /// file: a missing key falls back to its typed default, so new keys can
-/// ship without migrating existing files.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// ship without migrating existing files; the typed default is the
+/// zero-config install (Free tier, recording ON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     /// License tier state. Free until a signed license file (D6.3) says
     /// otherwise; `SORYN_TIER` overrides for CI.
@@ -69,6 +91,15 @@ pub struct Settings {
     /// browse time, not store-open time).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     catalog_url: String,
+    /// Analytics-privacy control (D9.1): whether the shell records its
+    /// session usage events for the palette's quick actions and the
+    /// lab timing pipelines. Default ON (the feature works zero-config);
+    /// OFF stops recording — the in-memory log empties and stays empty,
+    /// nothing is written anywhere (the log was never on disk), and the
+    /// quick actions render their honest empty state. `SORYN_USAGE_OFF=1`
+    /// overrides for CI. Session-local data only: no network anywhere.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    usage_recording: bool,
     /// The active scene theme (stage 8, D8.1): the name of the built-in
     /// scene preset the user selected — `aurora-default`, `calm`,
     /// `high-contrast`, or `reduced-motion`. Empty/absent is the default
@@ -166,6 +197,12 @@ impl Settings {
         self.flags.entries.insert(key.to_string(), value);
     }
 
+    /// How many feature flags are set (stage-9 D9.2: the import
+    /// summary's count — what moved, never its contents).
+    pub fn flag_count(&self) -> usize {
+        self.flags.entries.len()
+    }
+
     /// A preference's value: the map when set, else `default`.
     pub fn preference(&self, key: &str, default: bool) -> bool {
         self.preferences
@@ -178,6 +215,12 @@ impl Settings {
     /// Set a preference in memory; [`SettingsStore::save`] persists it.
     pub fn set_preference(&mut self, key: &str, value: bool) {
         self.preferences.entries.insert(key.to_string(), value);
+    }
+
+    /// How many preferences are set (stage-9 D9.2: the import
+    /// summary's count — what moved, never its contents).
+    pub fn preference_count(&self) -> usize {
+        self.preferences.entries.len()
     }
 
     /// The configured Paddle checkout URL (D6.5), if any. Read by the
@@ -200,6 +243,24 @@ impl Settings {
     pub fn catalog_url(&self) -> Option<&str> {
         let url = self.catalog_url.trim();
         (!url.is_empty()).then_some(url)
+    }
+
+    /// The analytics-privacy setting (D9.1): whether the shell records
+    /// session usage events. Default ON; OFF is the privacy stop.
+    pub fn usage_recording(&self) -> bool {
+        self.usage_recording
+    }
+
+    /// Set the analytics-privacy setting in memory;
+    /// [`SettingsStore::update`] persists it.
+    pub fn set_usage_recording(&mut self, enabled: bool) {
+        self.usage_recording = enabled;
+    }
+
+    /// Reset tier to the free default — the export path's entitlement
+    /// exclusion (D9.2): a settings backup never carries tier state.
+    pub(crate) fn reset_tier(&mut self) {
+        self.tier = Tier::Free;
     }
 
     /// Set the catalog URL in memory; [`SettingsStore::save`] persists
@@ -284,12 +345,40 @@ impl Settings {
                 other => tracing::warn!(value = %other, "ignoring unrecognized {TIER_ENV}"),
             }
         }
+        // Analytics-privacy override (D9.1): `SORYN_USAGE_OFF=1` stops
+        // usage recording for the run, file or no file. The same
+        // ignore-with-a-warning rule as the tier override — a typo in a
+        // CI env var never takes an install down.
+        if let Some(off) = env(USAGE_OFF_ENV) {
+            match off.trim() {
+                "1" | "true" => resolved.usage_recording = false,
+                "0" | "false" | "" => {}
+                other => {
+                    tracing::warn!(value = %other, "ignoring unrecognized {USAGE_OFF_ENV}")
+                }
+            }
+        }
         resolved
     }
 }
 
 /// Env override for tier state, the CI counterpart of `[settings] tier`.
 pub const TIER_ENV: &str = "SORYN_TIER";
+
+/// Env override for the analytics-privacy setting (D9.1): `SORYN_USAGE_OFF=1`
+/// stops session usage recording for the run — the CI counterpart of
+/// `[settings] usage_recording`. Any other value is ignored with a warning.
+pub const USAGE_OFF_ENV: &str = "SORYN_USAGE_OFF";
+
+/// Serde default for `usage_recording`: the field defaults ON.
+fn default_true() -> bool {
+    true
+}
+
+/// Serde skip condition for `usage_recording`: omit when at its default.
+fn is_true(value: &bool) -> bool {
+    *value
+}
 
 /// Saved-search list cap (D7.2): old entries drop oldest-first, so the
 /// `[settings]` section stays bounded no matter how much it is used.

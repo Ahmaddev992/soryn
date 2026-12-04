@@ -195,6 +195,101 @@ impl CoreBackend {
         &self.principal
     }
 
+    /// Stage 9 (D9.1): one snapshot of what the settings view renders —
+    /// persisted theme, checkout/catalog URLs, the usage-recording
+    /// stop's resolved state (file value, `SORYN_USAGE_OFF` applied),
+    /// and whether a lab endpoint is configured (`SORYN_LAB_ENDPOINT`
+    /// read at assembly; unset is the honest unavailable state).
+    pub fn settings_snapshot(&self) -> BackendFuture<crate::view::settings::SettingsSnapshot> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            let live = settings.get().await;
+            Ok(crate::view::settings::SettingsSnapshot {
+                theme: live.theme().map(str::to_string),
+                checkout_configured: live
+                    .checkout_url()
+                    .is_some_and(|url| !url.trim().is_empty()),
+                catalog_url: live
+                    .catalog_url()
+                    .filter(|url| !url.trim().is_empty())
+                    .map(str::to_string),
+                usage_recording: live.usage_recording(),
+                lab_endpoint_configured: std::env::var_os(soryn_lab::capability::LAB_ENDPOINT_ENV)
+                    .is_some_and(|v| !v.is_empty()),
+            })
+        })
+    }
+
+    /// Stage 9 (D9.1): persist the analytics-privacy stop. The store
+    /// writes the file; the shell's recording gate reads the resolved
+    /// value per event. No data is deleted — the stop is about the
+    /// future, not the past.
+    pub fn set_usage_recording(&self, enabled: bool) -> BackendFuture<()> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            settings
+                .update(|live| {
+                    live.set_usage_recording(enabled);
+                })
+                .await
+                .map(|_| ())
+                .map_err(|e| BackendError::Unavailable {
+                    reason: format!("usage-recording setting could not be saved: {e}"),
+                })
+        })
+    }
+
+    /// Stage 9 (D9.2): signed export bytes for the settings backup
+    /// file. The tier is dropped at the type level in soryn-core; the
+    /// machine-local key is created on first export. No dialog I/O
+    /// here — the shell owns the destination path.
+    pub fn export_settings(&self) -> BackendFuture<Vec<u8>> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            let live = settings.get().await;
+            let key =
+                soryn_core::settings_transfer::load_or_create_settings_key().map_err(|e| {
+                    BackendError::Unavailable {
+                        reason: format!("settings export key unavailable: {e}"),
+                    }
+                })?;
+            soryn_core::settings_transfer::export_settings_bytes(
+                &live,
+                &key,
+                crate::view::usage::now_ms(),
+            )
+            .map_err(|e| BackendError::Unavailable {
+                reason: format!("settings export failed: {e}"),
+            })
+        })
+    }
+
+    /// Stage 9 (D9.2): verify picked settings-backup bytes, then apply
+    /// what they carry. Verify-before-apply is structural — the bytes
+    /// are judged before a [`soryn_core::Settings`] value even exists
+    /// to apply — so a mutated file leaves the store untouched and
+    /// arrives here only as a typed error. On success the summary names
+    /// what moved (the live tier is never among it).
+    pub fn import_settings(&self, bytes: Vec<u8>) -> BackendFuture<String> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            let imported =
+                soryn_core::settings_transfer::verify_settings_bytes(&bytes).map_err(|e| {
+                    BackendError::CapabilityFailed {
+                        capability: "settings.import".to_string(),
+                        message: e.to_string(),
+                    }
+                })?;
+            let summary = settings_import_summary(&imported);
+            soryn_core::settings_transfer::apply_imported_settings(&settings, imported)
+                .await
+                .map_err(|e| BackendError::Unavailable {
+                    reason: format!("imported settings could not be applied: {e}"),
+                })?;
+            Ok(summary)
+        })
+    }
+
     /// Grant the shell session its scope — the user-approval shortcut for
     /// the shell's own built-ins; plugins and automations get theirs
     /// through the approval flow instead. Stage 8 (D8.1): the shell's
@@ -454,6 +549,22 @@ impl ShellBackend for CoreBackend {
         self.restore_theme()
     }
 
+    fn settings_snapshot(&self) -> BackendFuture<crate::view::settings::SettingsSnapshot> {
+        self.settings_snapshot()
+    }
+
+    fn set_usage_recording(&self, enabled: bool) -> BackendFuture<()> {
+        self.set_usage_recording(enabled)
+    }
+
+    fn export_settings(&self) -> BackendFuture<Vec<u8>> {
+        self.export_settings()
+    }
+
+    fn import_settings(&self, bytes: Vec<u8>) -> BackendFuture<String> {
+        self.import_settings(bytes)
+    }
+
     fn tier_state(&self) -> BackendFuture<TierStateSnapshot> {
         // Both reads are cheap shared-state snapshots: the registry's
         // entitlement handle (installed once at assembly, D6.2) and the
@@ -653,6 +764,40 @@ fn now_unix() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or_default()
+}
+
+/// Stage 9 (D9.2): the one honest line about what a verified import
+/// moved. Counts only — flags, preferences, URLs, theme, saved
+/// searches — never a tier (the import re-excludes it), never content
+/// invented from the payload.
+fn settings_import_summary(settings: &soryn_core::Settings) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if settings.flag_count() > 0 {
+        parts.push(format!("{} flag(s)", settings.flag_count()));
+    }
+    if settings.preference_count() > 0 {
+        parts.push(format!("{} preference(s)", settings.preference_count()));
+    }
+    if settings.checkout_url().is_some() {
+        parts.push("checkout URL".to_string());
+    }
+    if settings.catalog_url().is_some() {
+        parts.push("catalog URL".to_string());
+    }
+    if settings.theme().is_some() {
+        parts.push("theme".to_string());
+    }
+    if !settings.saved_searches().is_empty() {
+        parts.push(format!(
+            "{} saved search(es)",
+            settings.saved_searches().len()
+        ));
+    }
+    if parts.is_empty() {
+        "settings imported · nothing user-configured moved".to_string()
+    } else {
+        format!("settings imported · {}", parts.join(", "))
+    }
 }
 
 /// Map a plugin-crate error onto the shell's typed backend taxonomy.
@@ -1140,5 +1285,238 @@ mod tests {
             }
             other => panic!("expected PolicyDenied, got {other:?}"),
         }
+    }
+
+    // ---- Stage 9 (D9.1/D9.2): settings snapshot and signed transfer ----
+
+    /// Holds `SORYN_CONFIG` at a temp file path for the guard's
+    /// lifetime — the settings signing key resolves beside the config
+    /// file, so the machine-local key never lands in a real config
+    /// directory while the export tests run. A static lock serializes
+    /// the env-touching tests: the env is process-global and the rest
+    /// of the suite runs in parallel.
+    static SORYN_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ConfigDirGuard {
+        /// A file path inside the temp dir — `SORYN_CONFIG` names the
+        /// `soryn.toml`, and the key file lands beside it.
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _dir: tempfile::TempDir,
+        previous: Option<String>,
+    }
+
+    impl Drop for ConfigDirGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(prev) => std::env::set_var("SORYN_CONFIG", prev),
+                None => std::env::remove_var("SORYN_CONFIG"),
+            }
+        }
+    }
+
+    fn soryn_config_dir_guard() -> ConfigDirGuard {
+        let dir = tempfile::tempdir().expect("config tempdir");
+        let previous = std::env::var("SORYN_CONFIG").ok();
+        let lock = SORYN_CONFIG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        std::env::set_var("SORYN_CONFIG", dir.path().join("soryn.toml"));
+        ConfigDirGuard {
+            _lock: lock,
+            _dir: dir,
+            previous,
+        }
+    }
+
+    /// A temp-dir-backed backend with usage recording off, so the
+    /// snapshot's resolved value is observable without env-var races.
+    /// Never touches the machine's real config directory.
+    async fn settings_backend() -> (CoreBackend, tempfile::TempDir) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = soryn_core::SettingsStore::open_at(&temp.path().join("soryn.toml"))
+            .expect("fresh store");
+        store
+            .update(|s| s.set_usage_recording(false))
+            .await
+            .expect("save");
+        let registry = Arc::new(CapabilityRegistry::new());
+        let backend = CoreBackend::with_settings(
+            registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            Arc::new(store),
+        );
+        (backend, temp)
+    }
+
+    /// D9.1: the snapshot reports the store's resolved values — theme,
+    /// URLs, the recording stop — and the lab endpoint's env presence.
+    #[test]
+    fn settings_snapshot_reports_the_store() {
+        let (backend, _temp) = pollster::block_on(async {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let store = soryn_core::SettingsStore::open_at(&temp.path().join("soryn.toml"))
+                .expect("fresh store");
+            store
+                .update(|s| {
+                    s.set_theme("calm");
+                    s.set_catalog_url("https://catalog.example.test/catalog.json");
+                })
+                .await
+                .expect("save");
+            let registry = Arc::new(CapabilityRegistry::new());
+            let backend = CoreBackend::with_settings(
+                registry,
+                Arc::new(FallbackPlanner),
+                Principal::new("test.shell"),
+                Arc::new(store),
+            );
+            (backend, temp)
+        });
+        let snapshot = pollster::block_on(backend.settings_snapshot()).unwrap();
+        assert_eq!(snapshot.theme.as_deref(), Some("calm"));
+        assert_eq!(
+            snapshot.catalog_url.as_deref(),
+            Some("https://catalog.example.test/catalog.json")
+        );
+        assert!(!snapshot.checkout_configured);
+        assert!(snapshot.usage_recording, "default is on");
+    }
+
+    /// D9.1: the stop persists — a set of `false` flips the store, and
+    /// the next snapshot reports it.
+    #[tokio::test]
+    async fn usage_recording_stop_persists() {
+        let (backend, _temp) = settings_backend().await;
+        pollster::block_on(backend.set_usage_recording(true)).unwrap();
+        let snapshot = pollster::block_on(backend.settings_snapshot()).unwrap();
+        assert!(snapshot.usage_recording);
+        pollster::block_on(backend.set_usage_recording(false)).unwrap();
+        let snapshot = pollster::block_on(backend.settings_snapshot()).unwrap();
+        assert!(!snapshot.usage_recording);
+    }
+
+    /// D9.2 acceptance: export → verify → apply round-trips what the
+    /// user configured, through the backend methods — and the live
+    /// tier survives an import that claims a different one.
+    #[tokio::test]
+    async fn export_import_round_trips_through_the_backend() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = soryn_core::SettingsStore::open_at(&temp.path().join("soryn.toml"))
+            .expect("fresh store");
+        // The exporting machine's configuration (tier stays Free —
+        // tier never rides an export; see the reset at the type level).
+        store
+            .update(|s| {
+                s.set_theme("calm");
+                s.set_preference("confirm_before_execute", true);
+                s.set_catalog_url("https://catalog.example.test/catalog.json");
+            })
+            .await
+            .expect("save");
+
+        let registry = Arc::new(CapabilityRegistry::new());
+        let backend = CoreBackend::with_settings(
+            registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            Arc::new(store),
+        );
+
+        // The destination machine (a different store) imports the
+        // bytes: same paths, new file.
+        let dest_temp = tempfile::tempdir().expect("tempdir");
+        let dest = soryn_core::SettingsStore::open_at(&dest_temp.path().join("soryn.toml"))
+            .expect("fresh store");
+        let dest_registry = Arc::new(CapabilityRegistry::new());
+        let dest_backend = CoreBackend::with_settings(
+            dest_registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            Arc::new(dest),
+        );
+
+        let bytes = {
+            // The export key resolves beside the config file
+            // (`SORYN_CONFIG`); the test points it at a temp dir so the
+            // machine-local key never lands in a real config directory.
+            let _guard = soryn_config_dir_guard();
+            pollster::block_on(backend.export_settings()).unwrap()
+        };
+        let summary = pollster::block_on(dest_backend.import_settings(bytes)).unwrap();
+        assert!(summary.contains("theme"), "summary: {summary}");
+
+        let live = dest_backend.settings.get().await;
+        assert_eq!(live.theme(), Some("calm"));
+        assert!(live.preference("confirm_before_execute", false));
+        assert_eq!(
+            live.catalog_url(),
+            Some("https://catalog.example.test/catalog.json")
+        );
+        // The tier is the destination machine's own (Free — both
+        // machines here are default installs); an export never moves it.
+        assert_eq!(live.tier(), soryn_core::Tier::Free);
+    }
+
+    /// D9.2 acceptance: a mutated backup file is a typed rejection and
+    /// the destination store is untouched — nothing applied.
+    #[tokio::test]
+    async fn mutated_import_is_typed_rejection_and_applies_nothing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = soryn_core::SettingsStore::open_at(&temp.path().join("soryn.toml"))
+            .expect("fresh store");
+        store
+            .update(|s| {
+                s.set_theme("calm");
+                s.set_preference("confirm_before_execute", true);
+            })
+            .await
+            .expect("save");
+        let registry = Arc::new(CapabilityRegistry::new());
+        let backend = CoreBackend::with_settings(
+            registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            Arc::new(store),
+        );
+        let bytes = {
+            // Same isolation as the round-trip test: the export key
+            // lands beside `SORYN_CONFIG`, never a real config dir.
+            let _guard = soryn_config_dir_guard();
+            pollster::block_on(backend.export_settings()).unwrap()
+        };
+
+        // Hand-edit the backup: swap the theme value in the payload.
+        let raw = String::from_utf8(bytes.clone()).unwrap();
+        let mutated = raw.replace("\"calm\"", "\"high-contrast\"");
+
+        // The destination machine starts from its own defaults.
+        let dest_temp = tempfile::tempdir().expect("tempdir");
+        let dest = soryn_core::SettingsStore::open_at(&dest_temp.path().join("soryn.toml"))
+            .expect("fresh store");
+        dest.update(|s| s.set_theme("aurora-default"))
+            .await
+            .expect("save");
+        let dest_registry = Arc::new(CapabilityRegistry::new());
+        let dest_backend = CoreBackend::with_settings(
+            dest_registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            Arc::new(dest),
+        );
+
+        let error =
+            pollster::block_on(dest_backend.import_settings(mutated.into_bytes())).unwrap_err();
+        assert!(
+            error.to_string().contains("failed signature verification"),
+            "unexpected error: {error}"
+        );
+        // Nothing applied: the destination still holds its own theme.
+        let live = dest_backend.settings.get().await;
+        assert_eq!(live.theme(), Some("aurora-default"));
+        assert!(!live.preference("confirm_before_execute", false));
+        // The original export still imports fine — the rejection
+        // judged only the mutated bytes.
+        let _ = pollster::block_on(dest_backend.import_settings(bytes)).unwrap();
+        let live = dest_backend.settings.get().await;
+        assert_eq!(live.theme(), Some("calm"));
     }
 }

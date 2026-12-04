@@ -9,6 +9,10 @@ authors.workspace = true
 [dependencies]
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
+# D9.2: the machine-local settings-export key's seed comes from OS
+# entropy at first export — getrandom is the same source ed25519-dalek's
+# rand_core feature builds on.
+getrandom = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -31,6 +35,9 @@ open = "5"
 
 [dev-dependencies]
 tokio.workspace = true
+# D9.2: settings-transfer tests run against temp-dir stores — never the
+# developer's real soryn.toml.
+tempfile = "3"
 
 # D8.4: the deployment provisioning tool. Separate binary, never
 # distributed in the release ZIP — the shipped app never signs.

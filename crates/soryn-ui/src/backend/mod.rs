@@ -350,6 +350,35 @@ pub trait ShellBackend: Send + Sync {
     /// longer applies — a stale theme never blocks startup (the
     /// zero-config no-lockout rule); the failure is logged backend-side.
     fn restore_theme(&self) -> BackendFuture<Option<String>>;
+
+    /// The settings read (D9.1): one snapshot of what the indexed
+    /// settings view renders — persisted theme, checkout/catalog
+    /// configuration, the usage-recording stop's state, and whether a
+    /// lab endpoint is configured. A local file/env read, never a
+    /// network call.
+    fn settings_snapshot(&self) -> BackendFuture<crate::view::settings::SettingsSnapshot>;
+
+    /// Persist the analytics-privacy stop (D9.1): `true` records the
+    /// shell's session usage events (in-memory, session-local), `false`
+    /// stops recording them. The choice persists in the local settings
+    /// store; it changes recording behavior only — no data is deleted.
+    fn set_usage_recording(&self, enabled: bool) -> BackendFuture<()>;
+
+    /// Export the settings (D9.2) as signed file bytes: the tier is
+    /// dropped at the type level, the signature is Ed25519 over the
+    /// canonical payload, and the machine-local signing key is created
+    /// on first export. The caller writes the bytes to the user-picked
+    /// destination — this call does no dialog I/O.
+    fn export_settings(&self) -> BackendFuture<Vec<u8>>;
+
+    /// Import settings (D9.2) from picked file bytes: verify the
+    /// signature before anything is applied, then apply everything the
+    /// user configured except the tier (license-derived on every
+    /// machine). Every rejection is typed — a mutated, wrong-version,
+    /// or malformed file is an error and nothing is written. The
+    /// returned summary names what moved, for the Backup section's
+    /// outcome line.
+    fn import_settings(&self, bytes: Vec<u8>) -> BackendFuture<String>;
 }
 
 /// Parse a capability's JSON output into [`SearchResponse`].
