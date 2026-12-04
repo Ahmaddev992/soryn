@@ -528,7 +528,11 @@ fn status_bar(state: &ShellState) -> Element<'_, Message> {
     // a wrong one.
     if let Some(tier) = &state.tier {
         let label = tier.badge_label();
-        let is_pro = matches!(tier.display, crate::view::tier::TierDisplay::Pro { .. });
+        let is_pro = matches!(
+            tier.display,
+            crate::view::tier::TierDisplay::Pro { .. }
+                | crate::view::tier::TierDisplay::Business { .. }
+        );
         bar = bar.push(
             button(text(label).size(13).style(move |_| text::Style {
                 color: Some(if is_pro { ACCENT } else { MUTED }),
@@ -815,6 +819,7 @@ fn tier_panel_overlay(state: &ShellState) -> Element<'_, Message> {
 
     let (headline, headline_color) = match &tier.display {
         crate::view::tier::TierDisplay::Pro { .. } => ("Pro".to_string(), ACCENT),
+        crate::view::tier::TierDisplay::Business { .. } => ("Business".to_string(), ACCENT),
         crate::view::tier::TierDisplay::Free { .. } => ("Free tier".to_string(), INK),
     };
 

@@ -273,6 +273,7 @@ mod tests {
             tier: crate::license::LicenseTier::Pro,
             issued_at: 1_700_000_000,
             expires_at,
+            seats: None,
         }
     }
 

@@ -22,6 +22,11 @@ pub const LICENSE_FILE: &str = "license.json";
 pub const LICENSE_PATH_ENV: &str = "SORYN_LICENSE";
 pub const LICENSE_PUBKEY_ENV: &str = "SORYN_LICENSE_PUBKEY";
 
+/// The Business seat activation (D8.1): which 1-based seat of an N-seat
+/// license this machine claims. Provisioned by deployment tooling (D8.4)
+/// alongside the license file; absent on ordinary (Pro) installs.
+pub const LICENSE_SEAT_ENV: &str = "SORYN_LICENSE_SEAT";
+
 /// The config path loaders use: `SORYN_CONFIG` when set, else the first
 /// existing `soryn.toml` beside the executable or in the working
 /// directory, else the working-directory path (absent files parse as
