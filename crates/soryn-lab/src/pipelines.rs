@@ -20,10 +20,14 @@ use soryn_ipc::labpb::lab::AnomalyRequest;
 use soryn_ipc::labpb::lab::AnomalyResponse;
 use soryn_ipc::labpb::lab::AnomalySample;
 use soryn_ipc::labpb::lab::KindCount;
+use soryn_ipc::labpb::lab::KindTimingAnomalies;
 use soryn_ipc::labpb::lab::RankItem;
 use soryn_ipc::labpb::lab::RankRequest;
 use soryn_ipc::labpb::lab::RankResponse;
 use soryn_ipc::labpb::lab::RankedHit;
+use soryn_ipc::labpb::lab::TimingAnomaliesRequest;
+use soryn_ipc::labpb::lab::TimingAnomaliesResponse;
+use soryn_ipc::labpb::lab::TimingGapHit;
 use soryn_ipc::labpb::lab::UsageAnalyticsRequest;
 use soryn_ipc::labpb::lab::UsageAnalyticsResponse;
 use soryn_ipc::labpb::lab::UsageBucket;
@@ -192,6 +196,110 @@ pub fn rank(request: RankRequest) -> RankResponse {
         .collect();
 
     RankResponse { hits }
+}
+
+/// Anomaly scoring over usage timings (0.3 stage-3 D3.1): per kind, a
+/// population z-score over the gaps between consecutive observable
+/// occurrences.
+///
+/// Observable events are those with `timestamp_ms <= now_ms` (events after
+/// the injected clock never enter — same rule as the DetectAnomalies
+/// baseline). Within a kind, events are ordered by
+/// `(timestamp_ms, request index)`; the gap sequence is the differences
+/// between consecutive occurrences, and a gap's `event_index` points at the
+/// LATER event of its pair in the original request list, so callers can
+/// point back (same idea as `AnomalyHit.index`).
+///
+/// Scoring: per kind, population mean and stddev over its own gap sequence;
+/// a gap is flagged when `|z| >= min_z` (inclusive, matching
+/// `detect_anomalies`).
+///
+/// Output contract (every backend implementation must match):
+/// - one entry per kind with at least one observable occurrence,
+/// - kinds sorted by kind in byte order,
+/// - hits in gap order (ascending later-event timestamp).
+///
+/// Degenerate inputs are answers, not errors: a kind with fewer than two
+/// observable occurrences has no gap sequence (zero stats, no hits) and a
+/// zero spread yields `stddev == 0` with no anomalies (division never
+/// happens).
+pub fn timing_anomalies(request: TimingAnomaliesRequest) -> TimingAnomaliesResponse {
+    let TimingAnomaliesRequest {
+        events,
+        now_ms,
+        min_z,
+    } = request;
+
+    // Group observable events per kind, carrying the request index so gap
+    // hits can point back and the (timestamp, index) order is deterministic
+    // for equal timestamps.
+    let mut per_kind: BTreeMap<String, Vec<(u64, usize)>> = BTreeMap::new();
+    for (index, UsageEvent { kind, timestamp_ms }) in events.into_iter().enumerate() {
+        if timestamp_ms <= now_ms {
+            per_kind
+                .entry(kind)
+                .or_default()
+                .push((timestamp_ms, index));
+        }
+    }
+
+    let kinds = per_kind
+        .into_iter()
+        .map(|(kind, mut occurrences)| {
+            // Ascending timestamp, request index as the deterministic
+            // tiebreak for equal timestamps.
+            occurrences.sort_unstable();
+
+            // Consecutive occurrences form the gap sequence.
+            let gaps: Vec<(u64, usize)> = occurrences
+                .windows(2)
+                .map(|pair| (pair[1].0 - pair[0].0, pair[1].1))
+                .collect();
+            let gap_count = gaps.len() as u64;
+
+            let (mean, stddev, hits) = if gaps.is_empty() {
+                (0.0, 0.0, Vec::new())
+            } else {
+                let n = gaps.len() as f64;
+                let mean = gaps.iter().map(|(gap, _)| *gap as f64).sum::<f64>() / n;
+                let variance = gaps
+                    .iter()
+                    .map(|(gap, _)| (*gap as f64 - mean).powi(2))
+                    .sum::<f64>()
+                    / n;
+                let stddev = variance.sqrt();
+                let hits = if stddev == 0.0 {
+                    Vec::new()
+                } else {
+                    gaps.iter()
+                        .filter_map(|(gap, event_index)| {
+                            let z = (*gap as f64 - mean) / stddev;
+                            if z.abs() >= min_z {
+                                Some(TimingGapHit {
+                                    event_index: *event_index as u32,
+                                    gap_ms: *gap,
+                                    z,
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                };
+                (mean, stddev, hits)
+            };
+
+            KindTimingAnomalies {
+                kind,
+                gap_count,
+                gap_mean_ms: mean,
+                gap_stddev_ms: stddev,
+                hits,
+            }
+        })
+        .collect();
+
+    TimingAnomaliesResponse { kinds }
 }
 
 #[cfg(test)]
@@ -480,5 +588,180 @@ mod tests {
             no_decay.hits[0].score.to_bits(),
             first.hits[0].score.to_bits()
         );
+    }
+
+    // ---- timing anomalies (0.3 stage-3 D3.1) ----
+
+    #[test]
+    fn timing_anomalies_flag_only_threshold_breaches_against_the_kind_gaps() {
+        // Kind "a": occurrences at 1_000, 2_000, 3_000, 4_000, 12_000 —
+        // gaps {1_000, 1_000, 1_000, 8_000}, mean 2_750, population
+        // stddev ≈ 3_031.1, z(8_000) ≈ 1.73. With min_z 1.5 only the 8_000
+        // gap is flagged; with min_z 2.0 none are (inclusive threshold
+        // matching detect_anomalies).
+        let make = |min_z| TimingAnomaliesRequest {
+            events: vec![
+                event("a", 1_000),
+                event("a", 2_000),
+                event("a", 3_000),
+                event("a", 4_000),
+                event("a", 12_000),
+            ],
+            now_ms: 20_000,
+            min_z,
+        };
+
+        let response = timing_anomalies(make(1.5));
+        assert_eq!(response.kinds.len(), 1);
+        let kind = &response.kinds[0];
+        assert_eq!(kind.kind, "a");
+        assert_eq!(kind.gap_count, 4);
+        assert!((kind.gap_mean_ms - 2_750.0).abs() < 1e-9);
+        assert!((kind.gap_stddev_ms - 3_031.088_9).abs() < 1e-3);
+        assert_eq!(kind.hits.len(), 1);
+        // The flagged gap's event_index points at the LATER event of the
+        // pair in the original request list (the 12_000 occurrence, index 4).
+        assert_eq!(kind.hits[0].event_index, 4);
+        assert_eq!(kind.hits[0].gap_ms, 8_000);
+        assert!((kind.hits[0].z - 1.732_050_807_568_877_2).abs() < 1e-6);
+
+        // Same gaps, higher threshold: the 8_000 gap sinks below it — the
+        // documented different answer.
+        assert!(timing_anomalies(make(2.0)).kinds[0].hits.is_empty());
+    }
+
+    #[test]
+    fn timing_anomalies_are_per_kind_and_kinds_sort_in_byte_order() {
+        // Kind "b" has an anomalous 8_000 gap; kind "a" is uniform. The
+        // response sorts "a" first regardless of where the anomaly is.
+        let response = timing_anomalies(TimingAnomaliesRequest {
+            events: vec![
+                event("b", 1_000),
+                event("a", 1_500),
+                event("b", 2_000),
+                event("a", 3_000),
+                event("b", 10_000),
+                event("a", 4_500),
+            ],
+            now_ms: 20_000,
+            min_z: 1.0,
+        });
+        let names: Vec<&str> = response.kinds.iter().map(|k| k.kind.as_str()).collect();
+        assert_eq!(names, vec!["a", "b"]);
+        assert!(
+            response.kinds[0].hits.is_empty(),
+            "uniform gaps flag nothing"
+        );
+        // Kind "b" occurrences at 1_000, 2_000, 10_000 — gaps
+        // {1_000, 8_000}, mean 4_500, stddev 3_500, so BOTH gaps flag at
+        // min_z 1.0 (z = −1 and +1, inclusive threshold). Hits come back in
+        // gap order; event_index points at the LATER event of each pair
+        // (request indices 2 and 4).
+        let hits = &response.kinds[1].hits;
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].gap_ms, 1_000);
+        assert_eq!(hits[0].event_index, 2);
+        assert!((hits[0].z + 1.0).abs() < 1e-9);
+        assert_eq!(hits[1].gap_ms, 8_000);
+        assert_eq!(hits[1].event_index, 4);
+        assert!((hits[1].z - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn future_events_never_enter_the_timing_scoring() {
+        // The occurrence at 100_000 is after the injected clock: not an
+        // anomaly, not yet observable. Kind "a" is left with uniform gaps.
+        let response = timing_anomalies(TimingAnomaliesRequest {
+            events: vec![
+                event("a", 1_000),
+                event("a", 2_000),
+                event("a", 3_000),
+                event("a", 100_000),
+            ],
+            now_ms: 5_000,
+            min_z: 2.0,
+        });
+        assert_eq!(response.kinds[0].gap_count, 2);
+        assert!(response.kinds[0].hits.is_empty());
+    }
+
+    #[test]
+    fn degenerate_timing_inputs_are_answers_not_errors() {
+        // Empty request: empty answer.
+        let empty = timing_anomalies(TimingAnomaliesRequest {
+            events: vec![],
+            now_ms: 10,
+            min_z: 3.0,
+        });
+        assert!(empty.kinds.is_empty());
+
+        // Single occurrence: no gaps, zero stats, no hits.
+        let single = timing_anomalies(TimingAnomaliesRequest {
+            events: vec![event("a", 1)],
+            now_ms: 10,
+            min_z: 3.0,
+        });
+        assert_eq!(single.kinds[0].gap_count, 0);
+        assert_eq!(single.kinds[0].gap_mean_ms, 0.0);
+        assert_eq!(single.kinds[0].gap_stddev_ms, 0.0);
+        assert!(single.kinds[0].hits.is_empty());
+
+        // Identical gaps: zero spread, no division, no hits.
+        let uniform = timing_anomalies(TimingAnomaliesRequest {
+            events: vec![event("a", 1_000), event("a", 2_000), event("a", 3_000)],
+            now_ms: 10_000,
+            min_z: 0.1,
+        });
+        assert_eq!(uniform.kinds[0].gap_stddev_ms, 0.0);
+        assert!(uniform.kinds[0].hits.is_empty());
+    }
+
+    /// Fake-clock determinism: the same scenario under the same injected
+    /// clock is bitwise identical, and an advanced clock yields the
+    /// documented different result (the outlier occurrence becomes
+    /// observable, changing the gap population and the flagged set).
+    #[test]
+    fn timing_anomalies_are_bitwise_deterministic_under_one_clock() {
+        let make = |now_ms| TimingAnomaliesRequest {
+            events: vec![
+                event("a", 1_000),
+                event("a", 3_000),
+                event("a", 5_000),
+                event("a", 7_000),
+                event("a", 40_000),
+            ],
+            now_ms,
+            min_z: 1.5,
+        };
+
+        let first = timing_anomalies(make(10_000));
+        let second = timing_anomalies(make(10_000));
+        // Bitwise identity, not tolerance: pure function of the request.
+        assert_eq!(first, second);
+        assert_eq!(
+            first.kinds[0].gap_mean_ms.to_bits(),
+            second.kinds[0].gap_mean_ms.to_bits()
+        );
+        assert_eq!(
+            first.kinds[0].gap_stddev_ms.to_bits(),
+            second.kinds[0].gap_stddev_ms.to_bits()
+        );
+        // At now_ms = 10_000 the 40_000 occurrence is future: gaps
+        // {2_000, 2_000, 2_000} — zero spread, no hits.
+        assert!((first.kinds[0].gap_mean_ms - 2_000.0).abs() < 1e-12);
+        assert_eq!(first.kinds[0].gap_stddev_ms, 0.0);
+        assert!(first.kinds[0].hits.is_empty());
+
+        // Advance the clock: gaps {2_000×3, 33_000} — mean 9_750, stddev
+        // ≈ 13_423.4, z(33_000) ≈ 1.73 ≥ 1.5 — the 33_000 gap is the
+        // documented different answer.
+        let advanced = timing_anomalies(make(40_000));
+        assert_ne!(
+            advanced.kinds[0].gap_mean_ms.to_bits(),
+            first.kinds[0].gap_mean_ms.to_bits()
+        );
+        assert_eq!(advanced.kinds[0].hits.len(), 1);
+        assert_eq!(advanced.kinds[0].hits[0].gap_ms, 33_000);
+        assert_eq!(advanced.kinds[0].hits[0].event_index, 4);
     }
 }

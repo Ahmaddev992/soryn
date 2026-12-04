@@ -13,6 +13,8 @@ use soryn_ipc::labpb::lab::EchoRequest;
 use soryn_ipc::labpb::lab::EchoResponse;
 use soryn_ipc::labpb::lab::RankRequest;
 use soryn_ipc::labpb::lab::RankResponse;
+use soryn_ipc::labpb::lab::TimingAnomaliesRequest;
+use soryn_ipc::labpb::lab::TimingAnomaliesResponse;
 use soryn_ipc::labpb::lab::UsageAnalyticsRequest;
 use soryn_ipc::labpb::lab::UsageAnalyticsResponse;
 use tonic::transport::Channel;
@@ -108,6 +110,20 @@ impl LabClient {
         self.lab
             .clone()
             .rank(Request::new(request))
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|status| LabError::rpc(&self.endpoint, status))
+    }
+
+    /// Anomaly scoring over usage timings with the clock injected via
+    /// `now_ms` (0.3 stage-3 D3.1).
+    pub async fn timing_anomalies(
+        &self,
+        request: TimingAnomaliesRequest,
+    ) -> Result<TimingAnomaliesResponse, LabError> {
+        self.lab
+            .clone()
+            .timing_anomalies(Request::new(request))
             .await
             .map(|response| response.into_inner())
             .map_err(|status| LabError::rpc(&self.endpoint, status))

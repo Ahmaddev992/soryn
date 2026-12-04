@@ -86,6 +86,17 @@ impl crate::capability::LabBackend for MojoLab {
     ) -> crate::capability::BackendFuture<'_, soryn_ipc::labpb::lab::RankResponse> {
         self.inner.rank(request)
     }
+
+    /// Anomaly scoring over usage timings (0.3 stage-3 D3.1) — the
+    /// numerical pipeline that proves the seam generalizes: a Mojo sidecar
+    /// answers it over the same contract, with zero Mojo-specific machinery
+    /// beyond this delegation.
+    fn timing_anomalies(
+        &self,
+        request: soryn_ipc::labpb::lab::TimingAnomaliesRequest,
+    ) -> crate::capability::BackendFuture<'_, soryn_ipc::labpb::lab::TimingAnomaliesResponse> {
+        self.inner.timing_anomalies(request)
+    }
 }
 
 #[cfg(test)]

@@ -245,6 +245,7 @@ mod tests {
                 soryn_fsevents::WATCH_STOP_CAPABILITY,
                 soryn_lab::DETECT_ANOMALIES_CAPABILITY,
                 soryn_lab::RANK_CAPABILITY,
+                soryn_lab::TIMING_ANOMALIES_CAPABILITY,
                 soryn_lab::USAGE_ANALYTICS_CAPABILITY,
                 soryn_native::CHUNK_HASH_CAPABILITY,
                 soryn_native::DOT_F32_CAPABILITY,
