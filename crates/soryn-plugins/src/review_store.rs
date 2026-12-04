@@ -41,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::PluginError;
 use crate::review::{run_automated_checks, ReviewReport};
 use crate::signature::{sign_package, PackageSignature};
+use crate::split::{attribute_split, PurchaseRecord, SplitAttribution, SplitSummary};
 
 /// The store directory containing every submission's package bytes.
 const SUBMISSIONS_DIR: &str = "submissions";
@@ -91,6 +92,23 @@ pub enum LedgerAction {
     Rejected {
         submission_id: SubmissionId,
         reason: String,
+    },
+    /// A purchase (D7.5) was recorded against the marketplace: the
+    /// external checkout confirmed payment, and the 70/30 attribution
+    /// below was derived from the gross by [`crate::split::attribute_split`].
+    /// The record carries order ids and amounts only — no payment data,
+    /// no buyer identity (the D6.5 boundary, now in the ledger's own
+    /// shape).
+    Purchased {
+        purchase_id: String,
+        plugin_name: String,
+        package_sha256: String,
+        license_id: String,
+        gross_minor: u64,
+        currency: String,
+        creator_minor: u64,
+        platform_minor: u64,
+        checkout_reference: String,
     },
 }
 
@@ -261,6 +279,74 @@ impl SubmissionStore {
             submission_id: submission_id.to_string(),
             reason: reason.to_string(),
         })
+    }
+
+    /// Record a confirmed purchase (D7.5) and its 70/30 attribution.
+    ///
+    /// The split is derived here from `record.gross_minor` — the single
+    /// source of truth; a caller's precomputed shares are never
+    /// trusted. The record validates first, a duplicate
+    /// `purchase_id` fails typed (the double-approval rule applied to
+    /// money), and the ledger line carries the attribution so replay
+    /// re-sums what was recorded rather than re-deriving it.
+    pub fn record_purchase(&self, record: PurchaseRecord) -> Result<SplitAttribution, PluginError> {
+        record.validate()?;
+        if self.purchase_ids()?.contains(&record.purchase_id) {
+            return Err(PluginError::RevenueSplit(format!(
+                "purchase {} is already recorded; a purchase id is recorded exactly once",
+                record.purchase_id
+            )));
+        }
+        let attribution = attribute_split(record.gross_minor)?;
+        self.append_ledger(LedgerAction::Purchased {
+            purchase_id: record.purchase_id,
+            plugin_name: record.plugin_name,
+            package_sha256: record.package_sha256,
+            license_id: record.license_id,
+            gross_minor: record.gross_minor,
+            currency: record.currency,
+            creator_minor: attribution.creator_minor,
+            platform_minor: attribution.platform_minor,
+            checkout_reference: record.checkout_reference,
+        })?;
+        Ok(attribution)
+    }
+
+    /// Replay the ledger's `Purchased` lines into a per-currency split
+    /// summary. The accounting read: totals, never mixed across
+    /// currencies.
+    pub fn split_summary(&self) -> Result<SplitSummary, PluginError> {
+        let mut summary = SplitSummary::new();
+        for record in self.ledger()? {
+            if let LedgerAction::Purchased {
+                ref currency,
+                creator_minor,
+                platform_minor,
+                ..
+            } = record.action
+            {
+                summary.record(
+                    currency,
+                    &SplitAttribution {
+                        creator_minor,
+                        platform_minor,
+                    },
+                );
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Every purchase id ever recorded — the once-only guard's set.
+    fn purchase_ids(&self) -> Result<Vec<String>, PluginError> {
+        Ok(self
+            .ledger()?
+            .into_iter()
+            .filter_map(|record| match record.action {
+                LedgerAction::Purchased { purchase_id, .. } => Some(purchase_id),
+                _ => None,
+            })
+            .collect())
     }
 
     /// Every ledger record, oldest first.
@@ -683,5 +769,120 @@ mod tests {
         let _ = PackageTrust::HelperOnly {
             reason: crate::signature::TrustDeficiency::Unsigned,
         }; // keep the D7.2 types referenced
+    }
+
+    /// D7.5: a recorded purchase lands as a self-contained ledger line
+    /// — attribution derived from the gross by the store — and the
+    /// summary replay re-sums exactly what was recorded, per currency.
+    #[test]
+    fn purchase_records_attribution_and_replays_summary() {
+        let (store, _root) = fresh_store("purchase-ok");
+        let base = PurchaseRecord {
+            purchase_id: "pdl-ord-1".into(),
+            plugin_name: "bulk-rename".into(),
+            package_sha256: "a".repeat(64),
+            license_id: "lic-1".into(),
+            gross_minor: 499,
+            currency: "USD".into(),
+            checkout_reference: "checkout-ref-1".into(),
+            recorded_at_unix: 1_760_000_000,
+        };
+
+        let split = store.record_purchase(base.clone()).expect("record");
+        assert_eq!(split.creator_minor, 349);
+        assert_eq!(split.platform_minor, 150);
+
+        let mut eur = base.clone();
+        eur.purchase_id = "pdl-ord-2".into();
+        eur.currency = "EUR".into();
+        eur.gross_minor = 100;
+        let split = store.record_purchase(eur).expect("record");
+        assert_eq!(split.creator_minor, 70);
+
+        let summary = store.split_summary().expect("summary");
+        let usd = summary.by_currency["USD"];
+        assert_eq!(usd.purchases, 1);
+        assert_eq!(usd.gross_minor, 499);
+        assert_eq!(usd.creator_minor, 349);
+        assert_eq!(usd.platform_minor, 150);
+        let eur = summary.by_currency["EUR"];
+        assert_eq!(eur.creator_minor, 70);
+        assert_eq!(eur.platform_minor, 30);
+
+        // The ledger line carries the attribution itself, so replay
+        // re-sums what was recorded rather than re-deriving it.
+        let ledger = store.ledger().expect("ledger");
+        assert!(matches!(
+            &ledger[0].action,
+            LedgerAction::Purchased {
+                creator_minor: 349,
+                platform_minor: 150,
+                ..
+            }
+        ));
+    }
+
+    /// The double-approval rule applied to money: one purchase id,
+    /// one ledger line, ever.
+    #[test]
+    fn duplicate_purchase_id_fails_typed() {
+        let (store, _root) = fresh_store("purchase-dup");
+        let record = PurchaseRecord {
+            purchase_id: "pdl-ord-dup".into(),
+            plugin_name: "bulk-rename".into(),
+            package_sha256: "b".repeat(64),
+            license_id: "lic-1".into(),
+            gross_minor: 7900,
+            currency: "USD".into(),
+            checkout_reference: "checkout-ref-dup".into(),
+            recorded_at_unix: 1_760_000_000,
+        };
+        store.record_purchase(record.clone()).expect("first");
+        let err = store.record_purchase(record).unwrap_err();
+        assert_eq!(err.kind(), "revenue_split");
+        assert!(err.to_string().contains("exactly once"));
+        assert_eq!(store.ledger().expect("ledger").len(), 1);
+    }
+
+    /// An invalid record never touches the ledger — validation runs
+    /// before any write, the submit-path discipline.
+    #[test]
+    fn invalid_purchase_record_never_touches_the_ledger() {
+        let (store, _root) = fresh_store("purchase-bad");
+        let record = PurchaseRecord {
+            purchase_id: "pdl-ord-bad".into(),
+            plugin_name: "bulk-rename".into(),
+            package_sha256: "not-a-digest".into(),
+            license_id: "lic-1".into(),
+            gross_minor: 499,
+            currency: "USD".into(),
+            checkout_reference: "checkout-ref".into(),
+            recorded_at_unix: 1_760_000_000,
+        };
+        assert_eq!(
+            store.record_purchase(record).unwrap_err().kind(),
+            "revenue_split"
+        );
+        // Zero gross is refused the same way, before the ledger.
+        let zero = PurchaseRecord {
+            purchase_id: "pdl-ord-zero".into(),
+            plugin_name: "bulk-rename".into(),
+            package_sha256: "c".repeat(64),
+            license_id: "lic-1".into(),
+            gross_minor: 0,
+            currency: "USD".into(),
+            checkout_reference: "checkout-ref".into(),
+            recorded_at_unix: 1_760_000_000,
+        };
+        assert_eq!(
+            store.record_purchase(zero).unwrap_err().kind(),
+            "revenue_split"
+        );
+        assert!(store.ledger().expect("ledger").is_empty());
+        assert!(store
+            .split_summary()
+            .expect("summary")
+            .by_currency
+            .is_empty());
     }
 }

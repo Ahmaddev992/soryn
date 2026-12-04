@@ -110,8 +110,47 @@ fn run(args: &[String]) -> Result<String, soryn_plugins::PluginError> {
             }
             Ok(out)
         }
+        // --- D7.5 revenue split (owner-run, local-only) ---
+        Some("purchase") => {
+            // purchase <store-dir> <purchase.json>
+            let [store_dir, purchase_file] = two_args(args)?;
+            let raw = std::fs::read(purchase_file).map_err(|err| {
+                soryn_plugins::PluginError::RevenueSplit(format!(
+                    "failed to read {purchase_file}: {err}"
+                ))
+            })?;
+            let record: soryn_plugins::PurchaseRecord = serde_json::from_slice(&raw)
+                .map_err(|err| {
+                    soryn_plugins::PluginError::RevenueSplit(format!(
+                        "{purchase_file} is not a purchase record: {err}"
+                    ))
+                })?;
+            let store = soryn_plugins::SubmissionStore::open(std::path::Path::new(store_dir));
+            let split = store.record_purchase(record)?;
+            Ok(format!(
+                "recorded: creator {} platform {} (minor units)",
+                split.creator_minor, split.platform_minor
+            ))
+        }
+        Some("split") => {
+            let [store_dir] = one_arg(args)?;
+            let store = soryn_plugins::SubmissionStore::open(std::path::Path::new(store_dir));
+            let summary = store.split_summary()?;
+            if summary.by_currency.is_empty() {
+                return Ok("(no purchases recorded)\n".into());
+            }
+            let mut out = String::new();
+            for (currency, totals) in &summary.by_currency {
+                out.push_str(&format!(
+                    "{currency}: {} purchases — gross {}, creator {}, platform {} (minor units)\n",
+                    totals.purchases, totals.gross_minor, totals.creator_minor,
+                    totals.platform_minor
+                ));
+            }
+            Ok(out)
+        }
         _ => Err(soryn_plugins::PluginError::Package(
-            "usage: soryn-plugin-pack <pack|unpack|submit|report|approve|reject|ledger> <args>"
+            "usage: soryn-plugin-pack <pack|unpack|submit|report|approve|reject|ledger|purchase|split> <args>"
                 .into(),
         )),
     }
@@ -149,6 +188,19 @@ fn render_ledger_record(record: &soryn_plugins::LedgerRecord) -> String {
             reason,
         } => format!(
             "{ts} rejected  {submission_id}: {reason}\n",
+            ts = record.recorded_at_unix,
+        ),
+        soryn_plugins::LedgerAction::Purchased {
+            purchase_id,
+            plugin_name,
+            currency,
+            gross_minor,
+            creator_minor,
+            platform_minor,
+            ..
+        } => format!(
+            "{ts} purchase  {purchase_id} {plugin_name} {currency} {gross_minor} \
+             -> creator {creator_minor} platform {platform_minor}\n",
             ts = record.recorded_at_unix,
         ),
     }

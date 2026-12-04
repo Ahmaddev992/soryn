@@ -238,6 +238,13 @@ pub enum PluginError {
         found_name: String,
         found_version: String,
     },
+    /// D7.5 revenue-split accounting rejected a purchase record or an
+    /// attribution: an empty identity field, a malformed digest or
+    /// currency code, a non-positive amount. The record is owner
+    /// tooling input, not payment data — nothing here touches a
+    /// payment processor (the D6.5 boundary).
+    #[error("revenue split: {0}")]
+    RevenueSplit(String),
 }
 
 impl PluginError {
@@ -261,6 +268,7 @@ impl PluginError {
             PluginError::CatalogUnsigned => "catalog_unsigned",
             PluginError::CatalogDigestMismatch { .. } => "catalog_digest_mismatch",
             PluginError::CatalogIdentityMismatch { .. } => "catalog_identity_mismatch",
+            PluginError::RevenueSplit(_) => "revenue_split",
         }
     }
 
