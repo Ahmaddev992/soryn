@@ -168,8 +168,57 @@ fn run(args: &[String]) -> Result<String, soryn_plugins::PluginError> {
                 soryn_plugins::PluginError::Catalog(format!("sidecar serialize: {err}"))
             })
         }
+        // --- D8.3 bulk pack sets (admin-run, local-only) ---
+        //
+        // bulk-install <set-dir> <plugin-dir> <key-file> [publisher-id]
+        //
+        // Deploy every member of a side-loaded signed pack set in one
+        // operation. The set is the D7.4 artifact pair (catalog.json +
+        // catalog.sig + members); every member's publisher signature is
+        // verified before anything is written — the admin path is a
+        // distribution convenience, never a trust bypass.
+        Some("bulk-install") => {
+            let [set_dir, plugin_dir, key_file] = match args.get(2..5) {
+                Some([a, b, c]) if args.len() == 5 || args.len() == 6 => [a, b, c],
+                _ => {
+                    return Err(soryn_plugins::PluginError::Package(
+                        "bulk-install expects <set-dir> <plugin-dir> <key-file> [publisher-id]"
+                            .into(),
+                    ))
+                }
+            };
+            let publisher_id = args.get(5).map(String::as_str).unwrap_or("soryn-first-party");
+            let key = soryn_plugins::load_signing_key(std::path::Path::new(key_file))?;
+            let hex_key = hex::encode(key.verifying_key().to_bytes());
+            let trusted = soryn_plugins::PublisherTrustStore::new(vec![
+                soryn_plugins::TrustedPublisher::from_public_key_hex(publisher_id, &hex_key)?
+            ]);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or_default();
+            let report = soryn_plugins::install_bulk_set(
+                set_dir,
+                &soryn_plugins::FileCatalogFetcher,
+                &trusted,
+                std::path::Path::new(plugin_dir),
+                now,
+            )?;
+            let mut out = format!(
+                "bulk-installed {} pack(s) from {set_dir} -> {plugin_dir}\n",
+                report.installed.len()
+            );
+            for outcome in &report.installed {
+                let action = if outcome.updated { "updated " } else { "installed" };
+                out.push_str(&format!(
+                    "  {action} {} v{}\n",
+                    outcome.manifest.name, outcome.manifest.version
+                ));
+            }
+            Ok(out)
+        }
         _ => Err(soryn_plugins::PluginError::Package(
-            "usage: soryn-plugin-pack <pack|unpack|submit|report|approve|reject|ledger|purchase|split|sign-catalog> <args>"
+            "usage: soryn-plugin-pack <pack|unpack|submit|report|approve|reject|ledger|purchase|split|sign-catalog|bulk-install> <args>"
                 .into(),
         )),
     }

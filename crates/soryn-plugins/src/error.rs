@@ -245,6 +245,23 @@ pub enum PluginError {
     /// payment processor (the D6.5 boundary).
     #[error("revenue split: {0}")]
     RevenueSplit(String),
+    /// A bulk pack-set operation (D8.3) failed at the set level: a
+    /// duplicate member name, an empty set, a registry disagreement
+    /// after commit. Distinct from [`PluginError::BulkMemberRejected`]
+    /// — the set's own consistency, not one member's bytes, is what
+    /// failed.
+    #[error("bulk pack set: {0}")]
+    Bulk(String),
+    /// One bulk-set member failed a verification gate, wrapped with the
+    /// member's name so a multi-pack deployment names *which* pack
+    /// failed *which* gate. The bulk verify-all-then-commit order means
+    /// this error is typed before any member was written.
+    #[error("bulk set rejected member '{name}': {error}")]
+    BulkMemberRejected {
+        name: String,
+        #[source]
+        error: Box<PluginError>,
+    },
 }
 
 impl PluginError {
@@ -269,6 +286,8 @@ impl PluginError {
             PluginError::CatalogDigestMismatch { .. } => "catalog_digest_mismatch",
             PluginError::CatalogIdentityMismatch { .. } => "catalog_identity_mismatch",
             PluginError::RevenueSplit(_) => "revenue_split",
+            PluginError::Bulk(_) => "bulk",
+            PluginError::BulkMemberRejected { .. } => "bulk_member_rejected",
         }
     }
 
