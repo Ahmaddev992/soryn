@@ -25,6 +25,7 @@ use crate::view::plan_strip::{PlanStrip, StripStatus};
 use crate::view::search::{
     group_hits, preview_line, reason_line, FilterField, SearchState, SearchStatus,
 };
+use crate::view::settings::{SettingsSection, SettingsView, TransferState};
 use crate::view::theme::{self as theme_vm, THEME_NAMES};
 use crate::view::tier::TierPanel;
 use crate::view::usage::{now_ms, UsageLog};
@@ -75,6 +76,15 @@ pub struct ShellState {
     /// The last failed theme apply, if any — the status line keeps the
     /// typed error visible until the next successful apply.
     theme_error: Option<String>,
+    /// The indexed settings view (stage 9, D9.1/D9.2): sections,
+    /// deep-link state, the backend snapshot, and the transfer
+    /// outcomes. Projection in `settings_overlay`.
+    settings: SettingsView,
+    /// The resolved usage-recording stop (D9.1): the boot snapshot and
+    /// every toggle/import refresh keep this in sync with the store;
+    /// the record sites read this field, never the file. Starts on —
+    /// the default the store also resolves to.
+    usage_recording: bool,
 }
 
 impl ShellState {
@@ -100,6 +110,8 @@ impl ShellState {
             active_theme: theme_vm::DEFAULT_THEME.to_string(),
             theme_restored: false,
             theme_error: None,
+            settings: SettingsView::new(),
+            usage_recording: true,
         }
     }
 
@@ -120,6 +132,13 @@ impl ShellState {
             Ok(saved) => Message::SavedSearchesLoaded(saved),
             Err(_) => Message::SavedSearchesLoaded(Vec::new()),
         });
+        // Stage 9 (D9.1): the settings view's snapshot rides the boot
+        // batch too — one local file/env read; a failure leaves the
+        // sections on their honest loading state, never a wrong value.
+        let settings_backend = Arc::clone(&self.backend);
+        let settings = Task::perform(settings_backend.settings_snapshot(), |result| {
+            Message::SettingsSnapshotLoaded(result)
+        });
         let catalog = Task::perform(catalog_backend.catalog(), |result| match result {
             Ok(catalog) => Message::CatalogLoaded(catalog),
             Err(error) => Message::CatalogFailed(error.to_string()),
@@ -130,7 +149,7 @@ impl ShellState {
             Err(error) => Message::CatalogFailed(error.to_string()),
         });
         let theme = Task::perform(theme_backend.restore_theme(), Message::ThemeRestored);
-        Task::batch([catalog, tier, palette, theme, saved])
+        Task::batch([catalog, tier, palette, theme, saved, settings])
     }
 }
 
@@ -227,6 +246,32 @@ pub enum Message {
     ThemeApplied(Result<String, BackendError>),
     /// Stage 8 (D8.1): the boot restore of the persisted theme landed.
     ThemeRestored(Result<Option<String>, BackendError>),
+    /// Stage 9 (D9.1): the settings view's backend snapshot landed.
+    SettingsSnapshotLoaded(Result<crate::view::settings::SettingsSnapshot, BackendError>),
+    /// Stage 9 (D9.1): a deep link landed on the indexed settings view
+    /// at the named section (tier badge, catalog panel, theme row,
+    /// usage pane, lab config row — any surface can point here).
+    SettingsDeepLink(SettingsSection),
+    /// Stage 9 (D9.1): the status-bar Settings press toggled the view.
+    SettingsToggled,
+    /// Stage 9 (D9.1): the user selected a section in the index.
+    SettingsSectionSelected(SettingsSection),
+    /// Stage 9 (D9.1): the analytics-privacy stop was pressed — the
+    /// opposite of the current resolved state.
+    UsageRecordingToggled,
+    /// Stage 9 (D9.1): the stop's persist outcome landed.
+    UsageRecordingSet(Result<(), BackendError>),
+    /// Stage 9 (D9.2): the export press — backend signs, then the
+    /// bytes are written to the user-picked destination.
+    SettingsExportRequested,
+    /// Stage 9 (D9.2): the signed export bytes landed (or the typed
+    /// failure did).
+    SettingsExportDone(Result<Vec<u8>, BackendError>),
+    /// Stage 9 (D9.2): the user picked a settings-backup file to
+    /// import (`None` is the picker cancel — no state change).
+    SettingsImportFilePicked(Option<PathBuf>),
+    /// Stage 9 (D9.2): the import's verify+apply outcome landed.
+    SettingsImportDone(Result<String, BackendError>),
 }
 
 /// Which stage-2 lab summary the quick action renders (D6.2).
@@ -253,12 +298,15 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
         }
         Message::Noop => Task::none(),
         Message::CloseOverlay => {
+            // One key, one exit: the topmost overlay closes first.
             if state.palette.is_open() {
                 state.palette.close();
             } else if state.tier_panel_open {
                 state.tier_panel_open = false;
             } else if state.plugin_panel_open {
                 state.plugin_panel_open = false;
+            } else if state.settings.is_open() {
+                state.settings.close();
             }
             Task::none()
         }
@@ -310,7 +358,12 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
         Message::PaletteInvokeDone { name, result } => {
             match &result {
                 Ok(output) => {
-                    state.usage.record(&name, now_ms());
+                    // The analytics-privacy stop (D9.1): the gate reads
+                    // the resolved setting, not the file — a stop is
+                    // honored from the next event on.
+                    if state.usage_recording {
+                        state.usage.record(&name, now_ms());
+                    }
                     state
                         .palette
                         .invocation_finished(palette_outcome(&name, Ok(output)));
@@ -339,7 +392,11 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
         Message::QuickActionDone { kind, result } => {
             match &result {
                 Ok(output) => {
-                    state.usage.record("lab.usage_timings", now_ms());
+                    // Same gate (D9.1): the quick action's own
+                    // invocation is usage too.
+                    if state.usage_recording {
+                        state.usage.record("lab.usage_timings", now_ms());
+                    }
                     state.palette.invocation_finished(match parse_usage_timings(output.clone()) {
                         Ok(rows) => match kind {
                             QuickActionKind::Slowest => slowest_line(&rows),
@@ -422,7 +479,9 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             match &result {
                 Ok(response) => {
                     state.search.results_arrived(response.clone());
-                    state.usage.record("search.query", now_ms());
+                    if state.usage_recording {
+                        state.usage.record("search.query", now_ms());
+                    }
                 }
                 Err(error) => state.search.failed(error.to_string()),
             }
@@ -443,7 +502,9 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             match &result {
                 Ok(response) => {
                     state.chat.reply_completed(response);
-                    state.usage.record("chat.respond", now_ms());
+                    if state.usage_recording {
+                        state.usage.record("chat.respond", now_ms());
+                    }
                 }
                 Err(error) => state.chat.reply_failed(&error.to_string()),
             }
@@ -705,6 +766,161 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             }
             Ok(None) | Err(_) => Task::none(),
         },
+        // Stage 9 (D9.1): the settings snapshot landed — the sections
+        // render what is true now, and the recording gate syncs with
+        // the store's resolved value (file value, SORYN_USAGE_OFF
+        // applied).
+        Message::SettingsSnapshotLoaded(result) => match result {
+            Ok(snapshot) => {
+                state.usage_recording = snapshot.usage_recording;
+                state.settings.snapshot_loaded(snapshot);
+                Task::none()
+            }
+            Err(error) => {
+                // No snapshot rather than a wrong one; the failure is
+                // logged, the rest of the shell is unaffected.
+                eprintln!("settings snapshot load failed: {error}");
+                Task::none()
+            }
+        },
+        // The deep-link entry: open the indexed view at the requested
+        // section, closing any other overlay first (one overlay at a
+        // time, same rule the palette presses follow). A fresh
+        // snapshot rides every open so the sections never show a stale
+        // value.
+        Message::SettingsDeepLink(section) => {
+            state.palette.close();
+            state.tier_panel_open = false;
+            state.plugin_panel_open = false;
+            state.settings.deep_link(section);
+            let backend = Arc::clone(&state.backend);
+            Task::perform(backend.settings_snapshot(), |result| {
+                Message::SettingsSnapshotLoaded(result)
+            })
+        }
+        Message::SettingsToggled => {
+            state.settings.toggle();
+            if state.settings.is_open() {
+                let backend = Arc::clone(&state.backend);
+                Task::perform(backend.settings_snapshot(), |result| {
+                    Message::SettingsSnapshotLoaded(result)
+                })
+            } else {
+                Task::none()
+            }
+        }
+        Message::SettingsSectionSelected(section) => {
+            state.settings.select(section);
+            Task::none()
+        }
+        Message::UsageRecordingToggled => {
+            let next = !state.usage_recording;
+            state.usage_recording = next;
+            let backend = Arc::clone(&state.backend);
+            Task::perform(backend.set_usage_recording(next), move |result| {
+                Message::UsageRecordingSet(result)
+            })
+        }
+        Message::UsageRecordingSet(result) => {
+            if let Err(error) = result {
+                // The save failed: revert the optimistic flip so the
+                // stop shows what the store actually holds.
+                state.usage_recording = !state.usage_recording;
+                eprintln!("usage-recording save failed: {error}");
+            }
+            Task::none()
+        }
+        // Stage 9 (D9.2): the export press — the backend produces the
+        // signed bytes, then a save dialog picks the destination.
+        Message::SettingsExportRequested => {
+            let backend = Arc::clone(&state.backend);
+            Task::perform(backend.export_settings(), |result| {
+                Message::SettingsExportDone(result)
+            })
+        }
+        Message::SettingsExportDone(result) => {
+            match result {
+                Ok(bytes) => {
+                    // `show_save_single_file` answers
+                    // `Ok(Some(path))` (chosen), `Ok(None)` (the user
+                    // cancelled — nothing attempted, nothing judged)
+                    // or `Err` (the picker itself failed; same
+                    // degrade-to-cancel rule as the open dialog).
+                    let destination = native_dialog::FileDialog::new()
+                        .add_filter("SORYN settings backup", &["json"])
+                        .set_filename("soryn-settings-backup.json")
+                        .show_save_single_file();
+                    match destination {
+                        // The write is small and one-shot; a failure
+                        // here is I/O (disk, permissions), reported
+                        // typed in the Backup section — the signed
+                        // bytes were correct, the destination was not.
+                        Ok(Some(path)) => match std::fs::write(&path, bytes) {
+                            Ok(()) => state.settings.transfer_finished(TransferState::Exported(
+                                path.display().to_string(),
+                            )),
+                            Err(error) => state
+                                .settings
+                                .transfer_finished(TransferState::ExportFailed(error.to_string())),
+                        },
+                        Ok(None) | Err(_) => {
+                            state
+                                .settings
+                                .transfer_finished(TransferState::ExportFailed(
+                                    "export cancelled — destination not chosen".to_string(),
+                                ));
+                        }
+                    }
+                }
+                Err(error) => state
+                    .settings
+                    .transfer_finished(TransferState::ExportFailed(error.to_string())),
+            }
+            Task::none()
+        }
+        Message::SettingsImportFilePicked(picked) => match picked {
+            Some(path) => match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let backend = Arc::clone(&state.backend);
+                    Task::perform(backend.import_settings(bytes), |result| {
+                        Message::SettingsImportDone(result)
+                    })
+                }
+                Err(error) => {
+                    state
+                        .settings
+                        .transfer_finished(TransferState::ImportUnreadable(error.to_string()));
+                    Task::none()
+                }
+            },
+            None => Task::none(),
+        },
+        Message::SettingsImportDone(result) => {
+            match result {
+                Ok(summary) => {
+                    state
+                        .settings
+                        .transfer_finished(TransferState::Imported(summary));
+                    // The import may have changed the usage-recording
+                    // stop, the catalog URL, or the theme preference —
+                    // refresh the snapshot so the sections show the
+                    // imported truth, not the pre-import one. (The
+                    // theme preference does not re-apply here: the
+                    // stage-8 restore path owns application; the next
+                    // boot or theme press honors the imported value.)
+                    let backend = Arc::clone(&state.backend);
+                    Task::perform(backend.settings_snapshot(), |result| {
+                        Message::SettingsSnapshotLoaded(result)
+                    })
+                }
+                Err(error) => {
+                    state
+                        .settings
+                        .transfer_finished(TransferState::ImportRejected(error.to_string()));
+                    Task::none()
+                }
+            }
+        }
     }
 }
 
@@ -826,6 +1042,9 @@ pub fn view(state: &ShellState) -> Element<'_, Message> {
     } else if state.plugin_panel_open {
         let overlay: Element<Message> = plugin_panel_overlay(state);
         stack![base, overlay].into()
+    } else if state.settings.is_open() {
+        let overlay: Element<Message> = settings_overlay(state);
+        stack![base, overlay].into()
     } else {
         base
     }
@@ -888,6 +1107,18 @@ fn status_bar(state: &ShellState) -> Element<'_, Message> {
                 .style(|_| text::Style { color: Some(MUTED) }),
         )
         .on_press(Message::PluginPanelToggled)
+        .padding(6),
+    );
+    // Stage 9 (D9.1): the Settings badge — a press opens the indexed
+    // settings view at its index (deep links land on sections from
+    // anywhere; the badge is the plain entry).
+    bar = bar.push(
+        button(
+            text("Settings")
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        )
+        .on_press(Message::SettingsToggled)
         .padding(6),
     );
     bar.push(
@@ -1182,12 +1413,33 @@ fn palette_overlay(state: &ShellState) -> Element<'_, Message> {
     // D6.2 quick actions: the session's own usage events through the
     // `lab.usage_timings` pipeline. Inert — honest empty state — until
     // the session has recorded events; disabled while an invocation is
-    // in flight (one gate round at a time).
+    // in flight (one gate round at a time). The privacy stop (D9.1)
+    // deep-links from here: "no usage recorded" is often a choice, and
+    // the choice lives in the settings view.
     let quick_row: Element<'_, Message> = if state.usage.is_empty() {
-        text("No usage recorded this session yet — quick actions appear once capabilities run.")
-            .size(12)
-            .style(|_| text::Style { color: Some(MUTED) })
+        if !state.usage_recording {
+            // Recording is off — say that plainly instead of implying
+            // nothing has run yet.
+            row![
+                text("Usage recording is off — quick actions stay empty until it resumes.")
+                    .size(12)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+                button(
+                    text("Settings → analytics privacy")
+                        .size(12)
+                        .style(|_| text::Style { color: Some(MUTED) }),
+                )
+                .on_press(Message::SettingsDeepLink(SettingsSection::AnalyticsPrivacy))
+                .padding(4),
+            ]
+            .spacing(8)
             .into()
+        } else {
+            text("No usage recorded this session yet — quick actions appear once capabilities run.")
+                .size(12)
+                .style(|_| text::Style { color: Some(MUTED) })
+                .into()
+        }
     } else {
         row![
             button(text("slowest capability").size(12))
@@ -1489,6 +1741,18 @@ fn tier_panel_overlay(state: &ShellState) -> Element<'_, Message> {
         }
     }
 
+    // Stage 9 (D9.1): the tier panel's settings deep link — checkout
+    // and license configuration live in the indexed settings view.
+    body = body.push(
+        button(
+            text("Settings → tier & upgrade")
+                .size(11)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        )
+        .on_press(Message::SettingsDeepLink(SettingsSection::TierUpgrade))
+        .padding(4),
+    );
+
     body = body.push(
         text("Escape to close")
             .size(11)
@@ -1634,6 +1898,18 @@ fn plugin_panel_overlay(state: &ShellState) -> Element<'_, Message> {
     let list = scrollable(rows).height(Length::Fill).width(Length::Fill);
     body = body.push(list);
 
+    // Stage 9 (D9.1): the catalog panel's settings deep link — the
+    // catalog URL's configuration lives in the indexed settings view.
+    body = body.push(
+        button(
+            text("Settings → plugin catalog")
+                .size(11)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        )
+        .on_press(Message::SettingsDeepLink(SettingsSection::Catalog))
+        .padding(4),
+    );
+
     body = body.push(
         text("Escape to close — the catalog read is SORYN's one network touch; no user data leaves the device")
             .size(11)
@@ -1659,6 +1935,246 @@ fn plugin_panel_overlay(state: &ShellState) -> Element<'_, Message> {
     .into()
 }
 
+/// The indexed settings view (stage 9, D9.1/D9.2): the one surface
+/// where every configuration deep-link target resolves. The index runs
+/// down the left; the active section renders on the right, its env
+/// override documented inline. Nothing here decides anything — the
+/// snapshot is a backend read, actions route through the same backend
+/// bridge as every other pane, and the transfer states render what
+/// soryn-core's verify/apply path reported.
+fn settings_overlay(state: &ShellState) -> Element<'_, Message> {
+    let mut body = column![].spacing(10).max_width(720);
+
+    body = body.push(
+        text("Settings")
+            .size(24)
+            .style(|_| text::Style { color: Some(INK) }),
+    );
+
+    // The index: every section, one press per deep-link target.
+    let mut index = column![].spacing(2);
+    for section in SettingsSection::ALL {
+        let active = state.settings.active_section() == section;
+        index = index.push(
+            button(
+                text(format!("{}. {}", section.index_number(), section.title()))
+                    .size(13)
+                    .style(move |_| text::Style {
+                        color: Some(if active { ACCENT } else { MUTED }),
+                    }),
+            )
+            .on_press(Message::SettingsSectionSelected(section))
+            .padding(4),
+        );
+    }
+
+    let mut detail = column![].spacing(8).width(Length::Fill);
+    let section = state.settings.active_section();
+    detail = detail.push(
+        text(section.title())
+            .size(18)
+            .style(|_| text::Style { color: Some(INK) }),
+    );
+    // What the deep link resolves to — the same line the linking
+    // surfaces' tooltips name, from one source.
+    detail = detail.push(
+        text(section.resolves_to())
+            .size(13)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+    // The env override, documented inline per the D9.1 acceptance.
+    detail = detail.push(
+        text(format!("Environment: {}", section.env_override()))
+            .size(12)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    // The section body — honest loading state until a snapshot lands,
+    // then the live values the backend read.
+    match state.settings.snapshot() {
+        None => {
+            detail = detail.push(
+                text("Reading settings…")
+                    .size(13)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+            )
+        }
+        Some(snapshot) => detail = detail.push(settings_section_body(state, section, snapshot)),
+    }
+
+    body = body.push(row![index, detail].spacing(24).width(Length::Fill));
+
+    body = body.push(
+        text("Escape to close")
+            .size(11)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    container(container(body).padding(16).style(|_| container::Style {
+        background: Some(Background::Color(SURFACE_RAISED)),
+        border: Border {
+            radius: 10.0.into(),
+            width: 1.0,
+            color: ACCENT,
+        },
+        ..container::Style::default()
+    }))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// One section's body from the live snapshot: the values, the action
+/// that resolves the deep link, and — for Backup — the transfer state.
+/// Every value rendered is from the backend read; nothing is invented.
+fn settings_section_body<'a>(
+    state: &'a ShellState,
+    section: SettingsSection,
+    snapshot: &'a crate::view::settings::SettingsSnapshot,
+) -> Element<'a, Message> {
+    let lines = match section {
+        SettingsSection::TierUpgrade => {
+            let tier_line = if snapshot.checkout_configured {
+                "Checkout is configured — the tier panel's Upgrade action opens it."
+            } else {
+                "Checkout is not configured — the tier panel's Upgrade action reports that honestly."
+            };
+            vec![tier_line.to_string()]
+        }
+        SettingsSection::Catalog => match &snapshot.catalog_url {
+            Some(url) => vec![format!("Catalog source: {url}")],
+            None => vec![
+                "No catalog URL is set — the catalog panel shows the honest empty state."
+                    .to_string(),
+            ],
+        },
+        SettingsSection::Presets => match &snapshot.theme {
+            Some(theme) => vec![format!("Active theme: {theme} (persisted)")],
+            None => vec!["Default look — no theme persisted yet.".to_string()],
+        },
+        SettingsSection::AnalyticsPrivacy => {
+            // The live gate, not the boot snapshot: the toggle updates
+            // `state.usage_recording` synchronously, so the section
+            // text says what the gate holds right now.
+            let recording = state.usage_recording;
+            vec![format!(
+                "Usage recording is {}. Session events {}.",
+                if recording { "ON" } else { "OFF" },
+                if recording {
+                    "feed the palette's quick actions"
+                } else {
+                    "are not recorded at all"
+                }
+            )]
+        }
+        SettingsSection::LabEndpoint => {
+            vec![if snapshot.lab_endpoint_configured {
+                "A lab endpoint is configured — the analytics pipelines register behind it."
+                    .to_string()
+            } else {
+                "No lab endpoint is configured — lab capabilities report the honest unavailable state."
+                    .to_string()
+            }]
+        }
+        SettingsSection::Backup => {
+            vec![match state.settings.transfer() {
+                TransferState::Idle => "No export or import attempted this session.".to_string(),
+                TransferState::Exported(path) => format!("Exported to {path}."),
+                TransferState::ExportFailed(reason) => format!("Export failed: {reason}"),
+                TransferState::Imported(summary) => format!("Import applied: {summary}."),
+                TransferState::ImportRejected(reason) => {
+                    format!("Import rejected — nothing applied: {reason}")
+                }
+                TransferState::ImportUnreadable(reason) => {
+                    format!("Import file could not be read: {reason}")
+                }
+            }]
+        }
+    };
+
+    let mut body = column![].spacing(6);
+    for line in lines {
+        body = body.push(
+            text(line)
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        );
+    }
+
+    // The actions that resolve the section's deep link — the same
+    // presses the linking surfaces offer, one bridge each.
+    let mut actions = row![].spacing(8);
+    match section {
+        SettingsSection::TierUpgrade => {
+            actions = actions.push(
+                button(text("Open tier panel").style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::TierPanelToggled)
+                    .padding(8),
+            );
+        }
+        SettingsSection::Catalog => {
+            actions = actions.push(
+                button(text("Open catalog panel").style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::PluginPanelToggled)
+                    .padding(8),
+            );
+        }
+        SettingsSection::Presets => {
+            for name in THEME_NAMES {
+                actions = actions.push(
+                    button(text(name).style(|_| text::Style { color: Some(INK) }))
+                        .on_press(Message::ThemePressed(name.to_string()))
+                        .padding(6),
+                );
+            }
+        }
+        SettingsSection::AnalyticsPrivacy => {
+            let label = if state.usage_recording {
+                "Stop recording usage"
+            } else {
+                "Resume recording usage"
+            };
+            actions = actions.push(
+                button(text(label).style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::UsageRecordingToggled)
+                    .padding(8),
+            );
+        }
+        SettingsSection::LabEndpoint => {
+            // Configuration only — the endpoint is read at assembly;
+            // the docs line is the runbook, there is no live swap.
+        }
+        SettingsSection::Backup => {
+            actions = actions.push(
+                button(text("Export settings…").style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::SettingsExportRequested)
+                    .padding(8),
+            );
+            actions = actions.push(
+                button(text("Import settings…").style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::SettingsImportFilePicked(
+                        // Same synchronous-picker rule as the license
+                        // import: `None` is the user cancelling, and a
+                        // picker failure degrades to the same cancel.
+                        native_dialog::FileDialog::new()
+                            .add_filter("SORYN settings backup", &["json"])
+                            .show_open_single_file()
+                            .unwrap_or(None),
+                    ))
+                    .padding(8),
+            );
+        }
+    }
+    body = body.push(actions);
+
+    surface(body)
+}
+
 fn surface(content: impl Into<Element<'static, Message>>) -> Element<'static, Message> {
     container(content)
         .padding(10)
@@ -1676,4 +2192,148 @@ fn surface(content: impl Into<Element<'static, Message>>) -> Element<'static, Me
 /// The theme is fixed dark; the scene layer carries the light.
 pub fn theme() -> Theme {
     theme::Theme::Dark
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::settings::SettingsSnapshot;
+    use std::sync::Arc;
+
+    /// A minimal backend over an empty registry — the state-dump tests
+    /// drive pure shell transitions, no capability invocation, no
+    /// network, no settings file I/O.
+    fn shell() -> ShellState {
+        let registry = Arc::new(soryn_core::CapabilityRegistry::new());
+        let backend = crate::backend::core_bridge::CoreBackend::new(
+            registry,
+            Arc::new(soryn_core::FallbackPlanner),
+            Principal::new("test.shell"),
+        );
+        ShellState::new(Arc::new(backend), Principal::new("test.shell"))
+    }
+
+    /// One update step, discarding the returned task — the state-dump
+    /// tests drive shell transitions, not side effects.
+    fn step(state: &mut ShellState, message: Message) {
+        let _ = update(state, message);
+    }
+
+    /// D9.1 acceptance: every deep-link target resolves — the view
+    /// opens on the requested section for every section in the index.
+    #[test]
+    fn every_deep_link_target_resolves() {
+        for section in SettingsSection::ALL {
+            let mut state = shell();
+            let task = update(&mut state, Message::SettingsDeepLink(section));
+            // A deep link opens a snapshot refresh (the task is that
+            // refresh); the view is open and on the requested section.
+            let _ = task;
+            assert!(
+                state.settings.is_open(),
+                "{section:?} did not open the view"
+            );
+            assert_eq!(
+                state.settings.active_section(),
+                section,
+                "deep link landed on the wrong section"
+            );
+            // The other overlays stayed closed — one overlay at a time.
+            assert!(!state.tier_panel_open);
+            assert!(!state.plugin_panel_open);
+        }
+    }
+
+    /// The snapshot landing populates the view and syncs the
+    /// recording gate (the file/env-resolved value, not a guess).
+    #[test]
+    fn snapshot_load_populates_sections_and_recording_gate() {
+        let mut state = shell();
+        assert!(state.settings.snapshot().is_none());
+        step(
+            &mut state,
+            Message::SettingsSnapshotLoaded(Ok(SettingsSnapshot {
+                theme: Some("calm".to_string()),
+                checkout_configured: true,
+                catalog_url: Some("https://catalog.example.test/catalog.json".to_string()),
+                usage_recording: false,
+                lab_endpoint_configured: false,
+            })),
+        );
+        let snapshot = state.settings.snapshot().expect("snapshot loaded");
+        assert_eq!(snapshot.theme.as_deref(), Some("calm"));
+        assert!(snapshot.checkout_configured);
+        // The gate synced with the snapshot — recording is off.
+        assert!(!state.usage_recording);
+    }
+
+    /// The analytics-privacy stop: pressing it flips the gate
+    /// immediately and persists (the persist task is spawned); a
+    /// failed save reverts the flip.
+    #[test]
+    fn usage_recording_stop_flips_then_reverts_on_failure() {
+        let mut state = shell();
+        assert!(state.usage_recording);
+        step(&mut state, Message::UsageRecordingToggled);
+        assert!(!state.usage_recording, "the stop is optimistic-persisted");
+        // The failed save reverts — the gate shows what the store
+        // holds, not what a failed write claimed.
+        step(
+            &mut state,
+            Message::UsageRecordingSet(Err(BackendError::Unavailable {
+                reason: "disk full".to_string(),
+            })),
+        );
+        assert!(state.usage_recording, "a failed save must revert the flip");
+    }
+
+    /// With recording stopped, completed invocations record nothing —
+    /// the session usage log stays empty (the quick actions' honest
+    /// empty state).
+    #[test]
+    fn stopped_recording_records_no_usage_events() {
+        let mut state = shell();
+        state.usage_recording = false;
+        step(
+            &mut state,
+            Message::SearchDone(Ok(SearchResponse {
+                query: "q".to_string(),
+                hits: Vec::new(),
+                date_unknown_skipped: 0,
+            })),
+        );
+        assert!(state.usage.is_empty(), "no events while recording is off");
+        // And on: the same result records.
+        state.usage_recording = true;
+        step(
+            &mut state,
+            Message::SearchDone(Ok(SearchResponse {
+                query: "q".to_string(),
+                hits: Vec::new(),
+                date_unknown_skipped: 0,
+            })),
+        );
+        assert_eq!(state.usage.len(), 1);
+    }
+
+    /// A rejected import renders the typed reason and nothing else
+    /// changed — the transfer state is the record, no partial apply.
+    #[test]
+    fn import_rejection_renders_typed_and_applies_nothing() {
+        let mut state = shell();
+        step(
+            &mut state,
+            Message::SettingsImportDone(Err(BackendError::CapabilityFailed {
+                capability: "settings.import".to_string(),
+                message: "settings export failed signature verification — the file was modified or corrupted"
+                    .to_string(),
+            })),
+        );
+        match state.settings.transfer() {
+            TransferState::ImportRejected(reason) => {
+                assert!(reason.contains("signature verification"));
+            }
+            other => panic!("expected ImportRejected, got {other:?}"),
+        }
+    }
 }

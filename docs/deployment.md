@@ -133,6 +133,10 @@ admin key belongs to whoever signs policy. The repo carries the CI dev
 keypair and the smoke fixtures under `deployment/smoke-staging/` —
 fixtures, never production.
 
+The settings surface (env overrides, the indexed in-app settings view,
+and the machine-local signed settings backup) is documented in
+[`settings.md`](settings.md).
+
 ## Business pricing
 
 Price point is an owner decision and deliberately not recorded here.

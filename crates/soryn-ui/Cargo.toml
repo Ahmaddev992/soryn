@@ -50,6 +50,9 @@ png = "0.18"
 # Stage-5 acceptance: the dev publisher key is loaded from its hex
 # fixture to build the trust store.
 hex = "0.4"
+# Stage 9 (D9.2): the settings transfer tests run against temp-dir
+# stores — no machine config file is touched.
+tempfile = "3"
 
 [[bin]]
 name = "soryn-ui"
