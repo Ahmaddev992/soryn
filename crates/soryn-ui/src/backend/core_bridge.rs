@@ -297,12 +297,15 @@ impl ShellBackend for CoreBackend {
                             the catalog cannot be verified, so it is not shown"
                         .to_string(),
                 })?;
-            let task_url = url.clone();
-            let snapshot = tokio::task::spawn_blocking(move || {
+            // iced's executor polls backend futures outside any tokio
+            // runtime, so spawn_blocking panics here. The catalog work
+            // is small local file reads — run it inline, matching
+            // every other bridge method.
+            let snapshot = (move || {
                 let trust = soryn_plugins::trust_store_for(&pubkey, "soryn-first-party")?;
-                let fetcher = soryn_plugins::fetcher_for_url(&task_url)?;
+                let fetcher = soryn_plugins::fetcher_for_url(&url)?;
                 let manifest =
-                    soryn_plugins::fetch_verified_catalog(&task_url, fetcher.as_ref(), &trust)?;
+                    soryn_plugins::fetch_verified_catalog(&url, fetcher.as_ref(), &trust)?;
                 let installed =
                     soryn_plugins::read_installed(&soryn_plugins::default_plugin_dir())?;
                 Ok::<_, soryn_plugins::PluginError>(PluginCatalogSnapshot {
@@ -310,11 +313,7 @@ impl ShellBackend for CoreBackend {
                     installed,
                     url: Some(url),
                 })
-            })
-            .await
-            .map_err(|err| BackendError::Unavailable {
-                reason: format!("catalog task did not complete: {err}"),
-            })?
+            })()
             .map_err(plugin_error)?;
             Ok(snapshot)
         })
@@ -340,7 +339,9 @@ impl ShellBackend for CoreBackend {
                             catalog packages cannot be verified"
                         .to_string(),
                 })?;
-            let outcome = tokio::task::spawn_blocking(move || {
+            // Inline for the same reason as browse: no tokio runtime
+            // context exists under iced's executor.
+            let outcome = (move || {
                 let trust = soryn_plugins::trust_store_for(&pubkey, "soryn-first-party")?;
                 let fetcher = soryn_plugins::fetcher_for_url(&url)?;
                 let manifest =
@@ -366,11 +367,7 @@ impl ShellBackend for CoreBackend {
                 } else {
                     Ok(PluginInstallOutcome::Installed { name, version })
                 }
-            })
-            .await
-            .map_err(|err| BackendError::Unavailable {
-                reason: format!("install task did not complete: {err}"),
-            })?
+            })()
             .map_err(plugin_error)?;
             Ok(outcome)
         })

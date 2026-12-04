@@ -388,9 +388,13 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
         }
         Message::PluginPanelToggled => {
             state.plugin_panel_open = !state.plugin_panel_open;
-            if state.plugin_panel_open && state.plugins.is_none() {
-                // First open starts the browse: the one network touch,
-                // only ever on the user's own press.
+            let needs_first_browse = state
+                .plugins
+                .as_ref()
+                .is_none_or(CatalogPanel::should_rebrowse);
+            if state.plugin_panel_open && needs_first_browse {
+                // First open — or the retry after a failed read — starts
+                // the browse: the one network touch, on the user's press.
                 let backend = Arc::clone(&state.backend);
                 state.plugins = Some(CatalogPanel::browsing());
                 Task::perform(backend.plugin_catalog(), Message::PluginCatalogLoaded)

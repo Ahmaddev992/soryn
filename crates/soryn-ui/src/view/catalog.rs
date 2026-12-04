@@ -218,6 +218,13 @@ impl CatalogPanel {
         self.filter = draft;
     }
 
+    /// Whether reopening the panel should start a fresh browse: a
+    /// failed read must retry on the next open, not stick forever —
+    /// the typed failure is a state, not a verdict.
+    pub fn should_rebrowse(&self) -> bool {
+        matches!(self.browse, BrowseState::Failed(_))
+    }
+
     /// The status line under the headline, if the browse state has
     /// something to say. `None` = nothing extra to render.
     pub fn status_line(&self) -> Option<String> {
