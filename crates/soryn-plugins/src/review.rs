@@ -43,6 +43,7 @@ pub mod rejection_kinds {
     pub const QUOTA_INSANE: &str = "quota_insane";
     pub const UNDECLARED_CAPABILITY: &str = "undeclared_capability";
     pub const UNSERVABLE_DECLARATION: &str = "unservable_declaration";
+    pub const PRESET_INVALID: &str = "preset_invalid";
 }
 
 /// Why the automated gate rejected a package. One variant per failure
@@ -68,6 +69,11 @@ pub enum ReviewRejection {
     /// outside the facade's known classes, or an fs grant with no
     /// servable shape.
     UnservableDeclaration { detail: String },
+    /// A scene-preset data file is missing, undeclared, or fails the
+    /// shared preset loader (unknown field, out-of-range value, shader
+    /// source, wrong schema). Stage 5: presets are validated by exactly
+    /// the loader the renderer applies.
+    PresetInvalid { file: String, reason: String },
 }
 
 impl ReviewRejection {
@@ -80,6 +86,7 @@ impl ReviewRejection {
             ReviewRejection::UnservableDeclaration { .. } => {
                 rejection_kinds::UNSERVABLE_DECLARATION
             }
+            ReviewRejection::PresetInvalid { .. } => rejection_kinds::PRESET_INVALID,
         }
     }
 }
@@ -104,6 +111,9 @@ impl std::fmt::Display for ReviewRejection {
             }
             ReviewRejection::UnservableDeclaration { detail } => {
                 write!(f, "declared capability cannot be served: {detail}")
+            }
+            ReviewRejection::PresetInvalid { file, reason } => {
+                write!(f, "scene preset '{file}' invalid: {reason}")
             }
         }
     }
@@ -183,6 +193,7 @@ pub mod check_names {
     pub const MANIFEST_VALID: &str = "manifest_valid";
     pub const QUOTA_SANE: &str = "quota_sane";
     pub const CAPABILITIES_DECLARED: &str = "capabilities_declared";
+    pub const SCENE_PRESETS_VALID: &str = "scene_presets_valid";
 }
 
 /// Run the full automated gate over package bytes. Pure: reads nothing
@@ -196,6 +207,7 @@ pub fn run_automated_checks(bytes: &[u8]) -> Result<ReviewReport, crate::error::
             check_manifest(&package),
             check_quota_sanity(&package),
             check_capability_declarations(&package),
+            check_scene_presets(&package),
         ],
     })
 }
@@ -434,6 +446,93 @@ fn uses_namespace_shorthand(line: &str, namespace: &str) -> bool {
         || line.contains(&format!("app.v1.{namespace};"))
 }
 
+/// Check 4 (stage 5): every scene-preset data file in the package
+/// validates through the shared preset loader — the same
+/// implementation the renderer applies — and every declared preset
+/// exists. A pack without scene presets passes trivially.
+///
+/// The rules this enforces, per the pack data-file convention:
+/// - a preset file is `<name>.preset.toml` (TOML, the `plugin.toml`
+///   house pattern), parsed and validated by
+///   [`soryn_scene_preset::ScenePreset::from_toml_str`];
+/// - every file following the convention must be declared in
+///   `capabilities.scene_presets` (an undeclared preset file is a
+///   hard failure — the runtime would never apply it);
+/// - every declared preset must exist in the package.
+fn check_scene_presets(package: &PluginPackage) -> ReviewCheck {
+    let outcome = build_preset_outcome(package);
+    ReviewCheck {
+        name: check_names::SCENE_PRESETS_VALID.to_string(),
+        outcome,
+    }
+}
+
+/// The body of check 4, split out so the constructor stays flat.
+fn build_preset_outcome(package: &PluginPackage) -> CheckOutcome {
+    let Some(manifest_bytes) = package.entries.get(crate::manifest::MANIFEST_FILE) else {
+        // Check 1 owns the missing-manifest report.
+        return CheckOutcome::Passed;
+    };
+    let Ok(text) = std::str::from_utf8(manifest_bytes) else {
+        // Check 1 owns the encoding report.
+        return CheckOutcome::Passed;
+    };
+    let Ok(manifest) = crate::manifest::parse_manifest(text) else {
+        // Check 1 owns the malformed-manifest report.
+        return CheckOutcome::Passed;
+    };
+
+    // The declared set, trimmed — manifest validation already rejected
+    // entries that do not follow the naming convention.
+    let declared: Vec<&str> = manifest
+        .capabilities
+        .scene_presets
+        .iter()
+        .map(|entry| entry.trim())
+        .collect();
+
+    // (a) Every preset file in the package must be declared, and must
+    // validate through the shared loader.
+    for (path, bytes) in &package.entries {
+        if !soryn_scene_preset::is_preset_path(path) {
+            continue;
+        }
+        if !declared.contains(&path.as_str()) {
+            return CheckOutcome::Failed(ReviewRejection::PresetInvalid {
+                file: path.clone(),
+                reason: "preset file is not declared in capabilities.scene_presets".to_string(),
+            });
+        }
+        let text = match std::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => {
+                return CheckOutcome::Failed(ReviewRejection::PresetInvalid {
+                    file: path.clone(),
+                    reason: "preset file is not UTF-8".to_string(),
+                });
+            }
+        };
+        if let Err(error) = soryn_scene_preset::ScenePreset::from_toml_str(text) {
+            return CheckOutcome::Failed(ReviewRejection::PresetInvalid {
+                file: path.clone(),
+                reason: error.to_string(),
+            });
+        }
+    }
+
+    // (b) Every declared preset must exist as a package entry.
+    for entry in declared {
+        if !package.entries.contains_key(entry) {
+            return CheckOutcome::Failed(ReviewRejection::PresetInvalid {
+                file: entry.to_string(),
+                reason: "declared scene preset is missing from the package".to_string(),
+            });
+        }
+    }
+
+    CheckOutcome::Passed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,7 +584,7 @@ mod tests {
     fn clean_package_passes_every_check() {
         let report = run_automated_checks(&good_package_bytes()).expect("parse");
         assert!(report.is_clean(), "report: {report:?}");
-        assert_eq!(report.checks.len(), 3);
+        assert_eq!(report.checks.len(), 4);
         assert_eq!(
             report
                 .checks
@@ -496,9 +595,125 @@ mod tests {
                 check_names::MANIFEST_VALID,
                 check_names::QUOTA_SANE,
                 check_names::CAPABILITIES_DECLARED,
+                check_names::SCENE_PRESETS_VALID,
             ]
         );
         assert!(report.advisories().is_empty());
+    }
+
+    const SCENE_PACK_MANIFEST: &str = r#"
+        name = "scene-pack"
+        version = "0.1.0"
+        description = "Ships one scene preset"
+
+        [capabilities]
+        scene_presets = ["dusk.preset.toml"]
+    "#;
+
+    const GOOD_PRESET: &str = r#"
+        schema_version = 1
+        name = "dusk"
+
+        [camera]
+        zoom = 1.25
+
+        [materials]
+        gradient_start = [0.05, 0.04, 0.09]
+
+        [compositing]
+        particle_count = 128
+        seed = 11
+    "#;
+
+    #[test]
+    fn scene_pack_with_a_valid_preset_passes_check_4() {
+        let report = run_automated_checks(&package_bytes(
+            SCENE_PACK_MANIFEST,
+            &[("dusk.preset.toml", GOOD_PRESET.as_bytes())],
+        ))
+        .expect("parse");
+        assert!(report.is_clean(), "report: {report:?}");
+        let preset_check = report
+            .checks
+            .iter()
+            .find(|check| check.name == check_names::SCENE_PRESETS_VALID)
+            .expect("check 4 runs");
+        assert_eq!(preset_check.kind(), "passed");
+    }
+
+    #[test]
+    fn undeclared_preset_file_is_a_typed_failure() {
+        // The manifest declares no scene_presets; the file following the
+        // naming convention is therefore dead weight — a hard failure,
+        // not a silent skip.
+        let report = run_automated_checks(&package_bytes(
+            GOOD_MANIFEST,
+            &[("dusk.preset.toml", GOOD_PRESET.as_bytes())],
+        ))
+        .expect("parse");
+        assert!(!report.is_clean());
+        let failure = report
+            .failures()
+            .into_iter()
+            .find(|rejection| matches!(rejection, ReviewRejection::PresetInvalid { .. }))
+            .expect("preset failure present")
+            .clone();
+        assert_eq!(failure.kind(), rejection_kinds::PRESET_INVALID);
+        assert!(failure.to_string().contains("not declared"), "{failure}");
+    }
+
+    #[test]
+    fn declared_but_missing_preset_is_a_typed_failure() {
+        let report =
+            run_automated_checks(&package_bytes_with_manifest(SCENE_PACK_MANIFEST)).expect("parse");
+        assert!(!report.is_clean());
+        let failure = report
+            .failures()
+            .into_iter()
+            .find(|rejection| matches!(rejection, ReviewRejection::PresetInvalid { .. }))
+            .expect("preset failure present")
+            .clone();
+        assert_eq!(failure.kind(), rejection_kinds::PRESET_INVALID);
+        assert!(failure.to_string().contains("missing"), "{failure}");
+    }
+
+    #[test]
+    fn mutated_preset_bytes_are_rejected_by_the_shared_loader() {
+        // The tamper case: valid TOML, but a value outside the loader's
+        // ranges (and a smuggled shader-source field in the second
+        // variant). The review gate runs the same validation the
+        // renderer would — a mutated preset can never reach the scene.
+        for tampered in [
+            // Out-of-range drift speed.
+            r#"
+            schema_version = 1
+            [compositing]
+            drift_speed = 99.0
+        "#,
+            // Shader source smuggled into a data field.
+            r#"
+            schema_version = 1
+            shader = "@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }"
+        "#,
+            // Wrong schema version.
+            r#"
+            schema_version = 2
+        "#,
+        ] {
+            let report = run_automated_checks(&package_bytes(
+                SCENE_PACK_MANIFEST,
+                &[("dusk.preset.toml", tampered.as_bytes())],
+            ))
+            .expect("parse");
+            assert!(!report.is_clean(), "tampered preset must fail: {tampered}");
+            let failure = report
+                .failures()
+                .into_iter()
+                .find(|rejection| matches!(rejection, ReviewRejection::PresetInvalid { .. }))
+                .expect("preset failure present")
+                .clone();
+            assert_eq!(failure.kind(), rejection_kinds::PRESET_INVALID);
+        }
     }
 
     #[test]

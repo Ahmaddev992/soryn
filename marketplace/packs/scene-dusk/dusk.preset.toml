@@ -1,0 +1,23 @@
+# A calm dusk look: warmer gradient, dimmer particles, a slightly
+# zoomed camera, and a smaller, slower particle field. Validated by the
+# shared preset loader (schema 1); motion policy stays OS-driven.
+schema_version = 1
+name = "dusk"
+
+[camera]
+zoom = 1.25
+
+[materials]
+gradient_start = [0.07, 0.05, 0.12]
+gradient_end = [0.16, 0.09, 0.14]
+
+[materials.particle]
+color = [0.30, 0.22, 0.24]
+alpha = 0.30
+
+[compositing]
+particle_count = 128
+seed = 11
+clear_color = [0.03, 0.02, 0.05]
+drift_amplitude = 0.08
+drift_speed = 0.04

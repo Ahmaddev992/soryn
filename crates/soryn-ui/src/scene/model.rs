@@ -7,10 +7,11 @@
 
 use super::preset::ScenePreset;
 
-/// Hard capacity for scene particles: the renderer sizes its vertex buffer
-/// with it and the preset loader validates counts against it — one constant
-/// so the two can never drift apart.
-pub const PARTICLE_CAPACITY: usize = 4096;
+// Stage 5: the look struct and particle capacity live in the shared
+// `soryn-scene-preset` leaf crate (one loader, one validation); they are
+// re-exported here so the renderer's `super::model::` paths and the
+// scene module's public surface stay unchanged.
+pub use soryn_scene_preset::{SceneStyle, PARTICLE_CAPACITY};
 
 /// The scene a fresh assembly starts with: stage-0's deterministic seed and
 /// full animation — the honest baseline `scene.preset.apply` starts from.
@@ -25,46 +26,6 @@ pub enum MotionPolicy {
     /// Static gradient, frozen particles. No feature is motion-gated:
     /// the shell stays fully usable.
     Reduced,
-}
-
-/// The preset-addressable look of the scene: materials, camera, and shell
-/// compositing parameters. Defaults are exactly the look stage 0 hardcoded
-/// as WGSL literals, so the default style renders identically to the
-/// pre-preset renderer. Color values live in the shader's output space
-/// (the target is sRGB). This is the trusted in-memory form — ranges are
-/// the preset loader's job, enforced before a preset ever reaches here.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SceneStyle {
-    pub gradient_start: [f32; 3],
-    pub gradient_end: [f32; 3],
-    /// Premultiplied particle color: the author carries the alpha factor
-    /// into rgb before it reaches the style (the blend is
-    /// premultiplied-alpha; stage 0's literal shipped the same contract).
-    pub particle_color: [f32; 3],
-    pub particle_alpha: f32,
-    /// The pass clear color behind the fullscreen gradient.
-    pub clear_color: [f32; 3],
-    /// Camera zoom around the frame center; 1.0 is the full-frame view.
-    pub zoom: f32,
-    /// Gradient drift amplitude, in shader shade units.
-    pub drift_amplitude: f32,
-    /// Phase speed: `phase = elapsed * drift_speed`.
-    pub drift_speed: f32,
-}
-
-impl Default for SceneStyle {
-    fn default() -> Self {
-        Self {
-            gradient_start: [0.043, 0.055, 0.11], // deep navy (was a WGSL literal)
-            gradient_end: [0.10, 0.07, 0.18],     // dark violet (was a WGSL literal)
-            particle_color: [0.20, 0.28, 0.38],
-            particle_alpha: 0.35,
-            clear_color: [0.02, 0.03, 0.07], // was hardcoded in render()
-            zoom: 1.0,
-            drift_amplitude: 0.10, // was hardcoded in fs_gradient
-            drift_speed: 0.05,     // was hardcoded in params()
-        }
-    }
 }
 
 /// One particle's simulation state in normalized scene space `[-1, 1]²`.

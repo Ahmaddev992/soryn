@@ -91,7 +91,15 @@ impl CapabilityBridge for RegistryAutomationBridge {
                 action: action.to_string(),
                 message: "args missing string field 'capability'".to_string(),
             })?;
-        if capability != Capability::Ai || action != AUTOMATION_INVOKE_ACTION {
+        // `ai` and `scene` share the invoke action: both are pass-through
+        // namespaces over the registry's capability surface, and the real
+        // gate is the registry's own scope/tier/policy check on the named
+        // capability (`scene.preset.apply` included). A script granted
+        // `scene` can therefore apply presets — and nothing else — while
+        // one granted only `ai` never reaches the scene capability.
+        if !matches!(capability, Capability::Ai | Capability::Scene)
+            || action != AUTOMATION_INVOKE_ACTION
+        {
             return Err(BridgeError::UnknownAction {
                 capability,
                 action: action.to_string(),
@@ -315,6 +323,54 @@ mod tests {
             Err(BridgeError::Denied(capability)) => assert_eq!(capability, Capability::Ai),
             other => panic!("expected a typed denial, got {other:?}"),
         }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn scene_grant_drives_the_registry_capability_and_denial_stays_typed() {
+        // Stage 5: a script granted `scene` reaches the registry through
+        // the same invoke action — the scene capability's own scope gate
+        // decides, exactly as it does for the shell principal.
+        let root = std::env::temp_dir().join("soryn-e2e-bridge-scene");
+        std::fs::create_dir_all(&root).unwrap();
+        let registry = demo_registry(root.to_str().unwrap(), root.join("x.txt").to_str().unwrap());
+        let principal = Principal::new("soryn.shell");
+
+        let mut grants: ScriptGrants = BTreeMap::new();
+        grants.insert("scene-pack".to_string(), vec![Capability::Scene]);
+        let bridge = Arc::new(RegistryAutomationBridge::new(
+            Arc::clone(&registry),
+            principal.clone(),
+            grants,
+        ));
+
+        // The scene scope is deliberately NOT granted first: the typed
+        // denial is the pack-without-grant acceptance case.
+        let denied = bridge.invoke(
+            "scene-pack",
+            Capability::Scene,
+            "capability",
+            json!({ "capability": "lab.usage_analytics", "input": {} }),
+        );
+        match denied {
+            Err(BridgeError::Denied(capability)) => assert_eq!(capability, Capability::Scene),
+            other => panic!("expected a typed denial, got {other:?}"),
+        }
+
+        // Granting the scope lets the same call through the gate.
+        grant(&registry, &principal, "lab.usage_analytics");
+        let outcome = bridge
+            .invoke(
+                "scene-pack",
+                Capability::Scene,
+                "capability",
+                json!({ "capability": "lab.usage_analytics", "input": { "events": [
+                    { "kind": "open", "timestamp_ms": 1000 }
+                ] } }),
+            )
+            .expect("granted scene call passes the gate");
+        assert_eq!(outcome["total"], 1, "registry output passes through");
+
         std::fs::remove_dir_all(&root).ok();
     }
 }

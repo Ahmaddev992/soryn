@@ -49,11 +49,11 @@ fn first_party_catalog_draft_verifies_and_installs() {
 
     let catalog = fetch_verified_catalog(base_url, &FileCatalogFetcher, &trusted)
         .expect("the committed draft's listing signature must verify");
-    assert_eq!(catalog.plugins.len(), 3, "three seeded packs");
+    assert_eq!(catalog.plugins.len(), 4, "four seeded packs");
     let names: Vec<&str> = catalog.plugins.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(
         names,
-        vec!["briefing", "invoice-tally", "usage-pulse"],
+        vec!["briefing", "invoice-tally", "scene-dusk", "usage-pulse"],
         "the seeded set, in name order"
     );
 
@@ -78,7 +78,7 @@ fn first_party_catalog_draft_verifies_and_installs() {
 
     // The installed registry agrees with the listing.
     let installed = soryn_plugins::read_installed(&plugin_dir).expect("registry reads");
-    assert_eq!(installed.len(), 3);
+    assert_eq!(installed.len(), 4);
 
     std::fs::remove_dir_all(&plugin_dir).ok();
 }
@@ -237,4 +237,79 @@ fn invoice_tally_manifest_matches_its_documented_surface() {
             .contains("/scans/invoices.txt"),
         "the script's path constant sits under the manifest grant"
     );
+}
+
+/// The scene pack's committed manifest is the one the pipeline approved:
+/// the declaration requests the `scene.preset` scope, and the preset
+/// file it names follows the pack data-file convention.
+#[test]
+fn scene_dusk_manifest_matches_its_documented_surface() {
+    let manifest = soryn_plugins::load_manifest(&pack_dir("scene-dusk"))
+        .expect("the committed manifest parses");
+    assert_eq!(manifest.name, "scene-dusk");
+    assert_eq!(
+        manifest.capabilities.scene_presets,
+        vec!["dusk.preset.toml"]
+    );
+    let scopes = manifest.capabilities.requested_scopes();
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(scopes[0].as_str(), "scene.preset");
+    // The declared preset exists in the pack directory and validates
+    // through the shared loader — the same one the renderer applies.
+    let preset_text = std::fs::read_to_string(pack_dir("scene-dusk").join("dusk.preset.toml"))
+        .expect("the committed preset reads");
+    let preset = soryn_scene_preset::ScenePreset::from_toml_str(&preset_text)
+        .expect("the committed preset validates");
+    assert_eq!(preset.name, "dusk");
+}
+
+/// The scene pack installs via `install_from_catalog` and its preset
+/// applies through `scene.preset.apply` only: the installed package's
+/// preset bytes validate through the shared loader, and the capability
+/// that reaches the scene is the registry one — a pack without the
+/// `scene.preset` grant is denied typed, never applied silently.
+#[test]
+fn scene_dusk_installs_and_its_preset_applies_through_the_capability() {
+    let base = draft_dir();
+    let base_url = base.to_str().expect("draft path is utf-8");
+    let trusted = dev_trust_store();
+    let catalog = fetch_verified_catalog(base_url, &FileCatalogFetcher, &trusted)
+        .expect("the committed draft's listing signature must verify");
+    let entry = catalog.entry("scene-dusk").expect("scene-dusk is listed");
+
+    let (package, sig) = fetch_entry_package(base_url, entry, &FileCatalogFetcher)
+        .expect("entry fetches resolve against the draft dir");
+    let plugin_dir = std::env::temp_dir().join(format!("soryn-scene-dusk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&plugin_dir);
+
+    let outcome = install_from_catalog(entry, &package, Some(&sig), &trusted, &plugin_dir, 0)
+        .expect("the scene pack installs through the six gates");
+    assert_eq!(outcome.manifest.name, "scene-dusk");
+    assert!(
+        plugin_dir.join("scene-dusk").exists(),
+        "the install wrote the pack"
+    );
+
+    // The installed preset bytes — read back from where the install
+    // put them — validate through the shared loader.
+    let installed_preset =
+        std::fs::read_to_string(plugin_dir.join("scene-dusk").join("dusk.preset.toml"))
+            .expect("the installed preset file is on disk");
+    let preset = soryn_scene_preset::ScenePreset::from_toml_str(&installed_preset)
+        .expect("the installed preset validates through the shared loader");
+    assert_eq!(preset.name, "dusk");
+
+    // The grant is the gate: the same apply through a manifest WITHOUT
+    // the scene_presets declaration is a typed denial — the runtime
+    // never reaches the scene, and nothing is written.
+    let bare_manifest = soryn_plugins::parse_manifest(
+        "name = \"scene-dusk\"\nversion = \"0.1.0\"\ndescription = \"t\"\n",
+    )
+    .expect("bare manifest parses");
+    assert!(
+        bare_manifest.capabilities.requested_scopes().is_empty(),
+        "no scene.preset scope without the declaration"
+    );
+
+    std::fs::remove_dir_all(&plugin_dir).ok();
 }

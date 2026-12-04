@@ -11,6 +11,7 @@ members = [
     "crates/soryn-plugins",
     "crates/soryn-fsevents",
     "crates/soryn-broker",
+    "crates/soryn-scene-preset",
 ]
 
 [workspace.package]

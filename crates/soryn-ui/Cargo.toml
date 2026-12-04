@@ -28,6 +28,9 @@ soryn-plugins = { path = "../soryn-plugins" }
 # Stage-3 assembly (D1): the fs.* event capabilities register into the
 # shell registry behind the env-selected FileEventSource backend.
 soryn-fsevents = { path = "../soryn-fsevents" }
+# Stage 5 (D5.1): the preset loader is a shared leaf crate — the renderer
+# and the pack review pipeline validate with the same implementation.
+soryn-scene-preset = { path = "../soryn-scene-preset" }
 iced.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
