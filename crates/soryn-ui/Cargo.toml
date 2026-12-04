@@ -8,7 +8,11 @@ authors.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+# D4.1: scene presets parse as TOML files (the plugin.toml house pattern)
+# and as JSON capability input; both go through the same typed loader.
+toml = "0.8"
 # The stage-1 assembly registers the owning crates' capabilities: soryn-ai
 # owns search.query, soryn-native owns the kernel capabilities.
 soryn-ai = { path = "../soryn-ai" }
@@ -32,6 +36,11 @@ tokio.workspace = true
 # D6.5: the native file dialog for "Import license…" — the OS picker,
 # no embedded webview, no custom dialog code.
 native-dialog = "0.7"
+
+[dev-dependencies]
+# D4.1 QA: the golden-render evidence test writes before/after PNGs at
+# equal viewport when SORYN_QA_EVIDENCE_DIR is set.
+png = "0.18"
 
 [[bin]]
 name = "soryn-ui"

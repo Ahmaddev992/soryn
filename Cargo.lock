@@ -5817,7 +5817,9 @@ dependencies = [
  "bytemuck",
  "iced",
  "native-dialog",
+ "png 0.18.1",
  "pollster",
+ "serde",
  "serde_json",
  "soryn-ai",
  "soryn-automation",
@@ -5828,6 +5830,7 @@ dependencies = [
  "soryn-plugins",
  "thiserror 1.0.69",
  "tokio",
+ "toml",
  "wgpu 24.0.5",
 ]
 

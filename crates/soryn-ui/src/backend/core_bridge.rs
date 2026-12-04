@@ -20,6 +20,9 @@ use super::{
     PluginCatalogSnapshot, PluginInstallOutcome, SearchResponse, ShellBackend, TierStateSnapshot,
 };
 
+use crate::scene::model::AuroraScene;
+use crate::scene::preset::ScenePresetState;
+
 /// The scope a capability must require for the shell principal to invoke
 /// it, and the one the shell's own session is granted at startup.
 pub const SHELL_SCOPE: &str = "shell.ui";
@@ -395,6 +398,15 @@ fn plugin_error(err: soryn_plugins::PluginError) -> BackendError {
     }
 }
 
+/// What one shell assembly holds: the registry (with every owning crate's
+/// capabilities registered) and the live scene state behind
+/// `scene.preset.apply` (D4.2) — the frame loop and the capability share
+/// the same model, so an applied preset is what the next frame renders.
+pub struct ShellAssembly {
+    pub registry: Arc<soryn_core::CapabilityRegistry>,
+    pub scene: Arc<ScenePresetState>,
+}
+
 /// Stage-1 registry: the owning crates' capabilities assembled for the
 /// shell. `search.query` is soryn-ai's real hybrid search (registered by
 /// soryn-ai — the stage-0 UI stub is gone); the kernel capabilities are
@@ -403,6 +415,16 @@ fn plugin_error(err: soryn_plugins::PluginError) -> BackendError {
 pub fn stage1_registry(
     search_service: Arc<soryn_ai::SearchService>,
 ) -> Arc<soryn_core::CapabilityRegistry> {
+    assemble_shell(search_service, AuroraScene::default_scene()).registry
+}
+
+/// Assemble the shell over a specific scene model — the headless session
+/// builds the scene its frame loop will pump; tests build their own.
+pub fn assemble_shell(
+    search_service: Arc<soryn_ai::SearchService>,
+    scene: AuroraScene,
+) -> ShellAssembly {
+    let scene_state = Arc::new(ScenePresetState::new(scene));
     let registry = Arc::new(soryn_core::CapabilityRegistry::new());
     let shell = soryn_core::Scope::new(SHELL_SCOPE);
 
@@ -452,6 +474,15 @@ pub fn stage1_registry(
     // design).
     soryn_lab::register_lab_capabilities(&registry, soryn_lab::lab_backend_from_env())
         .expect("lab capabilities must register");
+
+    // Stage 4 (D4.2): the scene preset capability — the renderer's one
+    // registry surface. Scope-gated like every other owning-crate
+    // capability; the live scene state is shared with the frame loop.
+    crate::backend::scene_bridge::register_scene_preset_capability(
+        &registry,
+        Arc::clone(&scene_state),
+    )
+    .expect("scene.preset.apply must register");
 
     // Stage-3 fs-event capabilities (D1): watch rules, event query, and
     // the delivery pump, behind the env-selected source
@@ -512,7 +543,10 @@ pub fn stage1_registry(
     )
     .expect("chat.respond must register");
 
-    registry
+    ShellAssembly {
+        registry,
+        scene: scene_state,
+    }
 }
 
 #[cfg(test)]
