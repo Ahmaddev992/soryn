@@ -61,6 +61,14 @@ pub struct Settings {
     /// means checkout is not set up; the panel says so honestly.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     checkout_url: String,
+    /// The plugin catalog URL (D7.4): the static signed manifest the
+    /// shell's catalog panel fetches. Configuration, not code — a
+    /// self-hosted catalog is a file:// or https:// value here. Empty
+    /// is the zero-config state; `SORYN_CATALOG_URL` overrides for CI
+    /// (resolved in soryn-plugins, not here — the read happens at
+    /// browse time, not store-open time).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    catalog_url: String,
 }
 
 /// License tier state. Runtime entitlements, not compile-time features —
@@ -150,6 +158,21 @@ impl Settings {
     /// value typed into the file is never silently rewritten.
     pub fn set_checkout_url(&mut self, url: impl Into<String>) {
         self.checkout_url = url.into();
+    }
+
+    /// The configured plugin catalog URL (D7.4), if any. Read by the
+    /// shell's catalog panel as the settings input to
+    /// `soryn_plugins::catalog_url` (the env override wins there).
+    pub fn catalog_url(&self) -> Option<&str> {
+        let url = self.catalog_url.trim();
+        (!url.is_empty()).then_some(url)
+    }
+
+    /// Set the catalog URL in memory; [`SettingsStore::save`] persists
+    /// it. Validation happens at browse time, for the same reason
+    /// `set_checkout_url` defers to open time.
+    pub fn set_catalog_url(&mut self, url: impl Into<String>) {
+        self.catalog_url = url.into();
     }
 
     /// Promote to Pro in memory. The license file (D6.3) is what earns

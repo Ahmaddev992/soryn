@@ -12,7 +12,11 @@ use iced::{
     keyboard, theme, Background, Border, Color, Element, Length, Subscription, Task, Theme,
 };
 
-use crate::backend::{BackendError, ChatResponse, SearchResponse, ShellBackend, TierStateSnapshot};
+use crate::backend::{
+    BackendError, ChatResponse, PluginCatalogSnapshot, PluginInstallOutcome, SearchResponse,
+    ShellBackend, TierStateSnapshot,
+};
+use crate::view::catalog::{CatalogPanel, InstallState};
 use crate::view::chat::ChatSession;
 use crate::view::palette::{CommandPalette, PaletteAction};
 use crate::view::plan_strip::{PlanStrip, StripStatus};
@@ -41,6 +45,11 @@ pub struct ShellState {
     /// Tier panel state (D6.4); `None` until the first backend read lands.
     tier: Option<TierPanel>,
     tier_panel_open: bool,
+    /// Plugin catalog panel state (D7.4); `None` until the first browse
+    /// lands. Browsing is press-triggered, not boot — the one network
+    /// touch happens only when the user opens the panel.
+    plugins: Option<CatalogPanel>,
+    plugin_panel_open: bool,
 }
 
 impl ShellState {
@@ -58,6 +67,8 @@ impl ShellState {
             catalog: Vec::new(),
             tier: None,
             tier_panel_open: false,
+            plugins: None,
+            plugin_panel_open: false,
         }
     }
 
@@ -116,6 +127,20 @@ pub enum Message {
     LicensePasteInput(String),
     /// D6.5: the pasted license was submitted for validation.
     LicensePasteSubmitted,
+    /// D7.4: toggle the plugin catalog panel (status-bar press or
+    /// palette entry). First open starts the one network touch.
+    PluginPanelToggled,
+    /// D7.4: the catalog browse landed.
+    PluginCatalogLoaded(Result<PluginCatalogSnapshot, BackendError>),
+    /// D7.4: the panel's filter draft changed.
+    PluginFilterInput(String),
+    /// D7.4: an install (or update) press for the named plugin.
+    PluginInstallRequested(String),
+    /// D7.4: the named plugin's install outcome landed.
+    PluginInstallDone {
+        name: String,
+        result: Result<PluginInstallOutcome, BackendError>,
+    },
 }
 
 /// The update loop: pure state transitions plus at most one Task spawn.
@@ -130,6 +155,8 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                 state.palette.close();
             } else if state.tier_panel_open {
                 state.tier_panel_open = false;
+            } else if state.plugin_panel_open {
+                state.plugin_panel_open = false;
             }
             Task::none()
         }
@@ -359,6 +386,60 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                 None => Task::none(),
             }
         }
+        Message::PluginPanelToggled => {
+            state.plugin_panel_open = !state.plugin_panel_open;
+            let needs_first_browse = state
+                .plugins
+                .as_ref()
+                .is_none_or(CatalogPanel::should_rebrowse);
+            if state.plugin_panel_open && needs_first_browse {
+                // First open — or the retry after a failed read — starts
+                // the browse: the one network touch, on the user's press.
+                let backend = Arc::clone(&state.backend);
+                state.plugins = Some(CatalogPanel::browsing());
+                Task::perform(backend.plugin_catalog(), Message::PluginCatalogLoaded)
+            } else {
+                Task::none()
+            }
+        }
+        Message::PluginCatalogLoaded(result) => {
+            // The panel closed before the browse landed: drop the
+            // result, the next open browses again.
+            if let Some(panel) = state.plugins.as_mut() {
+                match result {
+                    Ok(snapshot) => *panel = CatalogPanel::from_snapshot(snapshot),
+                    Err(error) => *panel = CatalogPanel::browse_failed(error.to_string()),
+                }
+            }
+            Task::none()
+        }
+        Message::PluginFilterInput(draft) => {
+            if let Some(panel) = state.plugins.as_mut() {
+                panel.filter_changed(draft);
+            }
+            Task::none()
+        }
+        Message::PluginInstallRequested(name) => {
+            let backend = Arc::clone(&state.backend);
+            if let Some(panel) = state.plugins.as_mut() {
+                panel.install_started(&name);
+            }
+            Task::perform(
+                backend.plugin_catalog_install(name.clone()),
+                move |result| Message::PluginInstallDone {
+                    name: name.clone(),
+                    result,
+                },
+            )
+        }
+        Message::PluginInstallDone { name, result } => {
+            match (state.plugins.as_mut(), result) {
+                (Some(panel), Ok(outcome)) => panel.install_finished(&name, &outcome),
+                (Some(panel), Err(error)) => panel.install_failed(&name, error.to_string()),
+                (None, _) => {}
+            }
+            Task::none()
+        }
     }
 }
 
@@ -419,6 +500,9 @@ pub fn view(state: &ShellState) -> Element<'_, Message> {
     } else if state.tier_panel_open {
         let overlay: Element<Message> = tier_panel_overlay(state);
         stack![base, overlay].into()
+    } else if state.plugin_panel_open {
+        let overlay: Element<Message> = plugin_panel_overlay(state);
+        stack![base, overlay].into()
     } else {
         base
     }
@@ -453,6 +537,17 @@ fn status_bar(state: &ShellState) -> Element<'_, Message> {
             .padding(6),
         );
     }
+    // D7.4: the Plugins badge — a press opens the catalog panel and,
+    // on first open, starts the one documented network touch.
+    bar = bar.push(
+        button(
+            text("Plugins")
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        )
+        .on_press(Message::PluginPanelToggled)
+        .padding(6),
+    );
     bar.push(
         text(format!("core {}", soryn_core::version()))
             .size(13)
@@ -836,6 +931,151 @@ fn tier_panel_overlay(state: &ShellState) -> Element<'_, Message> {
 
     body = body.push(
         text("Escape to close")
+            .size(11)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    container(container(body).padding(16).style(|_| container::Style {
+        background: Some(Background::Color(SURFACE_RAISED)),
+        border: Border {
+            radius: 10.0.into(),
+            width: 1.0,
+            color: ACCENT,
+        },
+        ..container::Style::default()
+    }))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// The plugin catalog overlay (D7.4): browse, filter, install. The
+/// projection is thin — every decision was made in the view-model and
+/// the four install gates in soryn-plugins; this renders what those
+/// produced and routes presses.
+fn plugin_panel_overlay(state: &ShellState) -> Element<'_, Message> {
+    let Some(panel) = &state.plugins else {
+        // Opened before the first browse started: nothing guessed.
+        return container(text("Loading catalog…").style(|_| text::Style { color: Some(MUTED) }))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+                ..container::Style::default()
+            })
+            .into();
+    };
+
+    let mut body = column![].spacing(10).max_width(640);
+    body = body.push(
+        text("Plugins")
+            .size(24)
+            .style(|_| text::Style { color: Some(INK) }),
+    );
+    if let Some(line) = panel.status_line() {
+        body = body.push(
+            text(line)
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        );
+    }
+
+    // The filter box: only useful with a listing to filter.
+    if matches!(
+        panel.browse,
+        crate::view::catalog::BrowseState::Loaded { .. }
+    ) {
+        body = body.push(
+            text_input("Search the catalog…", &panel.filter)
+                .on_input(Message::PluginFilterInput)
+                .size(14)
+                .width(Length::Fill),
+        );
+    }
+
+    // Rows built first, then wrapped in the scroll — the panel lists
+    // every entry the filter lets through, manifest order.
+    let mut rows = column![].spacing(8).width(Length::Fill);
+    for entry in panel.visible_entries() {
+        let name = entry.name.clone();
+        let installed_line = match panel.installed_version(&name) {
+            Some(version) => format!("installed {version}"),
+            None => "not installed".to_string(),
+        };
+        // The action label is honest about state: an in-flight or
+        // finished install renders a status, not a pressable route.
+        let (action_label, actionable) = match panel.install_state(&name) {
+            InstallState::Idle | InstallState::Failed(_) => {
+                if panel.update_available(&name) {
+                    ("Update", true)
+                } else if panel.installed_version(&name).is_some() {
+                    ("Reinstall", true)
+                } else {
+                    ("Install", true)
+                }
+            }
+            InstallState::InFlight => ("Installing…", false),
+            InstallState::Done { updated, .. } => (
+                if updated {
+                    "Updated ✓"
+                } else {
+                    "Installed ✓"
+                },
+                false,
+            ),
+        };
+        let mut row_widget = row![]
+            .spacing(12)
+            .width(Length::Fill)
+            .align_y(iced::Alignment::Center);
+        // Owned strings: the surface helper requires 'static elements,
+        // and the panel's data outlives this frame by clone, not borrow.
+        row_widget = row_widget.push(
+            column![
+                text(entry.display_name.clone())
+                    .size(14)
+                    .style(|_| text::Style { color: Some(INK) }),
+                text(entry.description.clone())
+                    .size(12)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+                text(format!(
+                    "v{} · {} · publisher {}",
+                    entry.version, installed_line, "soryn-first-party"
+                ))
+                .size(11)
+                .style(|_| text::Style { color: Some(MUTED) }),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+        );
+        // The per-row install outcome line, when one exists.
+        if let InstallState::Failed(reason) = panel.install_state(&name) {
+            row_widget = row_widget.push(text(reason).size(11).style(|_| text::Style {
+                color: Some(ACCENT),
+            }));
+        }
+        let label = text(action_label).style(|_| text::Style { color: Some(INK) });
+        let action_button = if actionable {
+            button(label)
+                .on_press(Message::PluginInstallRequested(name.clone()))
+                .padding(6)
+        } else {
+            button(label).padding(6)
+        };
+        row_widget = row_widget.push(action_button);
+        rows = rows.push(surface(row_widget));
+    }
+    let list = scrollable(rows).height(Length::Fill).width(Length::Fill);
+    body = body.push(list);
+
+    body = body.push(
+        text("Escape to close — the catalog read is SORYN's one network touch; no user data leaves the device")
             .size(11)
             .style(|_| text::Style { color: Some(MUTED) }),
     );

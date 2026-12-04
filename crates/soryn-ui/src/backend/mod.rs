@@ -43,6 +43,28 @@ pub struct TierStateSnapshot {
     pub settings_tier: soryn_core::Tier,
 }
 
+/// The plugin catalog's browse state (D7.4): what the panel renders.
+/// Entries come from the signed manifest (verified, not just fetched);
+/// `installed` is what the catalog previously put on this machine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginCatalogSnapshot {
+    pub entries: Vec<soryn_plugins::CatalogEntry>,
+    pub installed: Vec<soryn_plugins::InstalledPlugin>,
+    /// The catalog URL the snapshot came from. `None` is the
+    /// zero-config state — the panel says so honestly; it is not an
+    /// error.
+    pub url: Option<String>,
+}
+
+/// The outcome of one catalog install press, view-ready (D7.4). The
+/// version-tagged variants let the panel say "installed" or "updated
+/// to" truthfully — the core already distinguishes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginInstallOutcome {
+    Installed { name: String, version: String },
+    Updated { name: String, version: String },
+}
+
 /// A chat answer: generated text plus the files it cites.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatResponse {
@@ -111,6 +133,22 @@ pub trait ShellBackend: Send + Sync {
     /// settings tier together. Every failure mode is typed and leaves
     /// the install on free tier with data access unchanged.
     fn import_license(&self, bytes: Vec<u8>) -> BackendFuture<soryn_core::ImportOutcome>;
+
+    /// Fetch and verify the plugin catalog (D7.4). The catalog read is
+    /// the product's ONE documented network touch: the static signed
+    /// manifest is fetched, its signature verified against the
+    /// deploy-time publisher key, and only then does it become a
+    /// listing. No user data leaves the device — the request carries a
+    /// URL, nothing else. A zero-config install (no URL) returns the
+    /// honest empty state rather than an error.
+    fn plugin_catalog(&self) -> BackendFuture<PluginCatalogSnapshot>;
+
+    /// Install (or update) one catalog entry by name (D7.4). The
+    /// manifest is re-verified at press time — a stale panel is not an
+    /// install oracle — then the four-gate install path runs: name,
+    /// digest, publisher signature, identity. Nothing touches the
+    /// plugin directory until all pass.
+    fn plugin_catalog_install(&self, name: String) -> BackendFuture<PluginInstallOutcome>;
 }
 
 /// Parse a capability's JSON output into [`SearchResponse`].

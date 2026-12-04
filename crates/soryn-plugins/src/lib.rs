@@ -37,7 +37,7 @@
 //! point as `plugin.<name>.run` — a natural token for the fallback
 //! planner — requiring the `plugin.<name>.run` scope, exactly the
 //! `register_kernel_capabilities` precedent from soryn-native.
-
+mod catalog;
 mod error;
 mod facade;
 mod helper;
@@ -53,6 +53,16 @@ mod runtime;
 mod sandbox;
 mod signature;
 
+#[cfg(feature = "catalog-download")]
+pub use catalog::HttpsCatalogFetcher;
+pub use catalog::{
+    catalog_url, catalog_url_resolved, compare_versions, default_plugin_dir, fetch_entry_package,
+    fetch_verified_catalog, fetcher_for_url, install_from_catalog, parse_catalog,
+    parse_catalog_signature, read_installed, sign_catalog, uninstall_plugin, verify_catalog,
+    CatalogEntry, CatalogFetcher, CatalogManifest, FileCatalogFetcher, InstallOutcome,
+    InstalledPlugin, CATALOG_FILE, CATALOG_FORMAT_VERSION, CATALOG_SIGNATURE_FILE, CATALOG_URL_ENV,
+    INSTALLED_FILE, PLUGIN_DIR_ENV,
+};
 pub use error::{
     bridge_error_to_rhai_string, PluginBridgeError, PluginError, Suspension, SuspensionReason,
     DENIED_ERROR_TAG, SUSPENDED_TAG,
