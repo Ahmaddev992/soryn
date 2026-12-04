@@ -5800,6 +5800,7 @@ dependencies = [
  "soryn-core",
  "soryn-ipc",
  "soryn-lab",
+ "soryn-scene-preset",
  "thiserror 1.0.69",
  "tokio",
  "tokio-stream",
@@ -5811,10 +5812,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "soryn-scene-preset"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "toml",
+]
+
+[[package]]
 name = "soryn-ui"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "hex",
  "iced",
  "native-dialog",
  "png 0.18.1",
@@ -5828,6 +5840,7 @@ dependencies = [
  "soryn-lab",
  "soryn-native",
  "soryn-plugins",
+ "soryn-scene-preset",
  "thiserror 1.0.69",
  "tokio",
  "toml",

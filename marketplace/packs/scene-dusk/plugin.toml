@@ -1,0 +1,6 @@
+name = "scene-dusk"
+version = "0.1.0"
+description = "A calm dusk look for the wgpu scene — one validated preset, applied through the scene.preset.apply capability"
+
+[capabilities]
+scene_presets = ["dusk.preset.toml"]

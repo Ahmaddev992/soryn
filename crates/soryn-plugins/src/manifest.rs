@@ -52,6 +52,13 @@ pub struct PluginCapabilities {
     /// Whether the plugin may schedule timers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub timers: bool,
+    /// Scene preset data files the pack ships (the `<name>.preset.toml`
+    /// convention, validated by the shared preset loader). Declaring the
+    /// field is what requests the `scene.preset` scope; without it a
+    /// pack's preset files are dead weight — the review pipeline flags
+    /// them and the runtime never applies them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scene_presets: Vec<String>,
 }
 
 impl PluginCapabilities {
@@ -66,6 +73,9 @@ impl PluginCapabilities {
         }
         if self.timers {
             scopes.push(Scope::new("plugin.timers"));
+        }
+        if !self.scene_presets.is_empty() {
+            scopes.push(Scope::new("scene.preset"));
         }
         scopes
     }
@@ -222,6 +232,20 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), PluginError> {
             ));
         }
     }
+    for preset in &manifest.capabilities.scene_presets {
+        if preset.trim().is_empty() {
+            return Err(PluginError::Manifest(
+                "scene-preset capability entries must not be empty".into(),
+            ));
+        }
+        if !soryn_scene_preset::is_preset_path(preset.trim()) {
+            return Err(PluginError::Manifest(format!(
+                "scene-preset entry '{preset}' does not follow the pack data-file convention \
+                 (expected '<name>.{ext}')",
+                ext = soryn_scene_preset::PRESET_FILE_EXTENSION
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -337,5 +361,61 @@ mod tests {
         store.approve(pending[0].id).unwrap();
         assert!(store.is_granted(&principal, &Scope::new("plugin.fs.read")));
         assert!(!store.is_granted(&principal, &Scope::new("plugin.timers")));
+    }
+
+    #[test]
+    fn scene_presets_declare_the_preset_scope() {
+        let manifest = parse_manifest(
+            r#"
+            name = "scene-pack"
+            version = "0.1.0"
+            description = "Ships one scene preset"
+
+            [capabilities]
+            scene_presets = ["dusk.preset.toml"]
+        "#,
+        )
+        .expect("valid manifest");
+        assert_eq!(
+            manifest.capabilities.scene_presets,
+            vec!["dusk.preset.toml"]
+        );
+        let scopes = manifest.capabilities.requested_scopes();
+        assert_eq!(scopes, vec![Scope::new("scene.preset")]);
+    }
+
+    #[test]
+    fn scene_preset_entries_must_follow_the_data_file_convention() {
+        for bad in [
+            "dusk.toml",
+            "dusk.preset.json",
+            "presets/dusk.preset.toml.lua",
+            "",
+        ] {
+            let err = parse_manifest(&format!(
+                r#"
+                name = "scene-pack"
+                version = "0.1.0"
+                description = "Bad preset declaration"
+
+                [capabilities]
+                scene_presets = ["{bad}"]
+            "#
+            ))
+            .expect_err(bad);
+            assert_eq!(err.kind(), "manifest", "{bad}: {err}");
+        }
+        // The convention itself still validates.
+        assert!(parse_manifest(
+            r#"
+            name = "scene-pack"
+            version = "0.1.0"
+            description = "Good preset declaration"
+
+            [capabilities]
+            scene_presets = ["presets/dusk.preset.toml"]
+        "#,
+        )
+        .is_ok());
     }
 }
