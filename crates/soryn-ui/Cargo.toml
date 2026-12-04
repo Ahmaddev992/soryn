@@ -44,6 +44,9 @@ native-dialog = "0.7"
 # D4.1 QA: the golden-render evidence test writes before/after PNGs at
 # equal viewport when SORYN_QA_EVIDENCE_DIR is set.
 png = "0.18"
+# Stage-5 acceptance: the dev publisher key is loaded from its hex
+# fixture to build the trust store.
+hex = "0.4"
 
 [[bin]]
 name = "soryn-ui"

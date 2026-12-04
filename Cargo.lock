@@ -5826,6 +5826,7 @@ name = "soryn-ui"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "hex",
  "iced",
  "native-dialog",
  "png 0.18.1",
