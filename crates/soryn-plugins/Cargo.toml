@@ -7,6 +7,10 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+# D7.2: publisher signature verification over package bytes — the same
+# Ed25519 stack and hex conventions the D6.3 license validation uses.
+ed25519-dalek = "2"
+hex = "0.4"
 rhai = { version = "1.27", default-features = false, features = ["std", "no_module", "serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -5789,6 +5789,8 @@ dependencies = [
 name = "soryn-plugins"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
+ "hex",
  "prost",
  "rhai",
  "serde",

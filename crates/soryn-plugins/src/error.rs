@@ -178,6 +178,21 @@ pub enum PluginError {
     /// verification layers on top of this.
     #[error("plugin package malformed: {0}")]
     Package(String),
+    /// A package's signature sidecar failed to parse or carry well-formed
+    /// key/signature material: bad JSON, bad hex, a wrong-length key.
+    /// Distinct from [`PluginError::SignatureBad`] — this is corruption
+    /// of the sidecar itself, not a failed verification.
+    #[error("plugin package signature malformed: {0}")]
+    SignatureMalformed(String),
+    /// The signature does not verify over the package bytes — tampered
+    /// or forged. Typed before any plugin code runs (D7.2).
+    #[error("plugin package signature does not verify")]
+    SignatureBad,
+    /// The signature verifies but the signing key is not in the
+    /// publisher trust store. The package may still run — helper
+    /// process only (D7.2's routing rule).
+    #[error("plugin package publisher is not trusted")]
+    PublisherUntrusted,
     /// The package was written by a different format version. Distinct
     /// from [`PluginError::Package`] so the UI can say "upgrade SORYN"
     /// instead of "the file is broken".
@@ -196,6 +211,9 @@ impl PluginError {
             PluginError::Suspended(_) => "suspended",
             PluginError::Helper(_) => "helper",
             PluginError::Package(_) => "package",
+            PluginError::SignatureMalformed(_) => "signature_malformed",
+            PluginError::SignatureBad => "signature_bad",
+            PluginError::PublisherUntrusted => "publisher_untrusted",
             PluginError::PackageVersion { .. } => "package_version",
         }
     }
