@@ -108,7 +108,10 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
         .collect();
 
     let search = backend
-        .search("invoice".to_string())
+        .search(crate::backend::SearchRequest {
+            query: "invoice".to_string(),
+            ..Default::default()
+        })
         .await
         .map_err(|error| error.to_string())?;
 
