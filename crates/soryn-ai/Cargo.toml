@@ -8,6 +8,9 @@ authors.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+# D1.1: the planner's degrade path logs its reason (warn/info) — the
+# same structured-logging contract the shell and core follow.
+tracing.workspace = true
 # The real `search.query` capability registers through soryn-core's
 # registry (owning-crate registration, stage-1 spec).
 soryn-core = { path = "../soryn-core" }
@@ -49,6 +52,10 @@ embeddings = ["dep:ort", "dep:tokenizers"]
 download = ["dep:reqwest"]
 # Candle chat generation (candle-core + candle-transformers)
 chat = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
+# Local-LLM planner (D1.1): the planner reuses the chat backend's Candle
+# stack, so the feature implies `chat`. CI's planner test job enables
+# this flag; the shell build gets the planner with `chat` for free.
+planner = ["chat"]
 # GPU passthrough for chat: builds Candle's CUDA backend (requires the
 # CUDA toolchain at build time; the device fallback chain then serves
 # chat from GPU and degrades to CPU without one).

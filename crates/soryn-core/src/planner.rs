@@ -1,5 +1,6 @@
-//! Planning: the LLM-agnostic planner contract and the deterministic
-//! fallback that ships in stage 0 until the local chat model takes over.
+//! Planning: the LLM-agnostic planner contract, catalog validation, and
+//! the deterministic fallback that the local-LLM planner (soryn-ai, D1.1)
+//! degrades to on model failure.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,11 +47,31 @@ pub struct Plan {
     pub steps: Vec<PlanStep>,
 }
 
-/// The planning contract. Implementations: the deterministic fallback now,
-/// the local LLM planner once stage 0's model choice is measured.
+/// The planning contract. Implementations: the deterministic fallback
+/// and the local-LLM planner (soryn-ai, `chat` feature), which composes
+/// multi-step plans and degrades to the fallback on model failure.
 pub trait Planner: Send + Sync {
     /// Turn an intent plus the capability catalog into an executable plan.
     fn plan(&self, intent: &Intent, catalog: &[CapabilityMetadata]) -> CoreResult<Plan>;
+}
+
+/// Validate a plan against the capability catalog: every step must name
+/// a registered capability. D1.1's contract — the executor would fail
+/// the run at invoke time otherwise; validation surfaces the same truth
+/// before any capability runs, with a typed error naming the step.
+///
+/// Pure, shared by the fallback and the LLM planner: neither may emit a
+/// plan the catalog cannot resolve.
+pub fn validate_plan(plan: &Plan, catalog: &[CapabilityMetadata]) -> CoreResult<()> {
+    for (index, step) in plan.steps.iter().enumerate() {
+        if !catalog.iter().any(|c| c.name == step.capability) {
+            return Err(CoreError::InvalidPlan(format!(
+                "plan step {index} names unregistered capability `{}`",
+                step.capability
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Stage-0 planner: deterministic keyword match. An intent that names a
@@ -129,5 +150,37 @@ mod tests {
             FallbackPlanner.plan(&intent, &[card("scan")]).unwrap_err(),
             CoreError::UnknownIntent
         );
+    }
+
+    #[test]
+    fn validation_accepts_a_registered_plan() {
+        let plan = FallbackPlanner
+            .plan(&Intent::new("run scan"), &[card("scan")])
+            .unwrap();
+        assert!(validate_plan(&plan, &[card("scan")]).is_ok());
+    }
+
+    #[test]
+    fn validation_rejects_an_unregistered_capability_by_step_index() {
+        let plan = Plan {
+            steps: vec![
+                PlanStep {
+                    capability: "scan".to_owned(),
+                    input: Value::Null,
+                },
+                PlanStep {
+                    capability: "ghost.capability".to_owned(),
+                    input: Value::Null,
+                },
+            ],
+        };
+        let err = validate_plan(&plan, &[card("scan")]).unwrap_err();
+        match err {
+            CoreError::InvalidPlan(message) => {
+                assert!(message.contains("step 1"), "{message}");
+                assert!(message.contains("ghost.capability"), "{message}");
+            }
+            other => panic!("expected InvalidPlan, got {other:?}"),
+        }
     }
 }

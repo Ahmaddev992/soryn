@@ -651,6 +651,11 @@ pub const CHAT_CAPABILITY: &str = "chat.respond";
 /// Qwen2/Llama-class directory).
 pub const CHAT_MODEL_DIR_ENV: &str = "SORYN_CHAT_MODEL_DIR";
 
+/// Model-directory env var for the local-LLM planner (D1.1) — the
+/// override for the config file's `models.planner`. Falls back to the
+/// chat model directory when absent (one model stack serves both).
+pub const PLANNER_MODEL_DIR_ENV: &str = "SORYN_PLANNER_MODEL_DIR";
+
 /// Shared chat backend for capability assembly.
 pub type SharedChatBackend = Arc<dyn ChatBackend>;
 

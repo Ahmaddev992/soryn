@@ -43,6 +43,12 @@ tokio.workspace = true
 # no embedded webview, no custom dialog code.
 native-dialog = "0.7"
 
+[features]
+# D1.1: pull the local-LLM planner into the shell build (implies
+# soryn-ai/chat — one Candle model stack serves chat and planning).
+# Without it the shell planner is the deterministic fallback.
+planner = ["soryn-ai/planner"]
+
 [dev-dependencies]
 # D4.1 QA: the golden-render evidence test writes before/after PNGs at
 # equal viewport when SORYN_QA_EVIDENCE_DIR is set.

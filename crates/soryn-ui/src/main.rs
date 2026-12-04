@@ -42,7 +42,12 @@ fn gui_main() -> iced::Result {
     }
     let backend = CoreBackend::new(
         core_bridge::stage1_registry(search_service),
-        Arc::new(soryn_core::FallbackPlanner),
+        // D1.1: planner selection follows the assembly contract — the
+        // local-LLM planner when built and configured, the fallback
+        // otherwise (both catalog-validated). The default config path
+        // is the same read assemble_shell performs; an unparsable
+        // soryn.toml is a startup failure naming the path.
+        core_bridge::shell_planner_from_config(),
         Principal::new("soryn.shell"),
     );
     backend.grant_shell_scope();

@@ -607,8 +607,11 @@ pub fn looks_like_model_dir(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+// `pub(crate)` so sibling test trees (the planner's degrade suite,
+// D1.1) can reuse the tiny-model builder below — test-only, never
+// compiled outside `cfg(test)`.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use candle_core::DType;
     use std::collections::HashMap;
@@ -653,7 +656,7 @@ mod tests {
     /// A tiny Qwen2 model built in-process (zero weights → deterministic
     /// argmax of id 0) so the token loop, decoding, and streaming run on
     /// real Candle code in CI — no GPU, no downloads.
-    fn tiny_qwen2_dir(tag: &str) -> PathBuf {
+    pub(crate) fn tiny_qwen2_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("soryn-ai-chat-tiny-{tag}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");

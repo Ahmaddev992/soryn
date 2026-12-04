@@ -39,6 +39,11 @@ pub mod hybrid;
 /// Pure pre/post-processing math — always compiled; its synthetic tests
 /// are the default-CI proof the pipelines are wired correctly.
 pub mod pipeline;
+/// Feature-gated local-LLM planner (D1.1): reuses the chat backend's
+/// Candle stack, so it compiles behind the `chat` feature (which the
+/// `planner` feature implies) — never a separate runtime.
+#[cfg(feature = "chat")]
+mod planner;
 /// Feature-gated backends ( Whisper `transcribe`, CLIP/OCR `vision`);
 /// compile to nothing without their features, exactly like `chat`.
 pub mod transcribe;
@@ -75,6 +80,8 @@ pub use hybrid::{Fusion, HybridOutcome, HybridSearch, ScoredHit, Scorer};
 pub use chat::{CandleChatBackend, CandleChatConfig};
 #[cfg(feature = "embeddings")]
 pub use encoder::OnnxEmbeddingBackend;
+#[cfg(feature = "chat")]
+pub use planner::{CandlePlanner, CandlePlannerConfig, ModelPlan, ModelStep};
 #[cfg(feature = "transcribe")]
 pub use transcribe::WhisperBackend;
 #[cfg(feature = "vision")]

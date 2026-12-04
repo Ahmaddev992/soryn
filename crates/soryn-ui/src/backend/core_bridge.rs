@@ -818,6 +818,10 @@ fn plugin_error(err: soryn_plugins::PluginError) -> BackendError {
 pub struct ShellAssembly {
     pub registry: Arc<soryn_core::CapabilityRegistry>,
     pub scene: Arc<ScenePresetState>,
+    /// The shell's planner (D1.1): the local-LLM planner when the build
+    /// and configuration allow, the deterministic fallback otherwise.
+    /// Callers hand it to `CoreBackend::new` beside the registry.
+    pub planner: Arc<dyn soryn_core::Planner>,
 }
 
 /// Stage-1 registry: the owning crates' capabilities assembled for the
@@ -829,6 +833,35 @@ pub fn stage1_registry(
     search_service: Arc<soryn_ai::SearchService>,
 ) -> Arc<soryn_core::CapabilityRegistry> {
     assemble_shell(search_service, AuroraScene::default_scene()).registry
+}
+
+/// The shell's planner (D1.1): the local-LLM planner when the build has
+/// the Candle stack and a planner/chat model directory is configured
+/// (`models.planner` / `models.chat` in soryn.toml, or their env
+/// overrides — one model stack serves both roles); the deterministic
+/// fallback otherwise (zero-config default, never an error). Both paths
+/// validate every step against the catalog before anything executes.
+fn shell_planner_from_dirs(dirs: &soryn_ai::ModelDirs) -> Arc<dyn soryn_core::Planner> {
+    // Forward to soryn-ai's selection: its `planner` feature (implied
+    // by `chat`) compiles the LLM path; without it this collapses to
+    // the fallback — cfg on the UI crate's own feature name, which is
+    // the one rustc knows here.
+    #[cfg(feature = "planner")]
+    if let Some(planner) = soryn_ai::CandlePlanner::from_dirs(dirs) {
+        return planner;
+    }
+    let _ = dirs;
+    Arc::new(soryn_core::FallbackPlanner)
+}
+
+/// Planner selection off the process config path — the entry points
+/// that build the backend beside (not inside) `assemble_shell` use
+/// this so every construction site resolves one contract the same way.
+pub fn shell_planner_from_config() -> Arc<dyn soryn_core::Planner> {
+    // An unparsable soryn.toml is a startup failure naming the path —
+    // the same contract `assemble_shell` enforces for the capabilities.
+    let dirs = soryn_ai::ModelDirs::load().expect("soryn.toml [models] section must parse");
+    shell_planner_from_dirs(&dirs)
 }
 
 /// Assemble the shell over a specific scene model — the headless session
@@ -959,6 +992,7 @@ pub fn assemble_shell(
     ShellAssembly {
         registry,
         scene: scene_state,
+        planner: shell_planner_from_dirs(&model_dirs),
     }
 }
 
