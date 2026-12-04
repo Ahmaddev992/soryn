@@ -11,6 +11,7 @@ use tracing::instrument;
 use crate::capability::{CapabilityMetadata, RegisteredCapability};
 use crate::entitlement::Entitlements;
 use crate::permission::{PermissionStore, Principal, Scope};
+use crate::policy::EnforcedPolicy;
 use crate::{CoreError, CoreResult};
 
 /// Registry of what SORYN can do: core built-ins now, native kernels and
@@ -24,6 +25,11 @@ pub struct CapabilityRegistry {
     /// scope check on every invoke. Swapped as a whole (license
     /// evaluation happens once at assembly), never mutated in place.
     entitlements: Arc<std::sync::RwLock<Entitlements>>,
+    /// The admin policy (D8.2), machine-level authority over what may
+    /// invoke what. Checked first — a deny rule binds even when scopes
+    /// and tier would both allow the call. Swapped as a whole (policy
+    /// evaluation happens once at assembly), never mutated in place.
+    policy: Arc<std::sync::RwLock<Option<EnforcedPolicy>>>,
 }
 
 impl CapabilityRegistry {
@@ -70,10 +76,26 @@ impl CapabilityRegistry {
             .clone()
     }
 
-    /// Invoke a capability on behalf of a principal: permission check first,
-    /// typed `PermissionDenied` when a required scope is missing, handler
-    /// failure as typed `CapabilityFailed` — a capability's error message
-    /// never becomes an untyped crash.
+    /// The policy handle (D8.2), for assembly to install the evaluated
+    /// admin policy into. Read side is `current_policy`.
+    pub fn policy(&self) -> Arc<std::sync::RwLock<Option<EnforcedPolicy>>> {
+        Arc::clone(&self.policy)
+    }
+
+    /// The enforced policy as of this call — `None` is the unmanaged
+    /// state, where invocation is governed by the permission model alone.
+    pub fn current_policy(&self) -> Option<EnforcedPolicy> {
+        self.policy.read().expect("policy mutex poisoned").clone()
+    }
+
+    /// Invoke a capability on behalf of a principal: the admin policy's
+    /// deny rules first (D8.2 — machine-level authority, checked even
+    /// when scopes and tier would allow), then the permission check,
+    /// typed `PermissionDenied` when a required scope is missing, typed
+    /// `TierDenied` when the install's entitlement does not satisfy the
+    /// capability's tier requirement, handler failure as typed
+    /// `CapabilityFailed` — a capability's error message never becomes
+    /// an untyped crash.
     #[instrument(name = "registry.invoke", skip(self, input))]
     pub async fn invoke(
         &self,
@@ -105,6 +127,20 @@ impl CapabilityRegistry {
                 .filter(|tier| !self.current_entitlements().satisfies(Some(*tier)));
             (capability.clone(), missing, tier_unmet)
         };
+
+        // Policy first (D8.2): a signed deny rule binds regardless of
+        // what the local permission store or tier entitlement allows —
+        // it is the machine's administrator speaking, not the user.
+        if let Some(enforced) = self.current_policy() {
+            if let Some(rule) = enforced.denies(name, principal) {
+                let rule = rule.describe();
+                return Err(CoreError::PolicyDenied {
+                    capability: name.to_string(),
+                    policy_id: enforced.policy_id.clone(),
+                    rule,
+                });
+            }
+        }
 
         if let Some(scope) = missing {
             return Err(CoreError::PermissionDenied {
@@ -146,6 +182,17 @@ pub fn grant_scope(registry: &CapabilityRegistry, principal: Principal, scope: S
 pub fn install_entitlements(registry: &CapabilityRegistry, entitlements: Entitlements) {
     let handle = registry.entitlements();
     *handle.write().expect("entitlement mutex poisoned") = entitlements;
+}
+
+/// Install the evaluated admin policy (D8.2) on the registry. Shell
+/// assembly evaluates the policy file once (blocking file read, off the
+/// async path) and calls this with `Some` when a signed, unexpired
+/// policy verified — with `None` otherwise (absent, forged, expired):
+/// an unenforceable policy is never enforced, only logged. The default
+/// registry carries no policy.
+pub fn install_policy(registry: &CapabilityRegistry, policy: Option<EnforcedPolicy>) {
+    let handle = registry.policy();
+    *handle.write().expect("policy mutex poisoned") = policy;
 }
 
 #[cfg(test)]
@@ -408,5 +455,168 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out, json!({"echoed": null}));
+    }
+
+    // --- Admin policy (D8.2) ---
+
+    /// An enforced policy built through the payload constructor, the same
+    /// path assembly takes after signature verification.
+    fn deny_all(capability: &str) -> crate::policy::EnforcedPolicy {
+        crate::policy::EnforcedPolicy::from_payload(crate::policy::PolicyPayload {
+            policy_id: "policy-test-1".to_string(),
+            issued_at: 1_700_000_000,
+            expires_at: None,
+            rules: vec![crate::policy::PolicyRule {
+                capability: capability.to_string(),
+                principal: None,
+            }],
+        })
+    }
+
+    fn deny_principal(
+        capability: &str,
+        principal: &str,
+        policy_id: &str,
+    ) -> crate::policy::EnforcedPolicy {
+        crate::policy::EnforcedPolicy::from_payload(crate::policy::PolicyPayload {
+            policy_id: policy_id.to_string(),
+            issued_at: 1_700_000_000,
+            expires_at: None,
+            rules: vec![crate::policy::PolicyRule {
+                capability: capability.to_string(),
+                principal: Some(principal.to_string()),
+            }],
+        })
+    }
+
+    /// The D8.2 core criterion: a policy deny rule binds at invoke even
+    /// when the scope is granted and the tier is satisfied — and the
+    /// unmanaged state (no policy) invokes exactly as before.
+    #[tokio::test]
+    async fn policy_denies_even_when_scope_and_tier_allow() {
+        let registry = CapabilityRegistry::new();
+        registry.register(echo_capability()).await.unwrap();
+        let user = Principal::new("user");
+        grant_scope(&registry, user.clone(), Scope::new("test.echo"));
+        install_entitlements(
+            &registry,
+            Entitlements::from_license_state(&crate::license::LicenseState::Pro {
+                license_id: "lic-test".into(),
+                expires_at: None,
+            }),
+        );
+
+        // Unmanaged first: the round trip works.
+        registry
+            .invoke("test.echo", &user, json!(null))
+            .await
+            .unwrap();
+
+        // Install the policy: the same call, same grant, same tier — denied.
+        install_policy(&registry, Some(deny_all("test.echo")));
+        let err = registry
+            .invoke("test.echo", &user, json!(null))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            CoreError::PolicyDenied {
+                capability: "test.echo".into(),
+                policy_id: "policy-test-1".into(),
+                rule: "'test.echo' for any principal".into(),
+            }
+        );
+    }
+
+    /// The denial names the policy that denied it, and a rule scoped to
+    /// another principal does not deny this one.
+    #[tokio::test]
+    async fn policy_denial_is_scoped_to_its_principal() {
+        let registry = CapabilityRegistry::new();
+        registry.register(echo_capability()).await.unwrap();
+        let (user, ci) = (Principal::new("user"), Principal::new("ci-runner"));
+        grant_scope(&registry, user.clone(), Scope::new("test.echo"));
+
+        install_policy(
+            &registry,
+            Some(deny_principal("test.echo", "ci-runner", "policy-test-2")),
+        );
+
+        let err = registry
+            .invoke("test.echo", &ci, json!(null))
+            .await
+            .unwrap_err();
+        match err {
+            CoreError::PolicyDenied { policy_id, .. } => {
+                assert_eq!(policy_id, "policy-test-2");
+            }
+            other => panic!("expected PolicyDenied, got {other:?}"),
+        }
+
+        // A principal the rule does not name invokes normally.
+        registry
+            .invoke("test.echo", &user, json!(null))
+            .await
+            .unwrap();
+    }
+
+    /// A prefix rule binds the whole capability family it names.
+    #[tokio::test]
+    async fn policy_prefix_rule_denies_the_family() {
+        let registry = CapabilityRegistry::new();
+        let metadata = CapabilityMetadata::new("fs.watch", "0.1.0", "Watches folders")
+            .requiring(Scope::new("fs.watch"));
+        registry
+            .register(RegisteredCapability::new(metadata, |_input: Value| async {
+                Ok(json!({}))
+            }))
+            .await
+            .unwrap();
+        let user = Principal::new("user");
+        grant_scope(&registry, user.clone(), Scope::new("fs.watch"));
+
+        install_policy(
+            &registry,
+            Some(crate::policy::EnforcedPolicy::from_payload(
+                crate::policy::PolicyPayload {
+                    policy_id: "policy-test-3".to_string(),
+                    issued_at: 1_700_000_000,
+                    expires_at: None,
+                    rules: vec![crate::policy::PolicyRule {
+                        capability: "fs.*".to_string(),
+                        principal: None,
+                    }],
+                },
+            )),
+        );
+
+        let err = registry
+            .invoke("fs.watch", &user, json!(null))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::PolicyDenied { .. }));
+    }
+
+    /// Uninstalling the policy (assembly re-evaluation: a signed file
+    /// replaced or removed) restores the unmanaged behavior — policy
+    /// state is swappable, never a one-way gate.
+    #[tokio::test]
+    async fn policy_uninstall_restores_unmanaged_invoke() {
+        let registry = CapabilityRegistry::new();
+        registry.register(echo_capability()).await.unwrap();
+        let user = Principal::new("user");
+        grant_scope(&registry, user.clone(), Scope::new("test.echo"));
+
+        install_policy(&registry, Some(deny_all("test.echo")));
+        assert!(registry
+            .invoke("test.echo", &user, json!(null))
+            .await
+            .is_err());
+
+        install_policy(&registry, None);
+        registry
+            .invoke("test.echo", &user, json!(null))
+            .await
+            .unwrap();
     }
 }

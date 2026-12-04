@@ -49,4 +49,15 @@ pub enum CoreError {
         required: crate::settings::Tier,
         current: crate::settings::Tier,
     },
+
+    /// A signed admin policy (D8.2) denies this invocation: the
+    /// capability did not run, regardless of what scopes and tier would
+    /// have allowed. `rule` names the matched deny rule — policy denial
+    /// is machine-level authority, checked first at `invoke`.
+    #[error("policy '{policy_id}' denies capability '{capability}': rule {rule}")]
+    PolicyDenied {
+        capability: String,
+        policy_id: String,
+        rule: String,
+    },
 }

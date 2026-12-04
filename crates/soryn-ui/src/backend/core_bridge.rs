@@ -479,6 +479,23 @@ pub fn stage1_registry(
         .expect("SORYN_LICENSE_PUBKEY must parse as hex Ed25519 when set");
     soryn_core::install_entitlements(&registry, entitlements);
 
+    // D8.2: the admin policy's source — evaluate the machine-local
+    // policy file once at assembly (blocking file read, off the async
+    // path) and install the result on the registry. Signed and unexpired
+    // → enforced at invoke, ahead of the scope and tier checks; absent,
+    // forged, or expired → nothing enforced, reason logged. Policy is
+    // never an error path: an unenforceable policy must not take the
+    // machine down (the no-lockout rule), and the permission model
+    // alone governs the unmanaged state.
+    let policy_state = soryn_core::policy::evaluate_policy_from_env();
+    let enforced_policy = match policy_state {
+        soryn_core::policy::PolicyState::Active(enforced) => Some(enforced),
+        // The unmanaged state: the permission model alone governs this
+        // machine. The unusable-policy cases already warned in soryn-core.
+        soryn_core::policy::PolicyState::Inactive { .. } => None,
+    };
+    soryn_core::install_policy(&registry, enforced_policy);
+
     // Chat (D5.2): the real Candle generation backend when the `chat`
     // feature is compiled and a chat model directory is configured
     // (`models.chat` in soryn.toml, or its env override — see the D5.4
