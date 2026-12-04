@@ -172,6 +172,17 @@ pub enum PluginError {
     /// helper and the caller may retry, never silently.
     #[error("plugin helper process failed: {0}")]
     Helper(String),
+    /// A plugin package is structurally unusable: bad magic, truncated
+    /// framing, a manifest-less archive, a digest mismatch, an escaping
+    /// entry path. The reason is in the message; D7.2's signature
+    /// verification layers on top of this.
+    #[error("plugin package malformed: {0}")]
+    Package(String),
+    /// The package was written by a different format version. Distinct
+    /// from [`PluginError::Package`] so the UI can say "upgrade SORYN"
+    /// instead of "the file is broken".
+    #[error("plugin package format version {found} is not supported: this build reads version {supported}")]
+    PackageVersion { found: u32, supported: u32 },
 }
 
 impl PluginError {
@@ -184,6 +195,8 @@ impl PluginError {
             PluginError::Script(_) => "script",
             PluginError::Suspended(_) => "suspended",
             PluginError::Helper(_) => "helper",
+            PluginError::Package(_) => "package",
+            PluginError::PackageVersion { .. } => "package_version",
         }
     }
 

@@ -40,6 +40,7 @@ mod helper_client;
 mod hostapi;
 mod hotreload;
 mod manifest;
+mod package;
 mod registry;
 mod runtime;
 mod sandbox;
@@ -60,6 +61,10 @@ pub use hotreload::{
 pub use manifest::{
     load_manifest, parse_manifest, path_is_under_grant, request_manifest_grants, validate_manifest,
     PluginCapabilities, PluginManifest, Quota, MANIFEST_FILE,
+};
+pub use package::{
+    pack_plugin, pack_verified, parse_package, unpack_plugin, PackageMetadata, PluginPackage,
+    PACKAGE_EXTENSION, PACKAGE_FORMAT_VERSION, PACKAGE_MAGIC,
 };
 pub use registry::register_plugin_capability;
 pub use runtime::{InvocationLog, InvocationRecord, PluginBridge, PluginRuntime};
