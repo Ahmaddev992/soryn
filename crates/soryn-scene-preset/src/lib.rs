@@ -25,10 +25,7 @@ pub use style::{SceneStyle, PARTICLE_CAPACITY};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preset::{
-        HIGH_CONTRAST_PRESET_TOML, REDUCED_MOTION_PRESET_TOML,
-        CALM_PRESET_TOML,
-    };
+    use crate::preset::{CALM_PRESET_TOML, HIGH_CONTRAST_PRESET_TOML, REDUCED_MOTION_PRESET_TOML};
     use serde_json::json;
 
     fn json_preset(value: serde_json::Value) -> ScenePreset {
@@ -220,7 +217,10 @@ mod tests {
         // identical to the default would be a silent no-op button.
         let default = ScenePreset::aurora_default();
         for (name, builtin) in [
-            ("calm", ScenePreset::from_toml_str(CALM_PRESET_TOML).unwrap()),
+            (
+                "calm",
+                ScenePreset::from_toml_str(CALM_PRESET_TOML).unwrap(),
+            ),
             (
                 "high-contrast",
                 ScenePreset::from_toml_str(HIGH_CONTRAST_PRESET_TOML).unwrap(),
