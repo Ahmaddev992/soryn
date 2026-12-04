@@ -23,6 +23,7 @@ use crate::view::palette::{
 };
 use crate::view::plan_strip::{PlanStrip, StripStatus};
 use crate::view::search::{SearchState, SearchStatus};
+use crate::view::theme::{self as theme_vm, THEME_NAMES};
 use crate::view::tier::TierPanel;
 use crate::view::usage::{now_ms, UsageLog};
 use serde_json::{json, Value};
@@ -59,6 +60,19 @@ pub struct ShellState {
     /// invocation the shell drives, feeding the palette's quick
     /// actions. Session-local — no persistence, no network.
     usage: UsageLog,
+    /// The active scene theme (stage 8, D8.1/D8.2): the built-in preset
+    /// name the user last applied — set by a theme press or a boot
+    /// restore, never derived from the scene's internal style fields, so
+    /// the status line cannot drift from the user's actual choice.
+    /// `false` in the tuple marks a live switch; the boot restore marks
+    /// itself with `restored`.
+    active_theme: String,
+    /// How the active theme arrived: a live switch (false) or the boot
+    /// restore (true) — the status line distinguishes the two honestly.
+    theme_restored: bool,
+    /// The last failed theme apply, if any — the status line keeps the
+    /// typed error visible until the next successful apply.
+    theme_error: Option<String>,
 }
 
 impl ShellState {
@@ -79,17 +93,24 @@ impl ShellState {
             plugins: None,
             plugin_panel_open: false,
             usage: UsageLog::new(),
+            // Stage 8: the shell starts on the default look; the boot
+            // task's restore replaces this when a theme is persisted.
+            active_theme: theme_vm::DEFAULT_THEME.to_string(),
+            theme_restored: false,
+            theme_error: None,
         }
     }
 
     pub fn boot_task(&self) -> Task<Message> {
         // Catalog feeds the tier panel's included-lists; the palette
         // snapshot (D6.1) feeds the palette with typed permission
-        // states; tier state feeds the badge and panel. Independent
-        // loads.
+        // states; tier state feeds the badge and panel; the theme
+        // restore (stage 8) re-applies the persisted scene look.
+        // Independent loads.
         let catalog_backend = Arc::clone(&self.backend);
         let tier_backend = Arc::clone(&self.backend);
         let palette_backend = Arc::clone(&self.backend);
+        let theme_backend = Arc::clone(&self.backend);
         let catalog = Task::perform(catalog_backend.catalog(), |result| match result {
             Ok(catalog) => Message::CatalogLoaded(catalog),
             Err(error) => Message::CatalogFailed(error.to_string()),
@@ -99,7 +120,8 @@ impl ShellState {
             Ok(entries) => Message::PaletteStateLoaded(entries),
             Err(error) => Message::CatalogFailed(error.to_string()),
         });
-        Task::batch([catalog, tier, palette])
+        let theme = Task::perform(theme_backend.restore_theme(), Message::ThemeRestored);
+        Task::batch([catalog, tier, palette, theme])
     }
 }
 
@@ -177,6 +199,13 @@ pub enum Message {
         name: String,
         result: Result<PluginInstallOutcome, BackendError>,
     },
+    /// Stage 8 (D8.1): a theme button press — the apply goes through
+    /// the registry capability and the choice persists.
+    ThemePressed(String),
+    /// Stage 8 (D8.1): the theme apply's outcome landed.
+    ThemeApplied(Result<String, BackendError>),
+    /// Stage 8 (D8.1): the boot restore of the persisted theme landed.
+    ThemeRestored(Result<Option<String>, BackendError>),
 }
 
 /// Which stage-2 lab summary the quick action renders (D6.2).
@@ -578,6 +607,43 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        // Stage 8 (D8.1): a theme press routes through the backend's
+        // permission bridge — the registry gate (policy, scope, tier)
+        // decides, then the choice persists. The press clears any prior
+        // apply failure; the outcome message records the result.
+        Message::ThemePressed(name) => {
+            state.theme_error = None;
+            let backend = Arc::clone(&state.backend);
+            Task::perform(backend.apply_theme(name), Message::ThemeApplied)
+        }
+        Message::ThemeApplied(result) => match result {
+            Ok(theme) => {
+                state.active_theme = theme;
+                state.theme_restored = false;
+                state.theme_error = None;
+                Task::none()
+            }
+            Err(error) => {
+                // A denied or failed apply keeps the previous look and
+                // renders the typed error in the status line — never a
+                // silent failure, never an unapplied-but-claimed theme.
+                state.theme_error = Some(error.to_string());
+                Task::none()
+            }
+        },
+        Message::ThemeRestored(result) => match result {
+            // Nothing persisted or the persisted name did not apply:
+            // stay on the default look, honestly unmarked. A backend
+            // error reads the same way — a restore failure must never
+            // block startup.
+            Ok(Some(theme)) => {
+                state.active_theme = theme;
+                state.theme_restored = true;
+                state.theme_error = None;
+                Task::none()
+            }
+            Ok(None) | Err(_) => Task::none(),
+        },
     }
 }
 
@@ -717,6 +783,21 @@ fn status_bar(state: &ShellState) -> Element<'_, Message> {
     ]
     .spacing(8)
     .push(iced::widget::horizontal_space());
+    // Stage 8 (D8.2): the active scene theme, honestly labeled — the
+    // preset name plus where the look came from ("local preset"; no
+    // inference produced it). A failed apply keeps the typed error
+    // visible until the next successful one.
+    {
+        let label = match &state.theme_error {
+            Some(error) => theme_vm::failed_status_line(&state.active_theme, error),
+            None => theme_vm::status_line(&state.active_theme, state.theme_restored),
+        };
+        bar = bar.push(
+            text(label)
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        );
+    }
     // D6.4: the tier badge — a press opens the tier panel. Rendered
     // only once a backend read has landed; no tier display rather than
     // a wrong one.
@@ -979,6 +1060,27 @@ fn palette_overlay(state: &ShellState) -> Element<'_, Message> {
         .into()
     };
 
+    // Stage 8 (D8.1): the theme row — the four first-party scene presets,
+    // each pressed through the registry's permission bridge. The active
+    // theme's button is disabled (it is the live look); while any
+    // capability invocation is in flight, theme presses pause with the
+    // quick actions — one gate round at a time.
+    let mut theme_buttons = row![text("theme")
+        .size(12)
+        .style(|_| text::Style { color: Some(MUTED) })]
+    .spacing(8);
+    for name in THEME_NAMES {
+        let is_active = state.active_theme == name && state.theme_error.is_none();
+        theme_buttons = theme_buttons.push(
+            button(text(theme_vm::button_label(name)).size(12))
+                .on_press_maybe(
+                    (!in_flight && !is_active).then_some(Message::ThemePressed(name.to_string())),
+                )
+                .padding(6),
+        );
+    }
+    let theme_row: Element<'_, Message> = theme_buttons.into();
+
     let mut entries = column![].spacing(2);
     for (index, entry) in filtered.iter().enumerate() {
         let marker = if index == selected { "▸" } else { " " };
@@ -1066,6 +1168,7 @@ fn palette_overlay(state: &ShellState) -> Element<'_, Message> {
             .on_submit(Message::PaletteChoose)
             .id(text_input::Id::new(PALETTE_INPUT_ID))
             .width(Length::Fill),
+        theme_row,
         quick_row,
         scrollable(entries).height(Length::Fixed(280.0)),
     ]

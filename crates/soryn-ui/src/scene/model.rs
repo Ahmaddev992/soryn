@@ -97,6 +97,17 @@ impl AuroraScene {
         self.motion
     }
 
+    /// Stage 8 (D8.1): the shell mirrors the user's theme choice onto
+    /// the scene's motion policy (the `reduced-motion` theme sets
+    /// [`MotionPolicy::Reduced`]; any other theme restores
+    /// [`MotionPolicy::Animated`]). The OS preference is the ultimate
+    /// owner of the field — the shell sets it from the user's explicit
+    /// choice, and the freeze itself stays enforced in
+    /// [`AuroraScene::advance`], structural and below every preset.
+    pub fn set_motion(&mut self, motion: MotionPolicy) {
+        self.motion = motion;
+    }
+
     pub fn elapsed(&self) -> f64 {
         self.elapsed
     }
@@ -254,6 +265,25 @@ mod tests {
         scene.advance(1.0);
         assert_eq!(scene.params(), before, "reduced motion must be static");
         assert_eq!(scene.elapsed(), 0.0);
+    }
+
+    #[test]
+    fn reduced_motion_survives_a_preset_application() {
+        // The stage-8 pairing path: the shell applies the reduced-motion
+        // preset and flips the policy. The freeze is structural — no
+        // preset, theme switch, or policy flip can re-enable motion here.
+        let preset = crate::scene::preset::ScenePreset::from_value(
+            &serde_json::json!({ "schema_version": 1, "name": "reduced-motion" }),
+        )
+        .expect("builtin must validate");
+        let mut scene = AuroraScene::new(8, 7, MotionPolicy::Animated);
+        scene.apply_preset(&preset);
+        scene.set_motion(MotionPolicy::Reduced);
+        let before = scene.state_dump();
+        scene.advance(60.0);
+        let after = scene.state_dump();
+        assert_eq!(after.motion, MotionPolicy::Reduced);
+        assert_eq!(after, before, "no preset may re-enable animation");
     }
 
     #[test]

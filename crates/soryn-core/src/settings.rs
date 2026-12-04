@@ -69,6 +69,14 @@ pub struct Settings {
     /// browse time, not store-open time).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     catalog_url: String,
+    /// The active scene theme (stage 8, D8.1): the name of the built-in
+    /// scene preset the user selected — `aurora-default`, `calm`,
+    /// `high-contrast`, or `reduced-motion`. Empty/absent is the default
+    /// look. A name the current build does not ship is ignored at boot
+    /// (warning log, default look) — a theme that fails to resolve must
+    /// never block startup, matching the zero-config no-lockout rule.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    theme: String,
 }
 
 /// License tier state. Runtime entitlements, not compile-time features —
@@ -173,6 +181,22 @@ impl Settings {
     /// `set_checkout_url` defers to open time.
     pub fn set_catalog_url(&mut self, url: impl Into<String>) {
         self.catalog_url = url.into();
+    }
+
+    /// The active scene theme (stage 8, D8.1), if one is set. Read at
+    /// boot and by the status line; the shell resolves the name against
+    /// the built-in preset list at apply time.
+    pub fn theme(&self) -> Option<&str> {
+        let theme = self.theme.trim();
+        (!theme.is_empty()).then_some(theme)
+    }
+
+    /// Set the scene theme in memory; [`SettingsStore::save`] persists
+    /// it. Accepts anything — resolution against the built-in list
+    /// happens at apply time (an unknown name is ignored at boot, never
+    /// a startup failure).
+    pub fn set_theme(&mut self, theme: impl Into<String>) {
+        self.theme = theme.into();
     }
 
     /// Promote to Pro in memory. The license file (D6.3) is what earns
@@ -441,6 +465,49 @@ mod tests {
         save_settings_file(&path, settings).expect("save creates");
         let reloaded = load_settings_file(&path).expect("re-parse");
         assert!(!reloaded.preference("confirm_before_execute", true));
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Stage 8 (D8.1) persistence round-trip: the theme lands in the
+    /// `[settings]` section, survives a store reopen, and a save into a
+    /// file holding sibling sections and comments preserves them —
+    /// a theme switch never disturbs the model config sharing the file.
+    #[test]
+    fn theme_setting_round_trips_and_preserves_siblings() {
+        let path = tmp_path("soryn-settings-theme");
+        std::fs::write(
+            &path,
+            "# my config\n[models]\nchat = 'm/chat'\n\n[settings]\ntier = 'free'\n",
+        )
+        .expect("write config");
+        let settings = load_settings_file(&path).expect("parses");
+        assert_eq!(settings.theme(), None, "no theme set is the None state");
+
+        save_settings_file(&path, {
+            let mut s = settings;
+            s.set_theme("calm");
+            s
+        })
+        .expect("save");
+
+        let raw = std::fs::read_to_string(&path).expect("read back");
+        assert!(raw.contains("# my config"), "comment survived: {raw}");
+        assert!(raw.contains("chat = 'm/chat'"), "[models] survived: {raw}");
+        assert!(raw.contains("calm"), "theme value survived: {raw}");
+
+        let reloaded = load_settings_file(&path).expect("re-parse");
+        assert_eq!(reloaded.theme(), Some("calm"));
+
+        // Clearing the theme returns to the None state (skip-serializing
+        // keeps the file free of an empty key).
+        save_settings_file(&path, {
+            let mut s = reloaded;
+            s.set_theme("");
+            s
+        })
+        .expect("save cleared");
+        let cleared = load_settings_file(&path).expect("re-parse");
+        assert_eq!(cleared.theme(), None);
         std::fs::remove_file(&path).ok();
     }
 

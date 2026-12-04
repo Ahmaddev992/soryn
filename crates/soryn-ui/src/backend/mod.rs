@@ -253,6 +253,20 @@ pub trait ShellBackend: Send + Sync {
     /// digest, publisher signature, identity. Nothing touches the
     /// plugin directory until all pass.
     fn plugin_catalog_install(&self, name: String) -> BackendFuture<PluginInstallOutcome>;
+
+    /// Apply a built-in scene theme by name (stage 8, D8.1) and
+    /// persist the choice. The apply goes through the registry's
+    /// permission bridge — the same gate every capability takes
+    /// (policy, scope, tier) — so a denial arrives typed and nothing
+    /// persists. Returns the applied theme name.
+    fn apply_theme(&self, theme: String) -> BackendFuture<String>;
+
+    /// The boot restore (stage 8, D8.1): re-apply the persisted theme
+    /// so the look comes back without a restart-bound re-selection.
+    /// `Ok(None)` when nothing is persisted or the persisted name no
+    /// longer applies — a stale theme never blocks startup (the
+    /// zero-config no-lockout rule); the failure is logged backend-side.
+    fn restore_theme(&self) -> BackendFuture<Option<String>>;
 }
 
 /// Parse a capability's JSON output into [`SearchResponse`].

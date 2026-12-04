@@ -6,13 +6,14 @@
 //! [`ScenePresetState`], the live scene behind `scene.preset.apply`.
 
 pub use soryn_scene_preset::{
-    is_preset_path, CameraSection, CompositingSection, MaterialsSection, ParticleMaterial,
-    PresetError, ScenePreset, DEFAULT_PRESET_NAME, PRESET_FILE_EXTENSION, SCHEMA_VERSION,
+    builtin_presets, is_preset_path, CameraSection, CompositingSection, MaterialsSection,
+    ParticleMaterial, PresetError, ScenePreset, DEFAULT_PRESET_NAME, PRESET_FILE_EXTENSION,
+    SCHEMA_VERSION,
 };
 
 use std::sync::{Arc, Mutex};
 
-use super::model::{AuroraScene, SceneStateDump};
+use super::model::{AuroraScene, MotionPolicy, SceneStateDump};
 
 /// The live scene behind `scene.preset.apply`: owns the model, applies
 /// validated presets, and hands the scene handle to the frame loop so the
@@ -64,6 +65,14 @@ impl ScenePresetState {
         let mut scene = self.scene.lock().expect("scene mutex must not be poisoned");
         scene.apply_preset(preset);
         scene.state_dump()
+    }
+
+    /// Stage 8 (D8.1): mirror the user's theme choice onto the scene's
+    /// motion policy. The freeze stays structural in the model's
+    /// `advance`; this only records the choice on the shared model.
+    pub fn set_motion(&self, motion: MotionPolicy) {
+        let mut scene = self.scene.lock().expect("scene mutex must not be poisoned");
+        scene.set_motion(motion);
     }
 
     /// The current deterministic state (no change).
