@@ -1,0 +1,1 @@
+# CI smoke stub: preflight checks layout presence; the real binary comes from the release ZIP (or SORYN_APP_BINARY).

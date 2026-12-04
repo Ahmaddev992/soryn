@@ -23,7 +23,11 @@ static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct SessionSummary {
     pub catalog: Vec<String>,
     pub search_hits: usize,
-    pub chat_citations: usize,
+    /// D5.2: chat is the real Candle backend. `true` when the model
+    /// served a completion; without a configured model the capability
+    /// degrades typed and the session records the degradation instead
+    /// of aborting.
+    pub chat_ok: bool,
     pub strip: PlanStrip,
     pub scene_frames: usize,
     pub scene_frames_rendered: bool,
@@ -100,10 +104,12 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
         .await
         .map_err(|error| error.to_string())?;
 
-    let chat = backend
-        .chat("summarize my scans".to_string())
-        .await
-        .map_err(|error| error.to_string())?;
+    // D5.2: chat is the real Candle backend now. Without a configured
+    // model (the scripted session sets none) it degrades typed — the
+    // session records the failure instead of aborting, matching the
+    // degradation-is-the-design contract of every other model-backed
+    // capability.
+    let chat_ok = backend.chat("summarize my scans".to_string()).await.is_ok();
 
     // Stage-1 integration: a kernel payload produced into a real shm ring,
     // then executed through plan/execute — the plan step carries the
@@ -160,7 +166,7 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
     Ok(SessionSummary {
         catalog,
         search_hits: search.hits.len(),
-        chat_citations: chat.citations.len(),
+        chat_ok,
         strip,
         scene_frames,
         scene_frames_rendered,
@@ -203,6 +209,9 @@ async fn kernel_output(
                     soryn_core::StepOutcome::PermissionDenied { missing_scope, .. } => Some(
                         format!("permission denied: missing scope '{missing_scope}'"),
                     ),
+                    soryn_core::StepOutcome::TierDenied { required_tier, .. } => Some(format!(
+                        "tier denied: this capability requires the {required_tier} tier"
+                    )),
                     _ => None,
                 })
                 .unwrap_or_else(|| "no detail recorded".to_string());
@@ -225,8 +234,8 @@ mod tests {
         // pipelines behind their unavailable stub (no lab sidecar
         // configured — same catalog either way). Stage-3 (D1): the fs
         // event capabilities behind their unavailable stub (no fs source
-        // configured — same catalog either way). chat is still the flagged
-        // shell stub. The registry lists capabilities sorted by name.
+        // configured — same catalog either way). Since D5.2 chat is the
+        // real Candle capability (degraded typed here — no model).
         assert_eq!(
             summary.catalog,
             vec![
@@ -249,7 +258,10 @@ mod tests {
         // Both seeded invoices contain "invoice"; BM25 is lexical —
         // no stemming — so the query uses the singular form.
         assert_eq!(summary.search_hits, 2);
-        assert_eq!(summary.chat_citations, 1);
+        // D5.2: no chat model is configured in the test environment, so
+        // the real capability degrades typed and the session reports the
+        // degradation — never a canned reply.
+        assert!(!summary.chat_ok);
         assert_eq!(summary.strip.steps.len(), 1);
         assert_eq!(
             summary.strip.status,

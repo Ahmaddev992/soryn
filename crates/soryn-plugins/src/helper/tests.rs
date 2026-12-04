@@ -476,3 +476,130 @@ fn map_run_outcome_round_trips_every_error_kind() {
     assert_eq!(err.kind(), "script");
     assert!(err.to_string().contains("garbage"));
 }
+
+// --- D7.2: unsigned packages run helper-only, quotas enforced ---
+
+mod signature_routing {
+    use super::*;
+    use crate::signature::fixtures::{dev_signing_key, dev_trust_store};
+    use crate::signature::{classify_package, sign_package, PackageTrust, TrustDeficiency};
+
+    /// A minimal plugin dir — enough for `pack_plugin` to succeed.
+    fn sample_package(name: &str) -> Vec<u8> {
+        let dir = std::env::temp_dir().join(format!("soryn-helper-sig-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dirs");
+        std::fs::write(
+            dir.join(crate::manifest::MANIFEST_FILE),
+            format!(
+                "name = \"{name}\"\nversion = \"0.1.0\"\ndescription = \"helper routing test plugin\"\n"
+            ),
+        )
+        .expect("write manifest");
+        std::fs::write(dir.join("plugin.rhai"), "fn run(ctx) { 1 }").expect("write script");
+        crate::package::pack_plugin(&dir).expect("packs")
+    }
+
+    #[test]
+    fn unsigned_package_routes_helper_only() {
+        let bytes = sample_package("routing-unsigned");
+        let trust = classify_package(&bytes, None, &dev_trust_store()).expect("classifies");
+        assert_eq!(
+            trust,
+            PackageTrust::HelperOnly {
+                reason: TrustDeficiency::Unsigned
+            }
+        );
+    }
+
+    #[test]
+    fn tampered_package_routes_helper_only_and_never_in_process() {
+        let bytes = sample_package("routing-tampered");
+        let mut sig = sign_package(&bytes, &dev_signing_key());
+        sig.publisher_id = "soryn-dev".to_string();
+
+        let mut tampered = bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+
+        let trust = classify_package(&tampered, Some(&sig), &dev_trust_store())
+            .expect("classification is not an error");
+        assert_eq!(
+            trust,
+            PackageTrust::HelperOnly {
+                reason: TrustDeficiency::BadSignature
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unsigned_package_runs_through_the_helper_with_quotas_enforced() {
+        // The acceptance restated end to end: an unsigned package is
+        // classified helper-only, then actually runs through the D3
+        // helper path — and its quotas still suspend it there with
+        // structured errors. The in-process runtime is never reached.
+        let bridge = StubBridge::new(&["plugin.fs"]);
+        let (host, sandbox, server) = test_helper_host(bridge.clone()).await;
+
+        let bytes = sample_package("routing-unsigned-run");
+        let trust = classify_package(&bytes, None, &dev_trust_store()).expect("classifies");
+        assert!(matches!(trust, PackageTrust::HelperOnly { .. }));
+
+        // Run the plugin's script through the helper, the way the host
+        // would after a HelperOnly classification.
+        let mut manifest = demo_manifest();
+        manifest.quota.operations = 1_000;
+        let runaway = r#"
+            let t = [];
+            loop {
+                t.push(1);
+            }
+        "#;
+        let err = tokio::time::timeout(TEST_TIMEOUT, host.run(&manifest, runaway))
+            .await
+            .expect("run finishes inside the test timeout")
+            .expect_err("runaway script must be suspended in the helper");
+        assert_eq!(err.kind(), "suspended");
+        let suspension = err.suspension().expect("structured suspension");
+        assert_eq!(suspension.reason, SuspensionReason::OperationBudget);
+
+        // Zero side effects: the runaway never reached the bridge.
+        assert!(bridge.invocations().is_empty());
+
+        // The helper process was actually used — the sandbox spawned.
+        assert!(
+            sandbox.spawn_count() >= 1,
+            "the run went through the helper"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signed_package_classifies_in_process_and_runs_without_a_helper() {
+        // The signed twin: a verified package takes the in-process
+        // path — PluginRuntime directly, no helper spawn at all.
+        let bridge = StubBridge::new(&["plugin.fs"]);
+        let (host, sandbox, server) = test_helper_host(bridge.clone()).await;
+
+        let bytes = sample_package("routing-signed-run");
+        let mut sig = sign_package(&bytes, &dev_signing_key());
+        sig.publisher_id = "soryn-dev".to_string();
+        let trust = classify_package(&bytes, Some(&sig), &dev_trust_store()).expect("classifies");
+        assert!(matches!(trust, PackageTrust::Signed { .. }));
+
+        // In-process: the D2 runtime, exactly as the host would run it.
+        let manifest = demo_manifest();
+        let mut rt = crate::runtime::PluginRuntime::new(&manifest, bridge.clone());
+        rt.compile("2 + 2").expect("compiles");
+        let result = rt.run().expect("runs in-process");
+        assert_eq!(result, serde_json::json!(4));
+
+        // No helper was spawned for the signed path.
+        assert_eq!(sandbox.spawn_count(), 0, "signed runs stay in-process");
+
+        // The helper host was never needed; abort quietly.
+        drop(host);
+        server.abort();
+    }
+}

@@ -3,7 +3,9 @@
 //! Every state machine here is unit-testable without a display — the iced
 //! widgets in `crate::shell` are a thin projection over these types.
 
+pub mod catalog;
 pub mod chat;
 pub mod palette;
 pub mod plan_strip;
 pub mod search;
+pub mod tier;

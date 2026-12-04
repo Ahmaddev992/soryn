@@ -1,0 +1,44 @@
+{
+  "models": [
+    {
+      "name": "qwen2.5-3b-instruct",
+      "files": [
+        {
+          "url": "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct/resolve/main/config.json",
+          "sha256": "eed00b17e22553979d090fa492e587e92885e328914c8e0b0b78f0a0d3576b3b",
+          "dest": "config.json"
+        },
+        {
+          "url": "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct/resolve/main/tokenizer.json",
+          "sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+          "dest": "tokenizer.json"
+        },
+        {
+          "url": "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct/resolve/main/model-00001-of-00002.safetensors",
+          "sha256": "67347b23fb4165b652eb6611f5e1f2a06dfcddba8e909df1b2b0b1857bee06c2",
+          "dest": "model-00001-of-00002.safetensors"
+        },
+        {
+          "url": "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct/resolve/main/model-00002-of-00002.safetensors",
+          "sha256": "a40d941d0e7e0b966ad8b62bb6d6b7c88cce1299197b599d9d0a4ce59aabfc1d",
+          "dest": "model-00002-of-00002.safetensors"
+        }
+      ]
+    },
+    {
+      "name": "phi-3-mini-4k-instruct-q4",
+      "files": [
+        {
+          "url": "https://huggingface.co/microsoft/Phi-3-mini-4k-instruct-gguf/resolve/main/Phi-3-mini-4k-instruct-q4.gguf",
+          "sha256": "8a83c7fb9049a9b2e92266fa7ad04933bb53aa1e85136b7b30f1b8000ff2edef",
+          "dest": "Phi-3-mini-4k-instruct-q4.gguf"
+        },
+        {
+          "url": "https://huggingface.co/microsoft/Phi-3-mini-4k-instruct/resolve/main/tokenizer.json",
+          "sha256": "072ab882d6c7192a42f78790945d16c064691321a73251a4b18f6a380f0fbe39",
+          "dest": "tokenizer.json"
+        }
+      ]
+    }
+  ]
+}

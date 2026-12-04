@@ -7,11 +7,33 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+# Round-trip TOML editing (D6.1): a settings save preserves the
+# `[models]` section and comments byte-for-byte instead of
+# re-serializing a parsed subset.
+toml_edit = "0.22"
+# Typed deserialization of the `[settings]` section (same TOML stack the
+# stage-5 model config uses in soryn-ai).
+toml = "0.8"
+# D6.5: checkout-URL validation (scheme allowlist before the URL is
+# handed to the OS browser launcher) — parse, never fetch.
+url = "2"
+# D6.5: open the Paddle checkout page in the user's default browser.
+# The app's only network touch, performed by the OS — no HTTP client
+# links into the binary.
+open = "5"
 
 [dev-dependencies]
 tokio.workspace = true
+
+# D8.4: the deployment provisioning tool. Separate binary, never
+# distributed in the release ZIP — the shipped app never signs.
+[[bin]]
+name = "soryn-provision"
+path = "src/bin/soryn-provision.rs"

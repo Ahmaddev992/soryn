@@ -16,12 +16,22 @@
 //! backend reports `Unavailable` with the reason, and search keeps
 //! working on the lexical side alone.
 
+pub mod acquire;
 pub mod backend;
 pub mod bm25;
 pub mod capability;
 pub mod chat;
+/// Model-directory configuration (D5.4): `soryn.toml` `[models]` table
+/// with `SORYN_*_MODEL_DIR` env override.
+pub mod config;
 pub mod embeddings;
+/// Feature-gated ONNX embedding encoder (feature `embeddings`); compiles
+/// to nothing without it, exactly like `chat`, `transcribe`, `vision`.
+pub mod encoder;
 pub mod error;
+/// Runtime device-fallback composite for chat (always compiled; the
+/// kill test and the shell's resilience path exercise it).
+pub mod fallback;
 pub mod hybrid;
 /// Pure pre/post-processing math — always compiled; its synthetic tests
 /// are the default-CI proof the pipelines are wired correctly.
@@ -31,23 +41,37 @@ pub mod pipeline;
 pub mod transcribe;
 pub mod vision;
 
+#[cfg(feature = "download")]
+pub use acquire::HttpFetcher;
+
+pub use acquire::{
+    install_model, install_model_file, install_verified, manifest_from_path, sha256_hex,
+    verify_bytes, verify_file, Fetch, ModelFile, ModelManifest, ModelSpec,
+};
 pub use backend::{
     BackendInfo, BackendStatus, ChatBackend, ChatDelta, EmbeddingBackend, ImageEmbeddingBackend,
     OcrBackend, Transcript, TranscriptionBackend, UnavailableBackend,
 };
 pub use bm25::{Bm25Index, DEFAULT_B, DEFAULT_K1};
 pub use capability::{
-    ocr_backend_from_env, register_search_capability, register_transcribe_capability,
-    register_vision_embed_capability, register_vision_ocr_capability,
-    transcription_backend_from_env, vision_embedding_backend_from_env, SearchService,
-    SEARCH_CAPABILITY, TRANSCRIBE_CAPABILITY, VISION_EMBED_CAPABILITY, VISION_OCR_CAPABILITY,
+    chat_backend_from_dirs, embedding_backend_from_dirs, ocr_backend_from_dirs,
+    register_chat_capability, register_embed_text_capability, register_search_capability,
+    register_transcribe_capability, register_vision_embed_capability,
+    register_vision_ocr_capability, transcription_backend_from_dirs,
+    vision_embedding_backend_from_dirs, SearchService, SharedChatBackend, CHAT_CAPABILITY,
+    CHAT_MODEL_DIR_ENV, EMBEDDING_MODEL_DIR_ENV, EMBED_TEXT_CAPABILITY, SEARCH_CAPABILITY,
+    TRANSCRIBE_CAPABILITY, VISION_EMBED_CAPABILITY, VISION_OCR_CAPABILITY,
 };
+pub use config::{default_config_path, load_config_file, ModelDirs, CONFIG_FILE, CONFIG_PATH_ENV};
 pub use embeddings::{StubEmbeddingBackend, VectorIndex};
 pub use error::{AiError, AiResult};
+pub use fallback::FallbackChat;
 pub use hybrid::{Fusion, HybridOutcome, HybridSearch, ScoredHit, Scorer};
 
 #[cfg(feature = "chat")]
 pub use chat::{CandleChatBackend, CandleChatConfig};
+#[cfg(feature = "embeddings")]
+pub use encoder::OnnxEmbeddingBackend;
 #[cfg(feature = "transcribe")]
 pub use transcribe::WhisperBackend;
 #[cfg(feature = "vision")]

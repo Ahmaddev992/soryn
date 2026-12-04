@@ -12,24 +12,69 @@ thiserror.workspace = true
 # registry (owning-crate registration, stage-1 spec).
 soryn-core = { path = "../soryn-core" }
 serde_json.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+# Model-directory config file (D5.4): `soryn.toml` `[models]` table.
+toml = "0.8"
 pollster.workspace = true
+# Model acquisition (D5.6): SHA-256 verification of downloaded models.
+# Always compiled — verification must exist even when nothing downloads.
+sha2 = "0.10"
+
+# Opt-in network fetch for model acquisition. Never on by default: the
+# default build has zero model downloads and no HTTP client, keeping CI
+# offline-safe and the privacy invariant intact.
+[dependencies.reqwest]
+version = "0.12"
+optional = true
+default-features = false
+features = ["blocking", "rustls-tls"]
 
 [dev-dependencies]
 tokio.workspace = true
+# Integration tests drive the capability registry directly (the
+# chat-kill test registers `chat.respond` and invokes it).
+soryn-core = { path = "../soryn-core" }
+serde_json.workspace = true
 
 # Heavy local-inference runtimes are feature-gated: the default build has
-# zero model downloads and no native runtimes, keeping CI offline-safe.
+# no native runtimes and no model downloads, keeping CI offline-safe.
 [features]
 default = []
-# ONNX Runtime embedding encoder (ort + ndk or system ONNX libs)
-embeddings = ["dep:ort"]
+# ONNX Runtime embedding encoder (ort + ndk or system ONNX libs) +
+# the model's Hugging Face tokenizer (tokenizer.json ships with the
+# same user-supplied model directory)
+embeddings = ["dep:ort", "dep:tokenizers"]
+# Explicit model download over HTTPS (D5.6). Verification is always
+# compiled; this only adds the network fetcher.
+download = ["dep:reqwest"]
 # Candle chat generation (candle-core + candle-transformers)
-chat = ["dep:candle-core", "dep:candle-transformers", "dep:tokenizers"]
+chat = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
+# GPU passthrough for chat: builds Candle's CUDA backend (requires the
+# CUDA toolchain at build time; the device fallback chain then serves
+# chat from GPU and degrades to CPU without one).
+gpu = ["candle-core/cuda"]
 # Whisper transcription (ONNX encoder/decoder + audio decode/resample +
 # the BPE tokenizer). Model files are user-supplied; nothing downloads.
 transcribe = ["dep:ort", "dep:symphonia", "dep:rubato", "dep:tokenizers"]
 # Vision: CLIP image embeddings + PaddleOCR text extraction over ONNX.
 vision = ["dep:ort", "dep:image"]
+
+# Stage-5 D5.3 measurement harness (criterion benches). Dev-only: the
+# shipping binary carries none of it.
+[dev-dependencies.criterion]
+version = "0.5"
+features = ["cargo_bench_support"]
+
+[[bench]]
+name = "embedding_latency"
+harness = false
+
+# Candle is an optional dependency: this bench only builds when the
+# `chat` feature is on (CI's measurement job enables it).
+[[bench]]
+name = "chat_tokens"
+harness = false
+required-features = ["chat"]
 
 [dependencies.ort]
 # Exactly rc.10: the rc series breaks between releases and rc.15 requires
@@ -59,6 +104,10 @@ default-features = false
 features = ["png", "jpeg"]
 
 [dependencies.candle-core]
+version = "0.9"
+optional = true
+
+[dependencies.candle-nn]
 version = "0.9"
 optional = true
 

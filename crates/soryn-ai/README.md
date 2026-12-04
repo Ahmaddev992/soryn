@@ -10,7 +10,7 @@ time, no model downloads in the default build.
 | Module        | What it provides                                                                             |
 | ------------- | -------------------------------------------------------------------------------------------- |
 | `bm25`        | In-memory Okapi BM25 lexical index with incremental add/remove and scored queries             |
-| `embeddings`  | `VectorIndex` (cosine similarity) plus the deterministic stage-0 `StubEmbeddingBackend`       |
+| `embeddings`  | `VectorIndex` (cosine similarity), the deterministic stage-0 `StubEmbeddingBackend`, and the real `OnnxEmbeddingBackend` (`embeddings` feature) |
 | `backend`     | `EmbeddingBackend` / `ChatBackend` / `TranscriptionBackend` / `ImageEmbeddingBackend` / `OcrBackend` traits and the `BackendStatus` degradation contract |
 | `hybrid`      | `HybridSearch` fusing scorer outputs (reciprocal-rank or weighted) with per-scorer weights    |
 | `pipeline`    | Pure pre/post-processing: log-mel spectrogram + FFT, resampling, tokenizer fixtures, CLIP preprocessing, OCR CTC decode |
@@ -23,7 +23,7 @@ time, no model downloads in the default build.
 | Feature      | Pulls in                              | What it enables                                                                 |
 | ------------ | ------------------------------------- | ------------------------------------------------------------------------------- |
 | *(default)*  | nothing beyond `thiserror`            | BM25, `VectorIndex`, stub embedding backend, hybrid fusion, pure pipelines — offline-safe |
-| `embeddings` | `ort` (ONNX Runtime)                  | Real ONNX embedding encoder; model path configurable, degrades if file absent   |
+| `embeddings` | `ort` (ONNX Runtime), `tokenizers`     | Real ONNX embedding encoder (`SORYN_EMBEDDING_MODEL_DIR`); the stub remains the zero-config fallback   |
 | `chat`       | `candle-core`, `candle-transformers`  | Candle chat generation from local safetensors; degrades if model dir absent     |
 | `transcribe` | `ort`, `symphonia`, `rubato`, `tokenizers` | Whisper transcription from PCM samples (log-mel pipeline in Rust); degrades if model dir absent |
 | `vision`     | `ort`, `image`                        | CLIP image embeddings + PaddleOCR text extraction; degrades if model dir absent |
@@ -61,14 +61,42 @@ model simply sees the backend report `BackendStatus::Unavailable` with the
 reason. No test asserts a real model's output — only the degradation
 paths, which run on default features in CI.
 
+## Model configuration (soryn.toml)
+
+Model directories live in `soryn.toml` — next to the executable or in
+the working directory; `SORYN_CONFIG` points at an explicit file. The
+`[models]` table maps one key per model kind; a missing file or an
+absent key is the zero-config install (the backend reports
+`Unavailable`), while a present-but-unparsable file is a startup error
+naming the path:
+
+```toml
+[models]
+chat = "models/chat"
+embedding = "models/all-MiniLM-L6-v2"
+transcribe = "models/whisper-base"
+vision = "models/clip-vit-base"
+```
+
+| Config key   | Env override                    | Feeds capabilities                 |
+| ------------ | ------------------------------- | ---------------------------------- |
+| `chat`       | `SORYN_CHAT_MODEL_DIR`          | `chat.respond`                     |
+| `embedding`  | `SORYN_EMBEDDING_MODEL_DIR`     | `embed.text`                       |
+| `transcribe` | `SORYN_TRANSCRIBE_MODEL_DIR`    | `transcribe.audio`                 |
+| `vision`     | `SORYN_VISION_MODEL_DIR`        | `vision.embed_image`, `vision.extract_text` |
+
+The env vars override the file per kind — CI sets them instead of
+writing a config file; a configured install needs no env vars.
+
 ## Transcription & vision models (stage 2)
 
 The `transcribe` and `vision` features ride ONNX Runtime with
 `load-dynamic` (same as `embeddings`): the shared library resolves at
 runtime — point `ORT_DYLIB_PATH` at it when it is not next to the
 executable. Model files are **user-supplied; SORYN never downloads**.
-Each feature reads a model directory from an env var, registered as
-plannable, permission-gated registry capabilities in either case:
+Each feature reads a model directory from the `soryn.toml` config file
+(see "Model configuration" above), registered as plannable,
+permission-gated registry capabilities in either case:
 
 | Capability            | Feature      | Env var                       | Expected files in the directory |
 | --------------------- | ------------ | ----------------------------- | ------------------------------- |
@@ -81,6 +109,62 @@ When the env var is unset (or a file is missing) the backend reports
 model file or ONNX Runtime library. The capabilities still appear in the
 registry catalog and fail with typed errors carrying that reason; they
 never panic and never fetch anything.
+
+## Text embeddings (stage 5)
+
+The `embeddings` feature turns on the real ONNX text-embedding encoder
+(`OnnxEmbeddingBackend`, module `encoder`): tokenize with the model's
+Hugging Face `tokenizer.json` (truncated to 256 tokens), run the
+BERT-family export, mean-pool the token states over the attention mask,
+and L2-normalize — the sentence-transformers convention cosine search
+assumes. Inputs are fed by the names the export declares, so exports
+with or without `token_type_ids` both run.
+
+| Capability    | Feature      | Env var                      | Expected files in the directory |
+| ------------- | ------------ | ---------------------------- | ------------------------------- |
+| `embed.text`  | `embeddings` | `SORYN_EMBEDDING_MODEL_DIR`  | `model.onnx` (BERT-family sentence-transformer export, per-token hidden-state output), `tokenizer.json` (matching HF tokenizer) |
+
+The stub (`StubEmbeddingBackend`) stays the zero-config fallback: without
+the feature or the env var, `embed.text` registers against the
+hashed-n-gram stub. Quality rebaseline (`tests/embedding_quality.rs`,
+env-gated): on a fixed eight-topic paraphrase retrieval set the ONNX
+encoder scored recall@1 1.000 / MRR 1.000 against the stub's
+0.375 / 0.485 — run it with `SORYN_EMBEDDING_MODEL_DIR` + `ORT_DYLIB_PATH`:
+
+```sh
+SORYN_EMBEDDING_MODEL_DIR=/path/to/all-MiniLM-L6-v2-onnx \
+ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
+cargo test -p soryn-ai --features embeddings --test embedding_quality -- --nocapture
+```
+
+## Chat models (stage 5)
+
+The `chat` feature runs Candle generation over a local instruction-tuned
+model directory. Two layouts work:
+
+- **Safetensors** — `model.safetensors` (or `model-*.safetensors`
+  shards), `config.json`, and `tokenizer.json`. The `model_type` field
+  of `config.json` selects the architecture — `qwen2`, `llama`, or
+  `phi3`; anything else fails typed with the supported list.
+- **GGUF (quantized)** — one `*.gguf` container plus `tokenizer.json`
+  in the same directory (candle has no GGUF tokenizer reader). The
+  container's `general.architecture` metadata selects the architecture
+  — currently `phi3`; anything else fails typed.
+
+Streaming deltas feed the shell and the measurement harness; device
+selection follows the fallback chain GPU → CPU → `Unavailable`.
+
+| Capability    | Feature | Env override             | Expected files in the directory                                        |
+| ------------- | ------- | ------------------------ | ---------------------------------------------------------------------- |
+| `chat.respond` | `chat` | `SORYN_CHAT_MODEL_DIR`   | `model.safetensors` or `model-*.safetensors` + `config.json` + `tokenizer.json`, **or** one `*.gguf` container + `tokenizer.json` |
+
+The recommended default — owner-confirmed Phi-3-mini-4k-instruct, 3.8B,
+4-bit (~2.2 GiB GGUF) — loads through the quantized GGUF path above; the
+heavier loadable-today alternative is the Qwen2-class
+`Qwen/Qwen2.5-3B-Instruct` layout (~6.2 GB, two shards). Both are pinned
+in the acquisition manifest, with the SHA-256-verified download command
+and the Llama-class alternative documented in
+[`docs/models/models.md`](../../docs/models/models.md).
 
 ## Degradation contract
 

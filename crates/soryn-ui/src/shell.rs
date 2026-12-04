@@ -4,6 +4,7 @@
 //! elements and routes messages. The scene layer is imported read-only —
 //! the shell never renders it, per the two-renderer split.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use iced::widget::{button, column, container, row, scrollable, stack, text, text_input};
@@ -11,11 +12,16 @@ use iced::{
     keyboard, theme, Background, Border, Color, Element, Length, Subscription, Task, Theme,
 };
 
-use crate::backend::{BackendError, ChatResponse, SearchResponse, ShellBackend};
+use crate::backend::{
+    BackendError, ChatResponse, PluginCatalogSnapshot, PluginInstallOutcome, SearchResponse,
+    ShellBackend, TierStateSnapshot,
+};
+use crate::view::catalog::{CatalogPanel, InstallState};
 use crate::view::chat::ChatSession;
 use crate::view::palette::{CommandPalette, PaletteAction};
 use crate::view::plan_strip::{PlanStrip, StripStatus};
 use crate::view::search::{SearchState, SearchStatus};
+use crate::view::tier::TierPanel;
 use soryn_core::{CapabilityMetadata, ExecutionReport, Principal};
 
 const INK: Color = Color::from_rgb(0.88, 0.90, 0.96);
@@ -33,6 +39,17 @@ pub struct ShellState {
     search: SearchState,
     palette: CommandPalette,
     strip: Option<PlanStrip>,
+    /// The capability catalog as loaded — the tier panel's included-lists
+    /// derive from its `required_tier` metadata (D6.4), never hardcoded.
+    catalog: Vec<CapabilityMetadata>,
+    /// Tier panel state (D6.4); `None` until the first backend read lands.
+    tier: Option<TierPanel>,
+    tier_panel_open: bool,
+    /// Plugin catalog panel state (D7.4); `None` until the first browse
+    /// lands. Browsing is press-triggered, not boot — the one network
+    /// touch happens only when the user opens the panel.
+    plugins: Option<CatalogPanel>,
+    plugin_panel_open: bool,
 }
 
 impl ShellState {
@@ -47,15 +64,25 @@ impl ShellState {
             search: SearchState::new(),
             palette: CommandPalette::new(),
             strip: None,
+            catalog: Vec::new(),
+            tier: None,
+            tier_panel_open: false,
+            plugins: None,
+            plugin_panel_open: false,
         }
     }
 
     pub fn boot_task(&self) -> Task<Message> {
-        let backend = Arc::clone(&self.backend);
-        Task::perform(backend.catalog(), |result| match result {
+        // Catalog feeds the palette and the tier panel's included-lists;
+        // tier state feeds the badge and panel. Independent loads.
+        let catalog_backend = Arc::clone(&self.backend);
+        let tier_backend = Arc::clone(&self.backend);
+        let catalog = Task::perform(catalog_backend.catalog(), |result| match result {
             Ok(catalog) => Message::CatalogLoaded(catalog),
             Err(error) => Message::CatalogFailed(error.to_string()),
-        })
+        });
+        let tier = Task::perform(tier_backend.tier_state(), Message::TierStateLoaded);
+        Task::batch([catalog, tier])
     }
 }
 
@@ -63,6 +90,9 @@ impl ShellState {
 #[derive(Debug, Clone)]
 pub enum Message {
     OpenPalette,
+    /// Escape closes whichever overlay is open (palette first, then
+    /// the tier panel) — one key, one exit, no modal traps.
+    CloseOverlay,
     ClosePalette,
     PaletteQuery(String),
     PaletteMove(isize),
@@ -78,6 +108,39 @@ pub enum Message {
     IntentDone(Result<ExecutionReport, BackendError>),
     CatalogLoaded(Vec<CapabilityMetadata>),
     CatalogFailed(String),
+    /// D6.4: toggle the tier panel (badge press or palette entry).
+    TierPanelToggled,
+    /// D6.4: the backend's tier-state read landed.
+    TierStateLoaded(Result<TierStateSnapshot, BackendError>),
+    /// D6.4: the upgrade action was pressed — the backend resolves the
+    /// configured external checkout (D6.5) and opens it in the user's
+    /// default browser; the outcome renders in the panel.
+    UpgradeRequested,
+    /// D6.5: the checkout-open outcome landed.
+    CheckoutOpened(Result<soryn_core::CheckoutOutcome, BackendError>),
+    /// D6.5: the user picked a license file to import — the backend
+    /// reads it, validates it offline, and flips the tier on success.
+    LicenseFilePicked(Option<PathBuf>),
+    /// D6.5: a license import's outcome landed.
+    LicenseImported(Result<soryn_core::ImportOutcome, BackendError>),
+    /// D6.5: the paste-a-license input changed.
+    LicensePasteInput(String),
+    /// D6.5: the pasted license was submitted for validation.
+    LicensePasteSubmitted,
+    /// D7.4: toggle the plugin catalog panel (status-bar press or
+    /// palette entry). First open starts the one network touch.
+    PluginPanelToggled,
+    /// D7.4: the catalog browse landed.
+    PluginCatalogLoaded(Result<PluginCatalogSnapshot, BackendError>),
+    /// D7.4: the panel's filter draft changed.
+    PluginFilterInput(String),
+    /// D7.4: an install (or update) press for the named plugin.
+    PluginInstallRequested(String),
+    /// D7.4: the named plugin's install outcome landed.
+    PluginInstallDone {
+        name: String,
+        result: Result<PluginInstallOutcome, BackendError>,
+    },
 }
 
 /// The update loop: pure state transitions plus at most one Task spawn.
@@ -85,6 +148,16 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
     match message {
         Message::OpenPalette => {
             state.palette.open();
+            Task::none()
+        }
+        Message::CloseOverlay => {
+            if state.palette.is_open() {
+                state.palette.close();
+            } else if state.tier_panel_open {
+                state.tier_panel_open = false;
+            } else if state.plugin_panel_open {
+                state.plugin_panel_open = false;
+            }
             Task::none()
         }
         Message::ClosePalette => {
@@ -180,12 +253,191 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                     })
                     .collect(),
             );
+            // The tier panel's included-lists derive from the same
+            // catalog — refresh them when it lands or changes.
+            if let Some(tier) = &mut state.tier {
+                *tier = tier.clone().with_contents(&catalog);
+            }
+            state.catalog = catalog;
             Task::none()
         }
         Message::CatalogFailed(error) => {
             // Palette without a catalog stays openable but empty — the
             // error surfaces in the status line instead of a crash.
             eprintln!("catalog load failed: {error}");
+            Task::none()
+        }
+        Message::TierPanelToggled => {
+            state.tier_panel_open = !state.tier_panel_open;
+            // Reopening re-reads tier state so the panel shows what is
+            // true now, not what was true at boot.
+            if state.tier_panel_open {
+                let backend = Arc::clone(&state.backend);
+                Task::perform(backend.tier_state(), Message::TierStateLoaded)
+            } else {
+                Task::none()
+            }
+        }
+        Message::TierStateLoaded(result) => match result {
+            Ok(snapshot) => {
+                let panel =
+                    TierPanel::from_entitlements(&snapshot.entitlements, snapshot.settings_tier)
+                        .with_contents(&state.catalog);
+                state.tier = Some(panel);
+                Task::none()
+            }
+            Err(error) => {
+                // No tier display rather than a wrong one; the failure
+                // is logged, the rest of the shell is unaffected.
+                eprintln!("tier state load failed: {error}");
+                Task::none()
+            }
+        },
+        Message::UpgradeRequested => {
+            // D6.5: the reserved integration point, now live — resolve
+            // the configured external checkout and open it in the
+            // user's default browser. The app makes no connection
+            // itself; the OS launcher is the only network touch.
+            let backend = Arc::clone(&state.backend);
+            Task::perform(backend.open_checkout(), |result| {
+                Message::CheckoutOpened(result)
+            })
+        }
+        Message::CheckoutOpened(result) => {
+            match result {
+                Ok(outcome) => {
+                    if let Some(tier) = &mut state.tier {
+                        tier.checkout_opened(outcome);
+                    }
+                }
+                Err(error) => {
+                    if let Some(tier) = &mut state.tier {
+                        tier.checkout_opened(soryn_core::CheckoutOutcome::Failed(
+                            soryn_core::CheckoutError::BrowserLaunch(error.to_string()),
+                        ));
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::LicenseFilePicked(picked) => {
+            // The native file dialog returned: `None` is the user
+            // cancelling — no state change, no error. A picked path is
+            // read here (small file, one-shot) and handed to the
+            // backend's offline validator.
+            match picked {
+                Some(path) => match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let backend = Arc::clone(&state.backend);
+                        Task::perform(backend.import_license(bytes), |result| {
+                            Message::LicenseImported(result)
+                        })
+                    }
+                    Err(error) => {
+                        if let Some(tier) = &mut state.tier {
+                            tier.import_unreadable(error.to_string());
+                        }
+                        Task::none()
+                    }
+                },
+                None => Task::none(),
+            }
+        }
+        Message::LicenseImported(result) => {
+            match result {
+                Ok(outcome) => {
+                    if let Some(tier) = &mut state.tier {
+                        tier.import_finished(&outcome);
+                    }
+                    // A successful install changed enforcement state on
+                    // the registry — re-read so the badge and panel show
+                    // what is true now.
+                    if matches!(&outcome, soryn_core::ImportOutcome::Installed { .. }) {
+                        let backend = Arc::clone(&state.backend);
+                        Task::perform(backend.tier_state(), Message::TierStateLoaded)
+                    } else {
+                        Task::none()
+                    }
+                }
+                Err(error) => {
+                    if let Some(tier) = &mut state.tier {
+                        tier.import_unreadable(error.to_string());
+                    }
+                    Task::none()
+                }
+            }
+        }
+        Message::LicensePasteInput(draft) => {
+            if let Some(tier) = &mut state.tier {
+                tier.paste_changed(draft);
+            }
+            Task::none()
+        }
+        Message::LicensePasteSubmitted => {
+            // Same import path as the file picker — the validator takes
+            // bytes, so paste and file need no second code path.
+            match state.tier.as_ref().and_then(|tier| tier.pasted_bytes()) {
+                Some(bytes) => {
+                    let backend = Arc::clone(&state.backend);
+                    Task::perform(backend.import_license(bytes), |result| {
+                        Message::LicenseImported(result)
+                    })
+                }
+                None => Task::none(),
+            }
+        }
+        Message::PluginPanelToggled => {
+            state.plugin_panel_open = !state.plugin_panel_open;
+            let needs_first_browse = state
+                .plugins
+                .as_ref()
+                .is_none_or(CatalogPanel::should_rebrowse);
+            if state.plugin_panel_open && needs_first_browse {
+                // First open — or the retry after a failed read — starts
+                // the browse: the one network touch, on the user's press.
+                let backend = Arc::clone(&state.backend);
+                state.plugins = Some(CatalogPanel::browsing());
+                Task::perform(backend.plugin_catalog(), Message::PluginCatalogLoaded)
+            } else {
+                Task::none()
+            }
+        }
+        Message::PluginCatalogLoaded(result) => {
+            // The panel closed before the browse landed: drop the
+            // result, the next open browses again.
+            if let Some(panel) = state.plugins.as_mut() {
+                match result {
+                    Ok(snapshot) => *panel = CatalogPanel::from_snapshot(snapshot),
+                    Err(error) => *panel = CatalogPanel::browse_failed(error.to_string()),
+                }
+            }
+            Task::none()
+        }
+        Message::PluginFilterInput(draft) => {
+            if let Some(panel) = state.plugins.as_mut() {
+                panel.filter_changed(draft);
+            }
+            Task::none()
+        }
+        Message::PluginInstallRequested(name) => {
+            let backend = Arc::clone(&state.backend);
+            if let Some(panel) = state.plugins.as_mut() {
+                panel.install_started(&name);
+            }
+            Task::perform(
+                backend.plugin_catalog_install(name.clone()),
+                move |result| Message::PluginInstallDone {
+                    name: name.clone(),
+                    result,
+                },
+            )
+        }
+        Message::PluginInstallDone { name, result } => {
+            match (state.plugins.as_mut(), result) {
+                (Some(panel), Ok(outcome)) => panel.install_finished(&name, &outcome),
+                (Some(panel), Err(error)) => panel.install_failed(&name, error.to_string()),
+                (None, _) => {}
+            }
             Task::none()
         }
     }
@@ -201,8 +453,9 @@ fn submit_search(state: &mut ShellState) -> Task<Message> {
     }
 }
 
-/// Ctrl+K opens the palette, Escape closes it. Everything else passes
-/// through to focused widgets.
+/// Ctrl+K opens the palette, Escape closes the palette or the tier
+/// panel (whichever is open). Everything else passes through to
+/// focused widgets.
 pub fn keyboard_subscription() -> Subscription<Message> {
     keyboard::on_key_press(|key, modifiers| {
         if modifiers.control() {
@@ -213,7 +466,7 @@ pub fn keyboard_subscription() -> Subscription<Message> {
             }
         }
         if let keyboard::Key::Named(keyboard::key::Named::Escape) = key {
-            return Some(Message::ClosePalette);
+            return Some(Message::CloseOverlay);
         }
         None
     })
@@ -244,13 +497,19 @@ pub fn view(state: &ShellState) -> Element<'_, Message> {
     if state.palette.is_open() {
         let overlay: Element<Message> = palette_overlay(state);
         stack![base, overlay].into()
+    } else if state.tier_panel_open {
+        let overlay: Element<Message> = tier_panel_overlay(state);
+        stack![base, overlay].into()
+    } else if state.plugin_panel_open {
+        let overlay: Element<Message> = plugin_panel_overlay(state);
+        stack![base, overlay].into()
     } else {
         base
     }
 }
 
-fn status_bar(_state: &ShellState) -> Element<'_, Message> {
-    row![
+fn status_bar(state: &ShellState) -> Element<'_, Message> {
+    let mut bar = row![
         text("SORYN")
             .size(20)
             .style(|_| text::Style { color: Some(INK) }),
@@ -263,8 +522,37 @@ fn status_bar(_state: &ShellState) -> Element<'_, Message> {
             .style(|_| text::Style { color: Some(MUTED) }),
     ]
     .spacing(8)
-    .push(iced::widget::horizontal_space())
-    .push(
+    .push(iced::widget::horizontal_space());
+    // D6.4: the tier badge — a press opens the tier panel. Rendered
+    // only once a backend read has landed; no tier display rather than
+    // a wrong one.
+    if let Some(tier) = &state.tier {
+        let label = tier.badge_label();
+        let is_pro = matches!(
+            tier.display,
+            crate::view::tier::TierDisplay::Pro { .. }
+                | crate::view::tier::TierDisplay::Business { .. }
+        );
+        bar = bar.push(
+            button(text(label).size(13).style(move |_| text::Style {
+                color: Some(if is_pro { ACCENT } else { MUTED }),
+            }))
+            .on_press(Message::TierPanelToggled)
+            .padding(6),
+        );
+    }
+    // D7.4: the Plugins badge — a press opens the catalog panel and,
+    // on first open, starts the one documented network touch.
+    bar = bar.push(
+        button(
+            text("Plugins")
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        )
+        .on_press(Message::PluginPanelToggled)
+        .padding(6),
+    );
+    bar.push(
         text(format!("core {}", soryn_core::version()))
             .size(13)
             .style(|_| text::Style { color: Some(MUTED) }),
@@ -507,6 +795,313 @@ fn pane_title(title: &str) -> Element<'_, Message> {
         .size(13)
         .style(|_| text::Style { color: Some(MUTED) })
         .into()
+}
+
+/// The tier panel (D6.4): current tier, why, what each tier includes,
+/// and the upgrade action. Same overlay construction as the palette —
+/// dimmed backdrop, raised surface, Escape closes (keyboard
+/// subscription).
+fn tier_panel_overlay(state: &ShellState) -> Element<'_, Message> {
+    let Some(tier) = &state.tier else {
+        // Opened before the first read landed: nothing guessed.
+        return container(
+            text("Loading tier state…").style(|_| text::Style { color: Some(MUTED) }),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+            ..container::Style::default()
+        })
+        .into();
+    };
+
+    let (headline, headline_color) = match &tier.display {
+        crate::view::tier::TierDisplay::Pro { .. } => ("Pro".to_string(), ACCENT),
+        crate::view::tier::TierDisplay::Business { .. } => ("Business".to_string(), ACCENT),
+        crate::view::tier::TierDisplay::Free { .. } => ("Free tier".to_string(), INK),
+    };
+
+    let mut body = column![].spacing(10).max_width(560);
+    body = body.push(text(headline).size(24).style(move |_| text::Style {
+        color: Some(headline_color),
+    }));
+    if let Some(line) = tier.reason_line() {
+        body = body.push(
+            text(line)
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        );
+    }
+    if let Some(label) = tier.license_label() {
+        body = body.push(
+            text(label)
+                .size(12)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        );
+    }
+    if tier.is_ci_override() {
+        body = body.push(
+            text("CI override — enforcement follows the license file, not this label.")
+                .size(12)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        );
+    }
+
+    // Included-lists, derived from the live catalog's tier metadata.
+    let mut free_list = column![].spacing(2);
+    free_list = free_list.push(
+        text("Included in Free")
+            .size(13)
+            .style(|_| text::Style { color: Some(INK) }),
+    );
+    for name in &tier.contents.free {
+        free_list = free_list.push(
+            text(format!("· {name}"))
+                .size(12)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        );
+    }
+    let mut pro_list = column![].spacing(2);
+    pro_list = pro_list.push(
+        text("Included in Pro")
+            .size(13)
+            .style(|_| text::Style { color: Some(INK) }),
+    );
+    for name in &tier.contents.pro {
+        pro_list = pro_list.push(
+            text(format!("· {name}"))
+                .size(12)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        );
+    }
+    body = body.push(row![free_list, pro_list].spacing(24).width(Length::Fill));
+
+    // The upgrade action: absent on Pro (no upsell to a paying
+    // customer); on free it opens the configured external checkout in
+    // the user's default browser (D6.5) — the app never sees payment
+    // data, only the signed license file the purchase fulfills, which
+    // the import action below activates.
+    if !matches!(tier.display, crate::view::tier::TierDisplay::Free { .. }) {
+        // Pro: no upgrade affordance at all.
+    } else {
+        let mut upgrade_row = row![].spacing(8);
+        upgrade_row = upgrade_row.push(
+            button(text("Upgrade to Pro").style(|_| text::Style { color: Some(INK) }))
+                .on_press(Message::UpgradeRequested)
+                .padding(8),
+        );
+        upgrade_row = upgrade_row.push(
+            button(text("Import license…").style(|_| text::Style { color: Some(INK) }))
+                .on_press(Message::LicenseFilePicked(
+                    // The OS picker runs synchronously here (iced runs
+                    // `view` on the UI thread); `None` is the user
+                    // cancelling, which is not an error. A picker
+                    // failure degrades to the same cancel — the user
+                    // can retry, nothing was judged.
+                    native_dialog::FileDialog::new()
+                        .add_filter("SORYN license", &["json"])
+                        .show_open_single_file()
+                        .unwrap_or(None),
+                ))
+                .padding(8),
+        );
+        body = body.push(upgrade_row);
+
+        // Optional paste path: the same validator takes bytes, so a
+        // pasted license activates exactly like a picked one.
+        body = body.push(
+            row![
+                text_input("…or paste a license file's contents", &tier.paste_draft)
+                    .on_input(Message::LicensePasteInput)
+                    .on_submit(Message::LicensePasteSubmitted)
+                    .size(13)
+                    .width(Length::Fill),
+                button(text("Activate").style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::LicensePasteSubmitted)
+                    .padding(8),
+            ]
+            .spacing(8)
+            .width(Length::Fill),
+        );
+        if let Some(line) = tier.upgrade_status_line() {
+            body = body.push(
+                text(line)
+                    .size(12)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+            );
+        }
+    }
+
+    body = body.push(
+        text("Escape to close")
+            .size(11)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    container(container(body).padding(16).style(|_| container::Style {
+        background: Some(Background::Color(SURFACE_RAISED)),
+        border: Border {
+            radius: 10.0.into(),
+            width: 1.0,
+            color: ACCENT,
+        },
+        ..container::Style::default()
+    }))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// The plugin catalog overlay (D7.4): browse, filter, install. The
+/// projection is thin — every decision was made in the view-model and
+/// the four install gates in soryn-plugins; this renders what those
+/// produced and routes presses.
+fn plugin_panel_overlay(state: &ShellState) -> Element<'_, Message> {
+    let Some(panel) = &state.plugins else {
+        // Opened before the first browse started: nothing guessed.
+        return container(text("Loading catalog…").style(|_| text::Style { color: Some(MUTED) }))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+                ..container::Style::default()
+            })
+            .into();
+    };
+
+    let mut body = column![].spacing(10).max_width(640);
+    body = body.push(
+        text("Plugins")
+            .size(24)
+            .style(|_| text::Style { color: Some(INK) }),
+    );
+    if let Some(line) = panel.status_line() {
+        body = body.push(
+            text(line)
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        );
+    }
+
+    // The filter box: only useful with a listing to filter.
+    if matches!(
+        panel.browse,
+        crate::view::catalog::BrowseState::Loaded { .. }
+    ) {
+        body = body.push(
+            text_input("Search the catalog…", &panel.filter)
+                .on_input(Message::PluginFilterInput)
+                .size(14)
+                .width(Length::Fill),
+        );
+    }
+
+    // Rows built first, then wrapped in the scroll — the panel lists
+    // every entry the filter lets through, manifest order.
+    let mut rows = column![].spacing(8).width(Length::Fill);
+    for entry in panel.visible_entries() {
+        let name = entry.name.clone();
+        let installed_line = match panel.installed_version(&name) {
+            Some(version) => format!("installed {version}"),
+            None => "not installed".to_string(),
+        };
+        // The action label is honest about state: an in-flight or
+        // finished install renders a status, not a pressable route.
+        let (action_label, actionable) = match panel.install_state(&name) {
+            InstallState::Idle | InstallState::Failed(_) => {
+                if panel.update_available(&name) {
+                    ("Update", true)
+                } else if panel.installed_version(&name).is_some() {
+                    ("Reinstall", true)
+                } else {
+                    ("Install", true)
+                }
+            }
+            InstallState::InFlight => ("Installing…", false),
+            InstallState::Done { updated, .. } => (
+                if updated {
+                    "Updated ✓"
+                } else {
+                    "Installed ✓"
+                },
+                false,
+            ),
+        };
+        let mut row_widget = row![]
+            .spacing(12)
+            .width(Length::Fill)
+            .align_y(iced::Alignment::Center);
+        // Owned strings: the surface helper requires 'static elements,
+        // and the panel's data outlives this frame by clone, not borrow.
+        row_widget = row_widget.push(
+            column![
+                text(entry.display_name.clone())
+                    .size(14)
+                    .style(|_| text::Style { color: Some(INK) }),
+                text(entry.description.clone())
+                    .size(12)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+                text(format!(
+                    "v{} · {} · publisher {}",
+                    entry.version, installed_line, "soryn-first-party"
+                ))
+                .size(11)
+                .style(|_| text::Style { color: Some(MUTED) }),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+        );
+        // The per-row install outcome line, when one exists.
+        if let InstallState::Failed(reason) = panel.install_state(&name) {
+            row_widget = row_widget.push(text(reason).size(11).style(|_| text::Style {
+                color: Some(ACCENT),
+            }));
+        }
+        let label = text(action_label).style(|_| text::Style { color: Some(INK) });
+        let action_button = if actionable {
+            button(label)
+                .on_press(Message::PluginInstallRequested(name.clone()))
+                .padding(6)
+        } else {
+            button(label).padding(6)
+        };
+        row_widget = row_widget.push(action_button);
+        rows = rows.push(surface(row_widget));
+    }
+    let list = scrollable(rows).height(Length::Fill).width(Length::Fill);
+    body = body.push(list);
+
+    body = body.push(
+        text("Escape to close — the catalog read is SORYN's one network touch; no user data leaves the device")
+            .size(11)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    container(container(body).padding(16).style(|_| container::Style {
+        background: Some(Background::Color(SURFACE_RAISED)),
+        border: Border {
+            radius: 10.0.into(),
+            width: 1.0,
+            color: ACCENT,
+        },
+        ..container::Style::default()
+    }))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+        ..container::Style::default()
+    })
+    .into()
 }
 
 fn surface(content: impl Into<Element<'static, Message>>) -> Element<'static, Message> {

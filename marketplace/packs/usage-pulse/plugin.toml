@@ -1,0 +1,6 @@
+name = "usage-pulse"
+version = "0.1.0"
+description = "Per-kind counts and a time histogram over an event log you keep, via the local lab pipeline"
+
+[quota]
+operations = 50_000

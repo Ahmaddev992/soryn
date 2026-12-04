@@ -106,7 +106,12 @@ impl CapabilityBridge for RegistryAutomationBridge {
         // pcall-match one tag (`automation.denied`) for the whole gate.
         match pollster::block_on(self.registry.invoke(name, &self.principal, input)) {
             Ok(output) => Ok(output),
-            Err(CoreError::PermissionDenied { .. }) => Err(BridgeError::Denied(capability)),
+            // Scope and tier denials are the same gate from the script's
+            // seat: one typed refusal shape (`automation.denied`) covers
+            // both, so scripts pcall-match one tag for the whole gate.
+            Err(CoreError::PermissionDenied { .. }) | Err(CoreError::TierDenied { .. }) => {
+                Err(BridgeError::Denied(capability))
+            }
             Err(other) => Err(BridgeError::Failed {
                 capability,
                 action: action.to_string(),

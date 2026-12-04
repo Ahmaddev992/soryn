@@ -25,6 +25,11 @@
 //!    keeps running.
 //! 4. **Process isolation (D3).** Unsigned-publisher plugins run in a
 //!    helper process; this crate is the in-process core that host wraps.
+//!    Since D7.2 the rule is *enforced*, not documented:
+//!    [`signature::classify_package`] verifies a package's publisher
+//!    signature before anything loads — a verified package may take the
+//!    in-process path; unsigned or untrusted ones are routed to the
+//!    helper, quotas always.
 //!
 //! # Registry integration
 //!
@@ -32,7 +37,8 @@
 //! point as `plugin.<name>.run` — a natural token for the fallback
 //! planner — requiring the `plugin.<name>.run` scope, exactly the
 //! `register_kernel_capabilities` precedent from soryn-native.
-
+mod bulk;
+mod catalog;
 mod error;
 mod facade;
 mod helper;
@@ -40,10 +46,26 @@ mod helper_client;
 mod hostapi;
 mod hotreload;
 mod manifest;
+mod package;
 mod registry;
+pub mod review;
+mod review_store;
 mod runtime;
 mod sandbox;
+mod signature;
+mod split;
 
+pub use bulk::{install_bulk_set, BulkInstallReport};
+#[cfg(feature = "catalog-download")]
+pub use catalog::HttpsCatalogFetcher;
+pub use catalog::{
+    catalog_url, catalog_url_resolved, compare_versions, default_plugin_dir, fetch_entry_package,
+    fetch_verified_catalog, fetcher_for_url, install_from_catalog, parse_catalog,
+    parse_catalog_signature, read_installed, sign_catalog, uninstall_plugin, verify_catalog,
+    verify_entry_gates, CatalogEntry, CatalogFetcher, CatalogManifest, FileCatalogFetcher,
+    InstallOutcome, InstalledPlugin, CATALOG_FILE, CATALOG_FORMAT_VERSION, CATALOG_SIGNATURE_FILE,
+    CATALOG_URL_ENV, INSTALLED_FILE, PLUGIN_DIR_ENV,
+};
 pub use error::{
     bridge_error_to_rhai_string, PluginBridgeError, PluginError, Suspension, SuspensionReason,
     DENIED_ERROR_TAG, SUSPENDED_TAG,
@@ -61,10 +83,27 @@ pub use manifest::{
     load_manifest, parse_manifest, path_is_under_grant, request_manifest_grants, validate_manifest,
     PluginCapabilities, PluginManifest, Quota, MANIFEST_FILE,
 };
+pub use package::{
+    pack_plugin, pack_verified, parse_package, unpack_plugin, PackageMetadata, PluginPackage,
+    PACKAGE_EXTENSION, PACKAGE_FORMAT_VERSION, PACKAGE_MAGIC,
+};
 pub use registry::register_plugin_capability;
+pub use review_store::{
+    load_signing_key, public_key_hex, trust_store_for, Approval, LedgerAction, LedgerRecord,
+    SubmissionId as StoreSubmissionId, SubmissionStore,
+};
 pub use runtime::{InvocationLog, InvocationRecord, PluginBridge, PluginRuntime};
 pub use sandbox::{
     HelperSpec, ProcessSandbox, SandboxError, SandboxLimits, SandboxProcess, SpawnSandbox,
+};
+pub use signature::{
+    classify_package, parse_signature, sign_package, signature_sidecar_name, verify_package,
+    PackageSignature, PackageTrust, PublisherTrustStore, TrustDeficiency, TrustedPublisher,
+    SIGNATURE_EXTENSION,
+};
+pub use split::{
+    attribute_split, CurrencyTotals, PurchaseRecord, SplitAttribution, SplitSummary,
+    CREATOR_SHARE_BPS, PLATFORM_SHARE_BPS,
 };
 // The hardened Windows spawn path is part of the crate's public API: the
 // desktop assembly (stage-2 D6/shell wiring) selects it there. Compile-tested

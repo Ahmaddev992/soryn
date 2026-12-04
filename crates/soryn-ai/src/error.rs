@@ -3,7 +3,8 @@
 
 /// Errors the AI subsystem reports — typed so callers can degrade
 /// (unavailable backend) or fail loudly (invalid input) on purpose.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+/// `Clone` so scripted/test backends can retry the same typed failure.
+#[derive(Debug, PartialEq, Eq, Clone, thiserror::Error)]
 pub enum AiError {
     #[error("backend `{0}` is not available on this machine")]
     BackendUnavailable(String),
@@ -23,6 +24,19 @@ pub enum AiError {
     /// Inference-time failure from a real backend (ORT, Candle, tokenizer).
     #[error("inference failed: {0}")]
     Inference(String),
+
+    /// A downloaded model file's SHA-256 did not match the manifest. The
+    /// install is refused — a corrupted model never presents as installed.
+    #[error("checksum mismatch for {name}: expected {expected}, got {actual}")]
+    ChecksumMismatch {
+        name: String,
+        expected: String,
+        actual: String,
+    },
+
+    /// Filesystem failure during model acquisition or verification.
+    #[error("io error: {0}")]
+    Io(String),
 }
 
 /// Result alias used throughout the AI crate.

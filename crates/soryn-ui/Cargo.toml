@@ -29,6 +29,9 @@ wgpu.workspace = true
 pollster.workspace = true
 bytemuck.workspace = true
 tokio.workspace = true
+# D6.5: the native file dialog for "Import license…" — the OS picker,
+# no embedded webview, no custom dialog code.
+native-dialog = "0.7"
 
 [[bin]]
 name = "soryn-ui"

@@ -46,6 +46,59 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # The `download` feature is non-default (no HTTP client in the
+      # default build), so the workspace test never compiles its fetcher.
+      # This step keeps it compiling and its tests green.
+      - name: Test download feature (model acquisition)
+        run: |
+          cargo clippy -p soryn-ai --features download -- -D warnings
+          cargo test -p soryn-ai --features download
+
+      # D8.4: the unattended provisioning script signs the smoke fixtures'
+      # license and policy into a clean install dir and preflights the
+      # result — the CI half of the silent-install acceptance. The
+      # clean-Windows-machine run itself is the owner/VM record, never
+      # claimed here. The real soryn-ui binary from the workspace build
+      # is installed over the staging stub, so the preflighted layout is
+      # the app's actual shape.
+      - name: Deployment provisioning smoke (D8.4)
+        run: |
+          cargo build -q -p soryn-core --bin soryn-provision
+          SORYN_APP_BINARY=target/debug/soryn-ui ./deployment/provision-install.sh \
+            /tmp/soryn-provision-smoke deployment/smoke-staging
+
+  measurement:
+    name: stage-5 measurement benches
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (pinned)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      # D5.3: the benches run in CI so the token loop and stub embedding
+      # path are measured on every change, not just locally. The stub legs
+      # need no downloads; the real-model legs stay env-gated and print
+      # `skipped` here (they run on the reference machine with model dirs
+      # configured). Summary lines carry the STAGE5-MEASUREMENT marker.
+      - name: Embedding latency + index RAM benches
+        run: cargo bench -p soryn-ai --bench embedding_latency
+
+      - name: Chat token-loop bench (CPU leg)
+        run: cargo bench -p soryn-ai --bench chat_tokens --features chat
+
+      - name: Env-gated quality suites compile and skip typed
+        run: |
+          cargo test -p soryn-ai --features embeddings --test embedding_quality
+          cargo test -p soryn-ai --features transcribe,vision --test model_quality
+
   soryn-windows:
     name: windows ${{ matrix.family }} — NASM + ABI family
     runs-on: windows-latest

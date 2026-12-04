@@ -172,6 +172,96 @@ pub enum PluginError {
     /// helper and the caller may retry, never silently.
     #[error("plugin helper process failed: {0}")]
     Helper(String),
+    /// A plugin package is structurally unusable: bad magic, truncated
+    /// framing, a manifest-less archive, a digest mismatch, an escaping
+    /// entry path. The reason is in the message; D7.2's signature
+    /// verification layers on top of this.
+    #[error("plugin package malformed: {0}")]
+    Package(String),
+    /// A package's signature sidecar failed to parse or carry well-formed
+    /// key/signature material: bad JSON, bad hex, a wrong-length key.
+    /// Distinct from [`PluginError::SignatureBad`] — this is corruption
+    /// of the sidecar itself, not a failed verification.
+    #[error("plugin package signature malformed: {0}")]
+    SignatureMalformed(String),
+    /// The signature does not verify over the package bytes — tampered
+    /// or forged. Typed before any plugin code runs (D7.2).
+    #[error("plugin package signature does not verify")]
+    SignatureBad,
+    /// The signature verifies but the signing key is not in the
+    /// publisher trust store. The package may still run — helper
+    /// process only (D7.2's routing rule).
+    #[error("plugin package publisher is not trusted")]
+    PublisherUntrusted,
+    /// The package was written by a different format version. Distinct
+    /// from [`PluginError::Package`] so the UI can say "upgrade SORYN"
+    /// instead of "the file is broken".
+    #[error("plugin package format version {found} is not supported: this build reads version {supported}")]
+    PackageVersion { found: u32, supported: u32 },
+    /// The review pipeline's store/flow failed: an unreadable
+    /// submission, a dirty package offered for approval, a first-party
+    /// gate not passed, a double approval. Distinct from `Package` —
+    /// the pipeline's state, not the package bytes, is what failed.
+    #[error("plugin review pipeline: {0}")]
+    ReviewFlow(String),
+    /// The catalog manifest (D7.4) is malformed or fails validation:
+    /// bad JSON, an entry with an empty field or a malformed digest.
+    /// Distinct from [`PluginError::Package`] — the listing, not a
+    /// package, is what failed.
+    #[error("plugin catalog manifest: {0}")]
+    Catalog(String),
+    /// The catalog manifest was written by a different format version.
+    /// Distinct from [`PluginError::Catalog`] so the panel can say
+    /// "upgrade SORYN" instead of "the catalog is broken".
+    #[error("catalog manifest format version {found} is not supported: this build reads version {supported}")]
+    CatalogVersion { found: u32, supported: u32 },
+    /// A catalog install was offered a package with no signature
+    /// sidecar. The helper-process path exists for plugins the user
+    /// sideloads; the first-party catalog never vouches for unsigned
+    /// code, so the install is refused rather than downgraded.
+    #[error("catalog package has no publisher signature — refusing install")]
+    CatalogUnsigned,
+    /// The fetched package's SHA-256 did not match the catalog entry's
+    /// pinned digest. Checked first in the install gate, before any
+    /// parsing or disk access — a swapped download never gets further.
+    #[error(
+        "catalog package digest mismatch: entry pins {expected}, fetched bytes hash to {found}"
+    )]
+    CatalogDigestMismatch { expected: String, found: String },
+    /// The package is signed and digests agree, but it is not the
+    /// plugin the catalog entry names — a listing that claims one
+    /// plugin and ships another.
+    #[error("catalog entry says {expected_name} {expected_version}, package is {found_name} {found_version}")]
+    CatalogIdentityMismatch {
+        expected_name: String,
+        expected_version: String,
+        found_name: String,
+        found_version: String,
+    },
+    /// D7.5 revenue-split accounting rejected a purchase record or an
+    /// attribution: an empty identity field, a malformed digest or
+    /// currency code, a non-positive amount. The record is owner
+    /// tooling input, not payment data — nothing here touches a
+    /// payment processor (the D6.5 boundary).
+    #[error("revenue split: {0}")]
+    RevenueSplit(String),
+    /// A bulk pack-set operation (D8.3) failed at the set level: a
+    /// duplicate member name, an empty set, a registry disagreement
+    /// after commit. Distinct from [`PluginError::BulkMemberRejected`]
+    /// — the set's own consistency, not one member's bytes, is what
+    /// failed.
+    #[error("bulk pack set: {0}")]
+    Bulk(String),
+    /// One bulk-set member failed a verification gate, wrapped with the
+    /// member's name so a multi-pack deployment names *which* pack
+    /// failed *which* gate. The bulk verify-all-then-commit order means
+    /// this error is typed before any member was written.
+    #[error("bulk set rejected member '{name}': {error}")]
+    BulkMemberRejected {
+        name: String,
+        #[source]
+        error: Box<PluginError>,
+    },
 }
 
 impl PluginError {
@@ -184,6 +274,20 @@ impl PluginError {
             PluginError::Script(_) => "script",
             PluginError::Suspended(_) => "suspended",
             PluginError::Helper(_) => "helper",
+            PluginError::Package(_) => "package",
+            PluginError::SignatureMalformed(_) => "signature_malformed",
+            PluginError::SignatureBad => "signature_bad",
+            PluginError::PublisherUntrusted => "publisher_untrusted",
+            PluginError::PackageVersion { .. } => "package_version",
+            PluginError::ReviewFlow(_) => "review_flow",
+            PluginError::Catalog(_) => "catalog",
+            PluginError::CatalogVersion { .. } => "catalog_version",
+            PluginError::CatalogUnsigned => "catalog_unsigned",
+            PluginError::CatalogDigestMismatch { .. } => "catalog_digest_mismatch",
+            PluginError::CatalogIdentityMismatch { .. } => "catalog_identity_mismatch",
+            PluginError::RevenueSplit(_) => "revenue_split",
+            PluginError::Bulk(_) => "bulk",
+            PluginError::BulkMemberRejected { .. } => "bulk_member_rejected",
         }
     }
 

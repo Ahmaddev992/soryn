@@ -31,4 +31,33 @@ pub enum CoreError {
     /// A plan step names a capability whose schema rejected the input.
     #[error("plan is invalid: {0}")]
     InvalidPlan(String),
+
+    /// A settings-store operation failed; `source` carries the typed
+    /// settings failure (read, parse, serialize, or write).
+    #[error("settings error: {0}")]
+    Settings(#[from] crate::settings::SettingsError),
+
+    /// The capability requires a tier the install's entitlement does not
+    /// grant (D6.2): a Pro-locked capability invoked on free tier. The
+    /// capability did not run. Never locks user data — only Pro-locked
+    /// capabilities carry the requirement.
+    #[error(
+        "tier denied for capability '{capability}': requires '{required}' tier, install is '{current}'"
+    )]
+    TierDenied {
+        capability: String,
+        required: crate::settings::Tier,
+        current: crate::settings::Tier,
+    },
+
+    /// A signed admin policy (D8.2) denies this invocation: the
+    /// capability did not run, regardless of what scopes and tier would
+    /// have allowed. `rule` names the matched deny rule — policy denial
+    /// is machine-level authority, checked first at `invoke`.
+    #[error("policy '{policy_id}' denies capability '{capability}': rule {rule}")]
+    PolicyDenied {
+        capability: String,
+        policy_id: String,
+        rule: String,
+    },
 }

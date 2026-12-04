@@ -96,14 +96,20 @@ and nothing downloads a model or touches a network.
 
 ### Model supply (no automatic downloads)
 
-Model files are always user-supplied; SORYN never downloads one. A
-backend whose model file is missing reports `BackendStatus::Unavailable`
-with the reason and callers degrade — search and the rest of the shell
-keep working. To enable a model-dependent backend, build with its
-feature and place the ONNX export where the backend probes for it
-(see `crates/soryn-ai/README.md`); real-model round-trip tests are
-feature- and env-gated and skip with a clear message when the files
-are absent, so default CI stays offline-safe.
+Model files are always user-supplied; SORYN never downloads one on its
+own. A backend whose model file is missing reports
+`BackendStatus::Unavailable` with the reason and callers degrade — search
+and the rest of the shell keep working. To enable a model-dependent
+backend, build with its feature and place the ONNX export where the
+backend probes for it (see `crates/soryn-ai/README.md`); real-model
+round-trip tests are feature- and env-gated and skip with a clear
+message when the files are absent, so default CI stays offline-safe.
+
+The recommended chat model — owner-confirmed Phi-3-mini-4k-instruct
+(3.8B), 4-bit (~2.2 GiB GGUF), with a loadable-today Qwen2-class
+alternative — and a one-command, SHA-256-verified download are documented
+in [`docs/models/models.md`](docs/models/models.md), together with the
+`soryn.toml` wiring and the alternatives.
 
 ### Automatic use
 
@@ -130,10 +136,17 @@ Windows), extract, and run `soryn-ui.exe`.
   (lavapipe/WARP) is shipped, so a machine without a usable GPU/Vulkan
   or D3D12 driver cannot render the scene. No WebView2 or VC++
   redistributable is needed.
-- **Needs a local model (user-supplied, never downloaded):** embeddings,
-  chat (Candle), transcription (Whisper), and vision (CLIP/PaddleOCR).
-  Build with the matching `soryn-ai` feature and place the model files
-  where the backend probes (see `crates/soryn-ai/README.md`); without a
+- **Needs a local model (user-supplied; never downloaded unless you ask):**
+  embeddings, chat (Candle), transcription (Whisper), and vision
+  (CLIP/PaddleOCR). Build with the matching `soryn-ai` feature and
+  place the model files where the backend probes
+  (`crates/soryn-ai/README.md`). For chat, the recommended default is
+  Phi-3-mini-4k-instruct 3.8B 4-bit (~2.2 GiB GGUF;
+  [`docs/models/models.md`](docs/models/models.md) documents the
+  loadable-today Qwen2-class alternative and the SHA-256-verified
+  download command). Point the backends at their models with a
+  `soryn.toml` file next to the executable (the `[models]` table); the
+  `SORYN_*_MODEL_DIR` env vars override it per model kind. Without a
   model the affected backends report `Unavailable` and everything else
   keeps working.
 - **Optional driver:** the kernel minifilter for file-event capture is a
