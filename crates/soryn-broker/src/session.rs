@@ -10,6 +10,13 @@
 //! (re)connect the session re-presents every watch rule it holds through
 //! [`WatchRules`] and only serves after the host's revalidation accepted
 //! them — a restarted broker never resurrects a revoked watch.
+//!
+//! Live watch-rule updates (D4.5): a revocation cannot wait for the
+//! next reconnect. While the session serves, the loop also polls the
+//! host's `PollWatchUpdates` on the [`WATCH_UPDATE_POLL`] cadence and
+//! drops every watch the host no longer grants — the same fail-closed
+//! application the revalidation path uses, reached without a
+//! reconnect.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
@@ -19,12 +26,14 @@ use std::time::Duration;
 
 use soryn_ipc::broker::BrokerConnection;
 use soryn_ipc::broker::BrokerEndpoint;
+use soryn_ipc::broker::WATCH_UPDATE_POLL;
 use soryn_ipc::brokerpb::broker::ConnectRequest;
 use soryn_ipc::brokerpb::broker::EventBatch;
 use soryn_ipc::brokerpb::broker::FileAction;
 use soryn_ipc::brokerpb::broker::FileEvent;
 use soryn_ipc::brokerpb::broker::WatchOutcome;
 use soryn_ipc::brokerpb::broker::WatchRule;
+use soryn_ipc::brokerpb::broker::WatchUpdateRequest;
 
 use crate::error::BrokerError;
 use crate::filter_port::FilterPort;
@@ -62,6 +71,21 @@ impl WatchRules {
             .lock()
             .expect("watch rules mutex poisoned")
             .remove(&watch_id)
+    }
+
+    /// The ids this broker still holds, in id order — the live-update
+    /// poll's presentation (the same deterministic order as the
+    /// revalidation snapshot).
+    pub fn ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .watches
+            .lock()
+            .expect("watch rules mutex poisoned")
+            .keys()
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Snapshot in id order — the revalidation presentation is
@@ -157,29 +181,64 @@ pub async fn run_session(
     // 4. The event bridge: receive driver messages, decode as untrusted,
     //    batch, push. Sequence is per-session monotonic (the proto's
     //    restart rule — the host resets its watermark at revalidation).
+    //    The live watch-update poll (D4.5) rides the same loop: every
+    //    WATCH_UPDATE_POLL the broker re-asks the host's verdict on the
+    //    watches it still holds, so a revocation lands without a
+    //    reconnect.
     let sequence = AtomicU64::new(1);
+    let mut updates = tokio::time::interval(WATCH_UPDATE_POLL);
     loop {
-        let Some(message) = port.receive().await else {
-            // Port closed: the normal session exit (driver unloaded or
-            // broker shutting down).
-            return Ok(());
-        };
-        let event = port_protocol::decode_file_event(&message.body)?;
-        let batch = EventBatch {
-            sequence: sequence.fetch_add(1, Ordering::SeqCst),
-            events: vec![FileEvent {
-                watch_id: 0, // D5 subscriptions map events to watches broker-side
-                path: event.path,
-                action: proto_action(event.action) as i32,
-                timestamp_ms: event.timestamp_ms,
-            }],
-        };
-        connection
-            .push_events(batch)
-            .await
-            .map_err(|error| BrokerError::PortLost {
-                message: format!("app refused the event batch: {error}"),
-            })?;
+        tokio::select! {
+            message = port.receive() => {
+                let Some(message) = message else {
+                    // Port closed: the normal session exit (driver
+                    // unloaded or broker shutting down).
+                    return Ok(());
+                };
+                let event = port_protocol::decode_file_event(&message.body)?;
+                let batch = EventBatch {
+                    sequence: sequence.fetch_add(1, Ordering::SeqCst),
+                    events: vec![FileEvent {
+                        watch_id: 0, // D5 subscriptions map events to watches broker-side
+                        path: event.path,
+                        action: proto_action(event.action) as i32,
+                        timestamp_ms: event.timestamp_ms,
+                    }],
+                };
+                connection
+                    .push_events(batch)
+                    .await
+                    .map_err(|error| BrokerError::PortLost {
+                        message: format!("app refused the event batch: {error}"),
+                    })?;
+            }
+            _ = updates.tick() => {
+                poll_live_updates(&mut connection, &watches).await;
+            }
+        }
+    }
+}
+
+/// One live watch-update poll (D4.5): present the ids this broker still
+/// holds; the host answers with the current per-rule verdict, and every
+/// non-accepted watch is dropped broker-side — the same fail-closed
+/// application the revalidation path uses. A poll failure is logged and
+/// never fatal on its own: the push path is the authoritative gate, and
+/// a dead transport surfaces there as the typed `PortLost`.
+async fn poll_live_updates(connection: &mut BrokerConnection, watches: &WatchRules) {
+    let ids = watches.ids();
+    if ids.is_empty() {
+        return;
+    }
+    match connection
+        .poll_watch_updates(WatchUpdateRequest { watch_ids: ids })
+        .await
+    {
+        Ok(response) => apply_decisions(watches, &response.decisions),
+        Err(error) => tracing::warn!(
+            error = %error,
+            "live watch-update poll failed; the push path remains the authoritative gate"
+        ),
     }
 }
 
@@ -469,5 +528,130 @@ mod tests {
             Err(BrokerError::ProtocolMismatch { .. })
         ));
         assert!(decode_hello(&hello_body(port_protocol::PROTOCOL_VERSION as u64)).is_ok());
+    }
+
+    /// D4.5 integration: the live watch-update poll over the real
+    /// transport. The app serves a real endpoint; the session runs the
+    /// real production loop over a held-open fake port; the host
+    /// revokes a watch mid-session and the broker's table drops it
+    /// within one poll cadence — with no reconnect in the log.
+    #[cfg(unix)]
+    mod live {
+        use super::*;
+        use std::time::Instant;
+
+        use soryn_ipc::brokerpb::broker::WatchRule as IpcWatchRule;
+        use soryn_ipc::serve_broker_at;
+        use soryn_ipc::BrokerHealth;
+        use soryn_ipc::BrokerLogEntry;
+        use soryn_ipc::BrokerService;
+        use soryn_ipc::BrokerState;
+        use soryn_ipc::InMemoryWatchRules;
+
+        /// A port that stays open: the hello is scripted, then silence
+        /// until the test drops the sender (the port close is the
+        /// session's normal exit).
+        struct HeldPort {
+            inbound: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<InboundMessage>>,
+        }
+
+        impl FilterPort for HeldPort {
+            fn send<'a>(
+                &'a self,
+                _body: &'a [u8],
+                _timeout: Duration,
+            ) -> PortFuture<'a, Result<Vec<u8>, BrokerError>> {
+                Box::pin(std::future::ready(Ok(Vec::new())))
+            }
+
+            fn receive<'a>(&'a self) -> PortFuture<'a, Option<InboundMessage>> {
+                Box::pin(async move { self.inbound.lock().await.recv().await })
+            }
+        }
+
+        async fn wait_until(predicate: impl Fn() -> bool, what: &str) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !predicate() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn a_revoked_watch_is_dropped_live_without_reconnect() {
+            let rules = Arc::new(InMemoryWatchRules::new());
+            rules.grant(1);
+            rules.grant(2);
+            let state = Arc::new(BrokerState::new());
+            let endpoint = soryn_ipc::BrokerEndpoint::UnixSocket(soryn_ipc::unique_unix_path(
+                "soryn-session-live-update",
+            ));
+            serve_broker_at(
+                endpoint.clone(),
+                BrokerService::new(state.clone(), rules.clone()),
+                BrokerHealth::new(state.clone()),
+            )
+            .expect("uds serving works on this platform");
+
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let port: Arc<dyn FilterPort> = Arc::new(HeldPort {
+                inbound: tokio::sync::Mutex::new(rx),
+            });
+            tx.send(InboundMessage {
+                body: hello_body(port_protocol::PROTOCOL_VERSION as u64),
+            })
+            .expect("hello scripted");
+
+            let watches = Arc::new(WatchRules::new());
+            watches.insert(IpcWatchRule {
+                watch_id: 1,
+                path: "/a".into(),
+                subtree: true,
+            });
+            watches.insert(IpcWatchRule {
+                watch_id: 2,
+                path: "/b".into(),
+                subtree: true,
+            });
+
+            let session = tokio::spawn(run_session(
+                port,
+                endpoint,
+                "soryn-broker-live-update-test",
+                watches.clone(),
+                Duration::from_secs(5),
+            ));
+
+            // Revalidation completes: both watches accepted.
+            wait_until(|| state.is_initialized(), "revalidation").await;
+            assert_eq!(state.accepted_watch_count(), 2);
+
+            // The host revokes watch 2 mid-session — no reconnect.
+            rules.revoke(2);
+
+            // The session's live poll drops the watch broker-side within
+            // one WATCH_UPDATE_POLL cadence.
+            wait_until(
+                || watches.ids() == vec![1],
+                "the live revocation to reach the broker's table",
+            )
+            .await;
+            assert_eq!(watches.len(), 1);
+            assert_eq!(watches.snapshot()[0].watch_id, 1);
+
+            // Exactly one Connect in the audit log: the revocation took
+            // effect without a reconnect (the D2 deviation, closed).
+            let connected = state
+                .log()
+                .iter()
+                .filter(|entry| matches!(entry, BrokerLogEntry::Connected { .. }))
+                .count();
+            assert_eq!(connected, 1);
+
+            // Port closes; the session exits the normal way.
+            drop(tx);
+            let result = session.await.expect("session task joins without panicking");
+            assert_eq!(result, Ok(()));
+        }
     }
 }

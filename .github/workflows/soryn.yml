@@ -217,6 +217,40 @@ jobs:
           export PATH="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin:$PATH"
           cargo check -p soryn-ipc -p soryn-lab -p soryn-plugins -p soryn-fsevents -p soryn-broker
 
+  # Stage-4 D4.3: the attestation-signing pipeline's certificate-free
+  # gate. Every check is dry by construction (see driver/signing/dry_run.py):
+  # config/INF consistency, altitude-request guard, altitude rewrite
+  # round-trip, CAB naming, DDF/command rendering, runbook agreement, and a
+  # staging round-trip on a synthetic build. No signing, no network, no EV
+  # certificate — those are owner actions on the signing host.
+  soryn-signing-dryrun:
+    name: signing pipeline dry-run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # tomllib requires 3.11+; pin so the job does not depend on the
+      # runner image's default python.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Pipeline unit tests
+        run: python3 driver/signing/tests.py
+
+      - name: Dry run (all certificate-free checks)
+        run: python3 driver/signing/cli.py dry-run
+
+      - name: Runbook verification (docs/driver vs pipeline)
+        run: python3 driver/signing/cli.py verify-runbook
+
+      # Stage-4 D4.4: the driver download's layout contract — package
+      # round-trip (unsigned + signed layouts), tamper rejection,
+      # checksum sidecar, and instruction/runbook agreement. Same
+      # certificate-free discipline as the signing dry-run above.
+      - name: Distribution packaging tests
+        run: python3 driver/distribution/tests.py
+
   # Stage-3 D5: compile-only WDK build of the C minifilter. Gated inside
   # the job to driver/workflow changes so Rust-only PRs never pay for it
   # (the workflow-level path filter only gates the soryn/** tree). The
@@ -224,11 +258,73 @@ jobs:
   # any cargo-produced object, so the mixed-ABI assert above stays
   # meaningful. SignMode=Off — no signing in CI, no signing claims; load,
   # Verifier, and HVCI are owner-VM gates.
+  soryn-harness:
+    name: driver validation harness (dry-run)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: gate
+        name: Gate to driver/workflow changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            git fetch --no-tags origin "${{ github.base_ref }}"
+            changed="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" \
+              | grep -E '^(driver/|\.github/workflows/soryn\.yml)' || true)"
+          else
+            before="${{ github.event.before }}"
+            if [[ -z "$before" || "$before" == 0000000000000000000000000000000000000000 ]]; then
+              changed="driver/"   # new branch: validate the tree
+            else
+              changed="$(git diff --name-only "$before" HEAD \
+                | grep -E '^(driver/|\.github/workflows/soryn\.yml)' || true)"
+            fi
+          fi
+          if [[ -n "$changed" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Pester 5 is not preinstalled on the runner images; pin the floor.
+      - name: Install Pester
+        if: steps.gate.outputs.run == 'true'
+        shell: pwsh
+        run: Install-Module -Name Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force -SkipPublisherCheck
+
+      # The plan builders are pure, so the suite runs without a VM: it asserts
+      # the exact commands against the docs/driver runbooks.
+      - name: Harness unit tests (Pester)
+        if: steps.gate.outputs.run == 'true'
+        shell: pwsh
+        run: |
+          Import-Module Pester -MinimumVersion 5.5.0
+          $config = New-PesterConfiguration
+          $config.Run.Path = 'driver/harness/tests'
+          $config.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $config -CI
+
+      # Plan mode: every stage of every runbook, printed with its source,
+      # executing nothing. Proves the whole matrix plans clean end to end.
+      - name: Harness dry-run plan (all stages)
+        if: steps.gate.outputs.run == 'true'
+        shell: pwsh
+        run: |
+          pwsh driver/harness/Invoke-SorynValidation.ps1 -Stage all -DryRun
+          pwsh driver/harness/Invoke-SorynValidation.ps1 -ListStages
+
   soryn-wdk:
     name: WDK minifilter compile
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+        # Full history: the gate below diffs against the merge base with
+        # the PR's base branch, which a shallow clone cannot compute —
+        # the diff failed silently and the build step never ran.
+        with:
+          fetch-depth: 0
 
       - id: gate
         name: Gate to driver/workflow changes
@@ -271,10 +367,21 @@ jobs:
       - name: Add MSBuild to PATH
         if: steps.gate.outputs.build == 'true'
         uses: microsoft/setup-msbuild@v2
+        with:
+          # 64-bit MSBuild: the WDK INF-verifier task loads
+          # <arch>\InfVerif.dll matching the host bitness, and the pinned
+          # WDK NuGet package ships only the x64 build of that DLL.
+          msbuild-architecture: x64
 
       - name: Build the minifilter (compile-only, unsigned)
         if: steps.gate.outputs.build == 'true'
-        run: msbuild driver\sorynfs\sorynfs.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=WindowsKernelModeDriver10.0 /p:SignMode=Off /p:WindowsTargetPlatformVersion=10.0.26100.6584 /m
+        run: >
+          msbuild driver\sorynfs\sorynfs.vcxproj /p:Configuration=Release /p:Platform=x64
+          /p:PlatformToolset=WindowsKernelModeDriver10.0 /p:SignMode=Off
+          /p:WindowsTargetPlatformVersion=10.0.26100.0
+          /p:TrackFileAccess=false
+          "/p:InfToolPath=${{ github.workspace }}\driver\packages\Microsoft.Windows.WDK.x64.10.0.26100.6584\c\bin\10.0.26100.0\x64\"
+          /m
 
       - name: Upload the driver artifact
         if: steps.gate.outputs.build == 'true'

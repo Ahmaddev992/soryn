@@ -8,10 +8,13 @@ distribution.
 | Doc | What it gates |
 |---|---|
 | [`signing-ladder.md`](signing-ladder.md) | Test-signing now; attestation signing = distribution gate; WHQL/HLK only if ever needed |
+| [`signing-pipeline.md`](signing-pipeline.md) | Stage-4 D4.3: the executable attestation pipeline (altitude flow, CAB staging, catalog production, post-signing integrity) — dry-runnable without the EV certificate |
+| [`distribution.md`](distribution.md) | Stage-4 D4.4: the optional driver download's package layout — one definition shared by the CI build and the attestation-signed build |
 | [`rollback-runbook.md`](rollback-runbook.md) | Clean unload → driver-package removal → service deletion, with the automatic fallback keeping the product whole |
 | [`verifier-matrix.md`](verifier-matrix.md) | Driver Verifier staged matrix (Special Pool … Deadlock Detection; Low-Resources as a separate pass) |
 | [`hvci-checklist.md`](hvci-checklist.md) | HVCI/Memory-Integrity compatibility (Nx pool, no WX sections, Code Integrity watch) |
 | [`kernel-debug-vm.md`](kernel-debug-vm.md) | Disposable Hyper-V test VM, snapshot-per-stage discipline, WinDbg named-pipe kernel debugging |
+| [`driver/harness/`](../../driver/harness/README.md) | Stage-4 D4.1 validation harness — every runbook step scripted; re-run the VM pass as one command, dry-run/plan mode runs in CI |
 | [`sysimage-cold-start.md`](../sysimage-cold-start.md) | Julia sysimage cold-start measurement (stage-2 deferral), measured against the lab sidecar |
 
 ## Naming (reconciled with D5)

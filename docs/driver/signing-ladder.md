@@ -62,6 +62,12 @@ same Partner Center hardware account as rung 3.
 
 ## Rung 3 — attestation signing (distribution gate)
 
+The executable pipeline for this rung lives in `driver/signing/` and is
+documented in [`signing-pipeline.md`](signing-pipeline.md): altitude-request
+rendering, INF altitude rewrite, submission staging + DDF, catalog
+production plan, and post-signing integrity verification. It dry-runs in
+CI (`soryn-signing-dryrun` job) without the EV certificate.
+
 Requires, before anything else:
 
 1. Organization enrolled in the **Windows Hardware Developer Program**

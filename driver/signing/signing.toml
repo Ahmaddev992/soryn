@@ -1,0 +1,48 @@
+# SORYN attestation-signing pipeline configuration (stage-4 D4.3).
+#
+# Owner-facing fields are filled by the owner (EV certificate subject,
+# contact email, the altitude Microsoft assigns). Everything else is
+# pipeline wiring that must stay in sync with the INF and the runbooks
+# in docs/driver/ — the pipeline verifies this (see `verify-runbook`).
+
+[driver]
+# Filter / service name — must match the INF `AddService` directive
+# (docs/driver/rollback-runbook.md "Names" table reconciles against it).
+name = "sorynfs"
+# Source INF in-tree; the .sys/.pdb/.cat are build outputs (the soryn-wdk
+# CI job produces the .sys with SignMode=Off; Inf2Cat produces the .cat).
+inf = "driver/sorynfs/sorynfs.inf"
+sys = "sorynfs.sys"
+pdb = "sorynfs.pdb"
+catalog = "sorynfs.cat"
+
+[altitude]
+# DEVELOPMENT/TEST placeholder currently in the INF. A production altitude
+# is allocated by Microsoft on request (email to fsfcomm@microsoft.com,
+# ~30 business days) — see README.md and `altitude-request`.
+placeholder = "389999"
+
+[altitude_request]
+# Every field below is required by Microsoft's altitude-request process;
+# `altitude-request` refuses to render the email while any is empty.
+# Fields not yet known to the owner stay empty until they send the email.
+company_name = ""
+contact_email = ""
+product_name = "SORYN"
+product_url = ""
+product_description = "SORYN real-time file awareness minifilter: reports file-system events to the SORYN user-mode broker over a filter communication port to power on-device file search and automation."
+filter_filename = "sorynfs.sys"
+filter_type = "FileSystem"
+filter_start_type = "Demand"
+# Confirm the exact group name against Microsoft's "Load order groups and
+# altitudes for minifilter drivers" table before sending the request.
+load_order_group = "FSFilter Activity Monitor"
+requested_altitude = ""
+additional_information = "None"
+
+[partner_center]
+# Submission naming: no special characters, < 40 chars (CAB submission
+# directory rules per the attestation signing doc).
+product_name = "SORYN FS Events Minifilter"
+requested_signatures = "Windows 10 and 11 desktop"
+timestamp_server = "http://timestamp.digicert.com"

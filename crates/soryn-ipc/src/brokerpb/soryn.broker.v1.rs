@@ -154,6 +154,20 @@ pub struct PushEventsResponse {
     #[prost(uint64, tag = "1")]
     pub accepted: u64,
 }
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WatchUpdateRequest {
+    /// The watch ids the broker currently holds, for a per-rule verdict.
+    #[prost(uint64, repeated, tag = "1")]
+    pub watch_ids: ::prost::alloc::vec::Vec<u64>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WatchUpdateResponse {
+    /// One decision per requested watch id, same order.
+    #[prost(message, repeated, tag = "1")]
+    pub decisions: ::prost::alloc::vec::Vec<WatchDecision>,
+}
 /// Generated client implementations.
 pub mod broker_client {
     #![allow(
@@ -298,6 +312,36 @@ pub mod broker_client {
                 .insert(GrpcMethod::new("soryn.broker.v1.Broker", "PushEvents"));
             self.inner.unary(req, path, codec).await
         }
+        /// Live watch-rule updates (D4.5): the broker polls this while
+        /// connected, presenting the watch ids it currently holds; the host
+        /// answers with the current per-rule verdict — the same decisions
+        /// Connect returns, without a reconnect. A host-side revocation takes
+        /// effect at the next poll: the broker drops the watch and stops
+        /// pushing its events, fail-closed. Stateless and idempotent (the
+        /// host validates against its live authority; no update history is
+        /// kept). Does not arm or re-arm the transport — the health gate
+        /// stays tied to Connect.
+        pub async fn poll_watch_updates(
+            &mut self,
+            request: impl tonic::IntoRequest<super::WatchUpdateRequest>,
+        ) -> std::result::Result<tonic::Response<super::WatchUpdateResponse>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/soryn.broker.v1.Broker/PollWatchUpdates",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("soryn.broker.v1.Broker", "PollWatchUpdates"));
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -332,6 +376,19 @@ pub mod broker_server {
             &self,
             request: tonic::Request<super::EventBatch>,
         ) -> std::result::Result<tonic::Response<super::PushEventsResponse>, tonic::Status>;
+        /// Live watch-rule updates (D4.5): the broker polls this while
+        /// connected, presenting the watch ids it currently holds; the host
+        /// answers with the current per-rule verdict — the same decisions
+        /// Connect returns, without a reconnect. A host-side revocation takes
+        /// effect at the next poll: the broker drops the watch and stops
+        /// pushing its events, fail-closed. Stateless and idempotent (the
+        /// host validates against its live authority; no update history is
+        /// kept). Does not arm or re-arm the transport — the health gate
+        /// stays tied to Connect.
+        async fn poll_watch_updates(
+            &self,
+            request: tonic::Request<super::WatchUpdateRequest>,
+        ) -> std::result::Result<tonic::Response<super::WatchUpdateResponse>, tonic::Status>;
     }
     #[derive(Debug)]
     pub struct BrokerServer<T> {
@@ -480,6 +537,49 @@ pub mod broker_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = PushEventsSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/soryn.broker.v1.Broker/PollWatchUpdates" => {
+                    #[allow(non_camel_case_types)]
+                    struct PollWatchUpdatesSvc<T: Broker>(pub Arc<T>);
+                    impl<T: Broker> tonic::server::UnaryService<super::WatchUpdateRequest>
+                    for PollWatchUpdatesSvc<T> {
+                        type Response = super::WatchUpdateResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::WatchUpdateRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Broker>::poll_watch_updates(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = PollWatchUpdatesSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

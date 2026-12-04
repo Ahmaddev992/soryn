@@ -51,7 +51,7 @@ SorynFsConnectNotify(
     _In_ PVOID ServerPortCookie,
     _In_reads_bytes_opt_(SizeOfContext) PVOID ConnectionContext,
     _In_ ULONG SizeOfContext,
-    _Outptr_result_maybenull_ PFLT_PORT *ConnectionCookie
+    _Outptr_result_maybenull_ PVOID *ConnectionPortCookie
     )
 {
     NTSTATUS status;
@@ -60,7 +60,7 @@ SorynFsConnectNotify(
     UNREFERENCED_PARAMETER(ConnectionContext);
     UNREFERENCED_PARAMETER(SizeOfContext);
 
-    *ConnectionCookie = NULL;
+    *ConnectionPortCookie = NULL;
 
     ExAcquireFastMutex(&g_SorynFs.ClientMutex);
     if (!g_SorynFs.ClientConnected && !g_SorynFs.Unloading) {
@@ -115,6 +115,7 @@ SorynFsDisconnectNotify(
  */
 static NTSTATUS
 SorynFsMessageNotify(
+    _In_opt_ PVOID PortCookie,
     _In_reads_bytes_opt_(InputBufferLength) PVOID PortBuffer,
     _In_ ULONG InputBufferLength,
     _Out_writes_bytes_to_opt_(OutputBufferLength, *ReturnOutputBufferLength) PVOID OutputBuffer,
@@ -127,6 +128,7 @@ SorynFsMessageNotify(
     USHORT kind;
 
     *ReturnOutputBufferLength = 0;
+    UNREFERENCED_PARAMETER(PortCookie);
     UNREFERENCED_PARAMETER(OutputBuffer);
     UNREFERENCED_PARAMETER(OutputBufferLength);
 
@@ -292,7 +294,7 @@ SorynFsPreCreate(
  * link count reached zero (queried — Parameters.Cleanup carries no
  * attributes), MODIFIED otherwise: content became final.
  */
-static VOID
+static FLT_POSTOP_CALLBACK_STATUS
 SorynFsPostCleanup(
     _Inout_ PFLT_CALLBACK_DATA Data,
     _In_ PCFLT_RELATED_OBJECTS FltObjects,
@@ -309,13 +311,13 @@ SorynFsPostCleanup(
     UNREFERENCED_PARAMETER(CompletionContext);
 
     if (FlagOn(Flags, FLTFL_POST_OPERATION_DRAINING)) {
-        return;
+        return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
     status = FltGetFileNameInformation(
         Data, FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &nameInfo);
     if (!NT_SUCCESS(status)) {
-        return;
+        return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
     RtlZeroMemory(&linkInfo, sizeof(linkInfo));
@@ -326,7 +328,7 @@ SorynFsPostCleanup(
         sizeof(linkInfo),
         FileStandardLinkInformation,
         &returned);
-    if (NT_SUCCESS(status) && linkInfo.NumberOfLinks == 0) {
+    if (NT_SUCCESS(status) && linkInfo.TotalNumberOfLinks == 0) {
         action = SORYN_PORT_FILE_ACTION_DELETED;
     } else {
         action = SORYN_PORT_FILE_ACTION_MODIFIED;
@@ -334,6 +336,7 @@ SorynFsPostCleanup(
 
     SorynFsRecordEvent(action, nameInfo);
     FltReleaseFileNameInformation(nameInfo);
+    return FLT_POSTOP_FINISHED_PROCESSING;
 }
 
 /*
@@ -460,7 +463,6 @@ static const FLT_REGISTRATION SorynFsRegistration = {
     SorynFsInstanceTeardownStart,     /* InstanceTeardownStartCallback */
     SorynFsInstanceTeardownComplete,  /* InstanceTeardownCompleteCallback */
     NULL,                             /* GenerateFileNameCallback */
-    NULL,                             /* GenerateDestinationFileNameCallback */
     NULL,                             /* NormalizeNameComponentCallback */
     NULL,                             /* NormalizeContextCleanupCallback */
     NULL,                             /* TransactionNotificationCallback */
@@ -492,7 +494,11 @@ SorynFsUnload(
     InterlockedExchange(&g_SorynFs.Unloading, TRUE);
 
     if (g_SorynFs.ServerPort != NULL) {
-        FltCloseServerPort(g_SorynFs.Filter, &g_SorynFs.ServerPort);
+        /* FltCloseCommunicationPort — the server-port closer in this
+         * WDK (there is no FltCloseServerPort) — takes the handle by
+         * value, so the unload path clears it itself: single-shot. */
+        FltCloseCommunicationPort(g_SorynFs.ServerPort);
+        g_SorynFs.ServerPort = NULL;
     }
 
     /* Flush pending slots; enqueues refuse while Unloading. */
