@@ -52,6 +52,7 @@ mod review_store;
 mod runtime;
 mod sandbox;
 mod signature;
+mod split;
 
 #[cfg(feature = "catalog-download")]
 pub use catalog::HttpsCatalogFetcher;
@@ -97,6 +98,10 @@ pub use signature::{
     classify_package, parse_signature, sign_package, signature_sidecar_name, verify_package,
     PackageSignature, PackageTrust, PublisherTrustStore, TrustDeficiency, TrustedPublisher,
     SIGNATURE_EXTENSION,
+};
+pub use split::{
+    attribute_split, CurrencyTotals, PurchaseRecord, SplitAttribution, SplitSummary,
+    CREATOR_SHARE_BPS, PLATFORM_SHARE_BPS,
 };
 // The hardened Windows spawn path is part of the crate's public API: the
 // desktop assembly (stage-2 D6/shell wiring) selects it there. Compile-tested
