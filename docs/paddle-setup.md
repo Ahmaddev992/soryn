@@ -33,6 +33,10 @@ receipts — happens on Paddle's hosted page, as merchant of record.
 question (recommended default carried in the 0.2 spec's decision table)
 is not confirmed, and nothing in the app or docs may state a price.
 
+> **PLACEHOLDER (stage-1 D1.3):** the final Pro price line lands here
+> when the owner decision records it — no price is invented before
+> then.
+
 While testing, configure a **clearly-test placeholder price** in the
 Paddle Sandbox dashboard — e.g. an amount you would never ship, so a
 screenshot can't be mistaken for a price announcement. Suggested
