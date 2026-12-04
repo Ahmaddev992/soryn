@@ -213,34 +213,18 @@ pub struct InstallOutcome {
     pub updated: bool,
 }
 
-/// Install a catalog entry. Every argument is bytes or paths already
-/// resolved by the caller — this function never fetches.
-///
-/// The gate order is the acceptance criterion, enforced in one sequence:
-///
-/// 1. **Digest gate** — SHA-256 of `package_bytes` must equal
-///    `entry.package_sha256`, before any parsing or disk access.
-/// 2. **Structural parse** — magic, format version, framing, header.
-/// 3. **Publisher signature gate** — [`verify_package`] against the
-///    trust store. A catalog install without a sidecar is refused typed:
-///    the D7.2 helper-process path exists for plugins the user
-///    sideloads, not for what the first-party catalog vouches for.
-/// 4. **Identity agreement** — the packed manifest's name and version
-///    must equal the catalog entry's, so a listing that claims one
-///    plugin and ships another fails even with both signatures valid.
-/// 5. **Atomic write** — unpack to a temp directory, rename into place;
-///    a failure never leaves a half-install (the D5.6 temp-then-move
-///    rule applied to plugins).
-/// 6. **Registry update** — `installed.json` records the install.
-#[allow(clippy::too_many_arguments)]
-pub fn install_from_catalog(
+/// The verification gates a catalog install runs before any write —
+/// digest → structural parse → publisher signature → identity
+/// agreement — extracted so the bulk path (D8.3) and the single install
+/// path cannot drift into divergent gate orders. Pure: bytes in,
+/// publisher id out, no disk access. Returns the trusted publisher id
+/// the install record should carry.
+pub fn verify_entry_gates(
     entry: &CatalogEntry,
     package_bytes: &[u8],
     sig_bytes: Option<&[u8]>,
     trusted: &PublisherTrustStore,
-    plugin_dir: &Path,
-    now_unix: u64,
-) -> Result<InstallOutcome, PluginError> {
+) -> Result<String, PluginError> {
     // Gate 0: the entry name is the install path — a hostile listing
     // must not be able to turn it into a traversal.
     validate_install_name(&entry.name)?;
@@ -275,6 +259,31 @@ pub fn install_from_catalog(
             found_version: package.metadata.plugin_version.clone(),
         });
     }
+    Ok(publisher)
+}
+
+/// Install a catalog entry. Every argument is bytes or paths already
+/// resolved by the caller — this function never fetches.
+///
+/// The gate order is the acceptance criterion, enforced in one sequence:
+/// the four verification gates of [`verify_entry_gates`], then the
+/// write-phase gates:
+///
+/// 5. **Atomic write** — unpack to a temp directory, rename into place;
+///    a failure never leaves a half-install (the D5.6 temp-then-move
+///    rule applied to plugins).
+/// 6. **Registry update** — `installed.json` records the install.
+#[allow(clippy::too_many_arguments)]
+pub fn install_from_catalog(
+    entry: &CatalogEntry,
+    package_bytes: &[u8],
+    sig_bytes: Option<&[u8]>,
+    trusted: &PublisherTrustStore,
+    plugin_dir: &Path,
+    now_unix: u64,
+) -> Result<InstallOutcome, PluginError> {
+    let digest = sha256_hex(package_bytes);
+    let publisher = verify_entry_gates(entry, package_bytes, sig_bytes, trusted)?;
 
     // Gate 5: atomic install. Unpack to a temp directory, swap into
     // place, then store the package bytes and sidecar beside the
