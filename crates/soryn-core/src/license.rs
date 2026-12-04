@@ -136,9 +136,36 @@ impl LicenseValidator {
         now_unix: u64,
     ) -> Result<LicensePayload, LicenseError> {
         let raw = std::fs::read(path)?;
+        self.validate_bytes(&raw, now_unix)
+    }
+
+    /// Strict validation over in-memory bytes — the import path (D6.5)
+    /// validates a picked file's or pasted text's contents *before*
+    /// anything is written to disk. Same parse/verify/expiry contract as
+    /// [`Self::validate`].
+    pub fn validate_bytes(
+        &self,
+        raw: &[u8],
+        now_unix: u64,
+    ) -> Result<LicensePayload, LicenseError> {
         let file: LicenseFile =
-            serde_json::from_slice(&raw).map_err(|e| LicenseError::Malformed(e.to_string()))?;
+            serde_json::from_slice(raw).map_err(|e| LicenseError::Malformed(e.to_string()))?;
         self.verify_payload(&file, now_unix)
+    }
+
+    /// Full evaluation over in-memory bytes — the byte counterpart of
+    /// [`Self::evaluate`], for callers holding the document rather than
+    /// a path (the D6.5 import flow's re-evaluation).
+    pub fn evaluate_bytes(&self, raw: &[u8], now_unix: u64) -> LicenseState {
+        match self.validate_bytes(raw, now_unix) {
+            Ok(payload) => LicenseState::Pro {
+                license_id: payload.license_id,
+                expires_at: payload.expires_at,
+            },
+            Err(_) => LicenseState::Free {
+                reason: FreeReason::Malformed("invalid license document".to_string()),
+            },
+        }
     }
 
     /// Full evaluation with graceful reversion: every failure mode — absent,

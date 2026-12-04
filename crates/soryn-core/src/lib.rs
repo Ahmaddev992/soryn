@@ -7,6 +7,7 @@
 //! a trace the shell can show in the plan/execute/result strip.
 
 pub mod capability;
+pub mod checkout;
 pub mod config_path;
 pub mod engine;
 pub mod entitlement;
@@ -19,6 +20,11 @@ pub mod settings;
 
 pub use capability::{
     parse_input, CapabilityMetadata, HandlerFn, HandlerFuture, RegisteredCapability,
+};
+pub use checkout::{
+    import_license_bytes, open_checkout, resolve_checkout_url, tier_after_import, CheckoutError,
+    CheckoutOutcome, ImportError, ImportOutcome, LicenseDestination, CHECKOUT_URL_ENV,
+    CHECKOUT_URL_KEY,
 };
 pub use engine::{ExecutionRecord, ExecutionReport, Executor, RunStatus, StepOutcome};
 pub use entitlement::{EntitlementState, Entitlements};

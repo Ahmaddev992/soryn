@@ -21,6 +21,13 @@ toml_edit = "0.22"
 # Typed deserialization of the `[settings]` section (same TOML stack the
 # stage-5 model config uses in soryn-ai).
 toml = "0.8"
+# D6.5: checkout-URL validation (scheme allowlist before the URL is
+# handed to the OS browser launcher) — parse, never fetch.
+url = "2"
+# D6.5: open the Paddle checkout page in the user's default browser.
+# The app's only network touch, performed by the OS — no HTTP client
+# links into the binary.
+open = "5"
 
 [dev-dependencies]
 tokio.workspace = true

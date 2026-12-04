@@ -1,5 +1,5 @@
-//! Tier panel state (D6.4): derives what the shell's tier surface shows
-//! from the entitlement state core already resolved at assembly.
+//! Tier panel state (D6.4/D6.5): derives what the shell's tier surface
+//! shows from the entitlement state core already resolved at assembly.
 //!
 //! Pure view-model, widget-free — the iced projection lives in
 //! `crate::shell`. Nothing here enforces or lifts the tier gate: the
@@ -12,22 +12,39 @@
 //! derive from the live capability catalog's `required_tier` metadata —
 //! never hardcoded — so the panel can only ever promise what the
 //! registry actually registers. Every degraded state says data access
-//! is unchanged. No price appears anywhere; the upgrade action renders
-//! a "purchase not yet available" notice and is the single integration
-//! point D6.5 replaces.
+//! is unchanged. No price appears anywhere; the upgrade action opens
+//! the configured external checkout (D6.5) in the user's default
+//! browser, and the import action activates a purchased license file —
+//! the app never sees payment data, only the signed license file.
 
 use soryn_core::{CapabilityMetadata, Entitlements, FreeReason, Tier};
 
-/// How the upgrade action last responded. The notice state is the
-/// reserved integration point: D6.5 replaces the handler's body with
-/// external checkout, nothing else changes.
+/// How the upgrade/import actions last responded (D6.5). Each state
+/// maps to a visible line in the panel; nothing here mutates the tier.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UpgradeState {
     /// Nothing pressed yet (or the panel was reopened).
     #[default]
     Idle,
-    /// Pressed; purchase is not available yet — show the notice.
-    NoticeShown,
+    /// The upgrade press opened the configured external checkout in the
+    /// user's default browser. The panel tells the user to return here
+    /// and import the license file the purchase fulfills.
+    CheckoutOpened,
+    /// The upgrade press could not start checkout; the reason is typed
+    /// and rendered honestly (not configured / invalid URL / no browser).
+    CheckoutFailed(String),
+    /// A license import verified and installed; the tier flipped to Pro.
+    LicenseInstalled {
+        license_id: String,
+        expires_at: Option<u64>,
+    },
+    /// A license import was rejected; the typed reason is rendered.
+    /// The install stays on free tier with data access unchanged.
+    ImportRejected(String),
+    /// A file-picker import was attempted but the picked file could not
+    /// be read (permissions, removal mid-pick). Distinct from a license
+    /// rejection: the file never got far enough to be judged.
+    ImportUnreadable(String),
 }
 
 /// What the panel renders, derived once from the entitlement snapshot.
@@ -65,6 +82,10 @@ pub struct TierPanel {
     pub settings_tier: Tier,
     pub contents: TierContents,
     pub upgrade: UpgradeState,
+    /// The paste-a-license input's draft (D6.5). Widget input state,
+    /// kept beside the panel it belongs to; the submit path validates
+    /// it as license bytes, never as text to trust.
+    pub paste_draft: String,
 }
 
 impl TierPanel {
@@ -89,6 +110,7 @@ impl TierPanel {
             settings_tier,
             contents: TierContents::default(),
             upgrade: UpgradeState::Idle,
+            paste_draft: String::new(),
         }
     }
 
@@ -171,17 +193,77 @@ impl TierPanel {
         }
     }
 
-    /// The upgrade button's press response: the notice state. Pure so
+    /// The upgrade button's press response: the shell resolves and opens
+    /// the configured external checkout; the outcome lands here. Pure so
     /// the shell's `Message::UpgradeRequested` arm is one call.
-    pub fn upgrade_requested(&mut self) {
-        self.upgrade = UpgradeState::NoticeShown;
+    pub fn checkout_opened(&mut self, outcome: soryn_core::CheckoutOutcome) {
+        self.upgrade = match outcome {
+            soryn_core::CheckoutOutcome::Opened => UpgradeState::CheckoutOpened,
+            soryn_core::CheckoutOutcome::Failed(e) => UpgradeState::CheckoutFailed(e.to_string()),
+        };
     }
 
-    /// The notice shown after the upgrade press. One string, one place —
-    /// D6.5 replaces the handler, and this copy retires with it.
-    pub fn upgrade_notice() -> &'static str {
-        "Purchase is not available yet. SORYN Pro activation will arrive \
-         in a future release — this screen is where you will activate."
+    /// A license import's outcome lands here — installed flips the
+    /// panel's own display (the next tier-state read confirms it), a
+    /// rejection renders typed. Pure state transition.
+    pub fn import_finished(&mut self, outcome: &soryn_core::ImportOutcome) {
+        self.upgrade = match outcome {
+            soryn_core::ImportOutcome::Installed {
+                license_id,
+                expires_at,
+            } => UpgradeState::LicenseInstalled {
+                license_id: license_id.clone(),
+                expires_at: *expires_at,
+            },
+            soryn_core::ImportOutcome::Rejected(e) => UpgradeState::ImportRejected(e.to_string()),
+        };
+    }
+
+    /// A picked file could not be read at all (before license judgment).
+    pub fn import_unreadable(&mut self, reason: String) {
+        self.upgrade = UpgradeState::ImportUnreadable(reason);
+    }
+
+    /// The paste input changed.
+    pub fn paste_changed(&mut self, draft: String) {
+        self.paste_draft = draft;
+    }
+
+    /// The paste submit: the draft's bytes for the validator, or `None`
+    /// when the draft is empty/whitespace (nothing to judge).
+    pub fn pasted_bytes(&self) -> Option<Vec<u8>> {
+        let trimmed = self.paste_draft.trim();
+        (!trimmed.is_empty()).then(|| trimmed.as_bytes().to_vec())
+    }
+
+    /// The line under the actions for the current [`UpgradeState`].
+    /// One string, one place — the panel renders it verbatim.
+    pub fn upgrade_status_line(&self) -> Option<String> {
+        match &self.upgrade {
+            UpgradeState::Idle => None,
+            UpgradeState::CheckoutOpened => Some(
+                "Checkout opened in your browser. Complete the purchase there, \
+                 then choose “Import license…” here to activate SORYN Pro."
+                    .to_string(),
+            ),
+            UpgradeState::CheckoutFailed(reason) => {
+                Some(format!("Checkout could not be opened: {reason}"))
+            }
+            UpgradeState::LicenseInstalled { license_id, .. } => {
+                let short: String = license_id.chars().take(8).collect();
+                Some(format!(
+                    "License {short}… activated — SORYN Pro is enabled. \
+                     Thank you for supporting local-first AI."
+                ))
+            }
+            UpgradeState::ImportRejected(reason) => Some(format!(
+                "The license was not activated: {reason}. Your files and \
+                 settings are untouched."
+            )),
+            UpgradeState::ImportUnreadable(reason) => {
+                Some(format!("The license file could not be read: {reason}"))
+            }
+        }
     }
 }
 
@@ -369,21 +451,93 @@ mod tests {
         assert_eq!(panel.badge_label(), "Pro");
     }
 
+    /// The upgrade press's response states, each with its rendered line.
     #[test]
-    fn upgrade_press_shows_the_notice_and_changes_nothing_else() {
+    fn checkout_outcome_states_render_honest_lines() {
         let mut panel =
             TierPanel::from_entitlements(&entitlements_free(FreeReason::NoLicenseFile), Tier::Free);
+        assert_eq!(panel.upgrade_status_line(), None, "idle renders nothing");
+
+        panel.checkout_opened(soryn_core::CheckoutOutcome::Opened);
+        assert_eq!(panel.upgrade, UpgradeState::CheckoutOpened);
+        let line = panel.upgrade_status_line().unwrap();
+        assert!(line.contains("browser"), "{line}");
+        assert!(line.contains("Import license"), "{line}");
+
+        panel.checkout_opened(soryn_core::CheckoutOutcome::Failed(
+            soryn_core::CheckoutError::NotConfigured,
+        ));
+        let line = panel.upgrade_status_line().unwrap();
+        assert!(line.contains("could not be opened"), "{line}");
+        assert!(line.contains("no checkout URL"), "{line}");
+    }
+
+    #[test]
+    fn import_installed_flips_the_status_line_with_license_identity() {
+        let mut panel =
+            TierPanel::from_entitlements(&entitlements_free(FreeReason::NoLicenseFile), Tier::Free);
+        panel.import_finished(&soryn_core::ImportOutcome::Installed {
+            license_id: "0f8a6e2c-4b7d-4a1e-9c3f-2d5b8a7e6c4d".to_string(),
+            expires_at: None,
+        });
+        let line = panel.upgrade_status_line().unwrap();
+        assert!(line.contains("License 0f8a6e2c…"), "{line}");
+        assert!(line.contains("Pro is enabled"), "{line}");
+    }
+
+    /// Every rejection renders typed, and every line carries the
+    /// no-lockout promise: files and settings untouched.
+    #[test]
+    fn import_rejections_render_typed_with_data_safety() {
+        let rejections = vec![
+            soryn_core::ImportError::BadSignature,
+            soryn_core::ImportError::Malformed("not json".to_string()),
+            soryn_core::ImportError::Expired {
+                expired_at: 1_760_000_000,
+            },
+            soryn_core::ImportError::NoPublicKey,
+            soryn_core::ImportError::Write("disk full".to_string()),
+            soryn_core::ImportError::BadPublicKey("zz".to_string()),
+        ];
+        for rejection in rejections {
+            let mut panel = TierPanel::from_entitlements(
+                &entitlements_free(FreeReason::NoLicenseFile),
+                Tier::Free,
+            );
+            panel.import_finished(&soryn_core::ImportOutcome::Rejected(rejection.clone()));
+            let line = panel.upgrade_status_line().unwrap();
+            assert!(line.contains("not activated"), "{rejection:?} → {line}");
+            assert!(
+                line.contains("Your files and settings are untouched"),
+                "{rejection:?} → {line}"
+            );
+            // The panel's tier display is unchanged by a rejection.
+            assert!(matches!(panel.display, TierDisplay::Free { .. }));
+        }
+    }
+
+    #[test]
+    fn unreadable_pick_is_distinct_from_license_rejection() {
+        let mut panel =
+            TierPanel::from_entitlements(&entitlements_free(FreeReason::NoLicenseFile), Tier::Free);
+        panel.import_unreadable("permission denied".to_string());
+        let line = panel.upgrade_status_line().unwrap();
+        assert!(line.contains("could not be read"), "{line}");
+        assert!(!line.contains("not activated"), "{line}");
+    }
+
+    /// The upgrade press changes nothing but the action state — the
+    /// tier display, contents, and settings tier are untouched.
+    #[test]
+    fn checkout_press_changes_nothing_else() {
+        let mut panel =
+            TierPanel::from_entitlements(&entitlements_free(FreeReason::NoLicenseFile), Tier::Free)
+                .with_contents(&catalog());
         let before = panel.clone();
-        panel.upgrade_requested();
-        assert_eq!(panel.upgrade, UpgradeState::NoticeShown);
+        panel.checkout_opened(soryn_core::CheckoutOutcome::Opened);
         assert_eq!(panel.display, before.display);
         assert_eq!(panel.contents, before.contents);
         assert_eq!(panel.settings_tier, before.settings_tier);
-        assert_eq!(
-            TierPanel::upgrade_notice(),
-            "Purchase is not available yet. SORYN Pro activation will arrive \
-             in a future release — this screen is where you will activate."
-        );
     }
 
     #[test]
