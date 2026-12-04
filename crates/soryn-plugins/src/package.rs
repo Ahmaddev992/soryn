@@ -333,7 +333,14 @@ fn validate_entry_path(path: &str) -> Result<(), PluginError> {
 }
 
 /// Serialize the full package byte layout from metadata and entries.
-fn render_package(metadata: &PackageMetadata, entries: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+/// Render header + entries into package bytes. Crate-internal so the
+/// review pipeline's tests can forge self-consistent packages (valid
+/// framing, semantically invalid manifest) — the input a malicious
+/// submitter would craft, bypassing `pack_plugin`'s own validation.
+pub(crate) fn render_package(
+    metadata: &PackageMetadata,
+    entries: &BTreeMap<String, Vec<u8>>,
+) -> Vec<u8> {
     let header = serde_json::to_vec(metadata).expect("metadata serializes");
     let mut out = Vec::new();
     out.extend_from_slice(&PACKAGE_MAGIC);
@@ -379,8 +386,9 @@ fn truncated(what: &'static str) -> impl Fn(std::io::Error) -> PluginError {
 }
 
 /// SHA-256 of `bytes`, hex-encoded — the same convention as
-/// `hotreload::plugin_checksum`.
-fn hex_digest(bytes: &[u8]) -> String {
+/// `hotreload::plugin_checksum`. Crate-internal so the review pipeline
+/// (D7.3) digests packages with the same function.
+pub(crate) fn hex_digest(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {

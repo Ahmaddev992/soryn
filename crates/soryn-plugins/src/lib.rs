@@ -47,6 +47,7 @@ mod hotreload;
 mod manifest;
 mod package;
 mod registry;
+pub mod review;
 mod runtime;
 mod sandbox;
 mod signature;
