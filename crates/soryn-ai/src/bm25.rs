@@ -10,10 +10,21 @@
 //! the embedding path carries the semantic load, BM25 carries exact
 //! matches — filenames, error codes, invoice numbers.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::hybrid::{ScoredHit, Scorer};
 use crate::AiResult;
+
+/// One scored hit with the query terms that produced it (D7.1). Same
+/// ranking and score as [`ScoredHit`] — the terms are extra surface,
+/// never a scoring input.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoredMatch {
+    pub doc_id: String,
+    pub score: f32,
+    /// Query terms present in this document, sorted ascending.
+    pub terms: Vec<String>,
+}
 
 /// Default Okapi k1 term-frequency saturation constant.
 pub const DEFAULT_K1: f64 = 1.2;
@@ -119,6 +130,20 @@ impl Bm25Index {
     /// An empty index or a query with no indexed terms returns no hits —
     /// never an error.
     pub fn search(&self, query: &str, limit: usize) -> Vec<ScoredHit> {
+        self.search_with_terms(query, limit)
+            .into_iter()
+            .map(|hit| ScoredHit {
+                doc_id: hit.doc_id,
+                score: hit.score,
+            })
+            .collect()
+    }
+
+    /// The same ranking as [`Bm25Index::search`], with each hit's
+    /// matched query terms surfaced (D7.1 reason lines). Scores come
+    /// from the same accumulation loop `search` projects, so the two
+    /// can never drift; a pinning test in this module asserts it.
+    pub fn search_with_terms(&self, query: &str, limit: usize) -> Vec<ScoredMatch> {
         let doc_count = self.docs.len();
         if doc_count == 0 {
             return Vec::new();
@@ -126,7 +151,9 @@ impl Bm25Index {
         let avg_len = self.total_length as f64 / doc_count as f64;
 
         let mut scores: HashMap<&str, f64> = HashMap::new();
-        for (term, _query_tf) in term_frequencies(query) {
+        // Per-doc matched terms, in sorted (deterministic) order.
+        let mut matched: HashMap<&str, BTreeSet<String>> = HashMap::new();
+        for term in term_frequencies(query).into_keys() {
             let Some(postings) = self.postings.get(&term) else {
                 continue;
             };
@@ -138,14 +165,19 @@ impl Bm25Index {
                 let tf = *tf as f64;
                 let contribution = idf * (tf * (self.k1 + 1.0)) / (tf + norm);
                 *scores.entry(&**doc_id).or_insert(0.0) += contribution;
+                matched.entry(&**doc_id).or_default().insert(term.clone());
             }
         }
 
-        let mut hits: Vec<ScoredHit> = scores
+        let mut hits: Vec<ScoredMatch> = scores
             .into_iter()
-            .map(|(doc_id, score)| ScoredHit {
+            .map(|(doc_id, score)| ScoredMatch {
                 doc_id: doc_id.to_owned(),
                 score: score as f32,
+                terms: matched
+                    .remove(doc_id)
+                    .map(|terms| terms.into_iter().collect())
+                    .unwrap_or_default(),
             })
             .collect();
         hits.sort_by(|a, b| {
@@ -298,5 +330,52 @@ mod tests {
         let hits = scorer.search("hello", 5).expect("bm25 search");
         assert_eq!(hits[0].doc_id, "doc1");
         assert_eq!(scorer.name(), "bm25");
+    }
+
+    /// D7.1 pinning contract: `search_with_terms` ranks and scores
+    /// identically to `search` — the terms are surface, never a scoring
+    /// input. A change to either side that breaks this is a ranking
+    /// regression.
+    #[test]
+    fn search_with_terms_matches_search_exactly() {
+        let mut index = Bm25Index::new();
+        index.add_document("a", "invoice total due invoice amount");
+        index.add_document("b", "vacation photos from lisbon");
+        index.add_document("c", "total vacation budget");
+
+        let plain = index.search("invoice vacation total", 10);
+        let with = index.search_with_terms("invoice vacation total", 10);
+        assert_eq!(plain.len(), with.len());
+        for (hit, match_hit) in plain.iter().zip(&with) {
+            assert_eq!(hit.doc_id, match_hit.doc_id);
+            assert_eq!(hit.score, match_hit.score);
+            assert!(!match_hit.terms.is_empty());
+        }
+    }
+
+    /// Reason-line content is tested against the actual scoring inputs:
+    /// a term appears in `terms` exactly when it contributed BM25 score
+    /// to that document — no more, no less.
+    #[test]
+    fn matched_terms_are_the_scored_terms() {
+        let mut index = Bm25Index::new();
+        index.add_document("a", "invoice total due");
+        index.add_document("b", "unrelated words entirely");
+
+        let hits = index.search_with_terms("invoice total missing", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_id, "a");
+        // "missing" is in the query but not in any doc — it contributed
+        // nothing and must not be listed.
+        assert_eq!(hits[0].terms, vec!["invoice", "total"]);
+        assert!(!hits.iter().any(|hit| hit.doc_id == "b"));
+    }
+
+    #[test]
+    fn terms_are_sorted_and_deduplicated() {
+        let mut index = Bm25Index::new();
+        index.add_document("a", "beta alpha beta alpha");
+        let hits = index.search_with_terms("beta alpha", 10);
+        assert_eq!(hits[0].terms, vec!["alpha", "beta"]);
     }
 }

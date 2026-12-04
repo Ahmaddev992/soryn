@@ -22,7 +22,9 @@ use crate::view::palette::{
     recent_line, slowest_line, CommandPalette, PaletteAction, PaletteEntry, PaletteOutcome,
 };
 use crate::view::plan_strip::{PlanStrip, StripStatus};
-use crate::view::search::{SearchState, SearchStatus};
+use crate::view::search::{
+    group_hits, preview_line, reason_line, FilterField, SearchState, SearchStatus,
+};
 use crate::view::tier::TierPanel;
 use crate::view::usage::{now_ms, UsageLog};
 use serde_json::{json, Value};
@@ -90,6 +92,13 @@ impl ShellState {
         let catalog_backend = Arc::clone(&self.backend);
         let tier_backend = Arc::clone(&self.backend);
         let palette_backend = Arc::clone(&self.backend);
+        // D7.2: the saved searches ride the same boot batch — one local
+        // settings read, no network.
+        let saved_backend = Arc::clone(&self.backend);
+        let saved = Task::perform(saved_backend.saved_searches(), |result| match result {
+            Ok(saved) => Message::SavedSearchesLoaded(saved),
+            Err(_) => Message::SavedSearchesLoaded(Vec::new()),
+        });
         let catalog = Task::perform(catalog_backend.catalog(), |result| match result {
             Ok(catalog) => Message::CatalogLoaded(catalog),
             Err(error) => Message::CatalogFailed(error.to_string()),
@@ -99,7 +108,7 @@ impl ShellState {
             Ok(entries) => Message::PaletteStateLoaded(entries),
             Err(error) => Message::CatalogFailed(error.to_string()),
         });
-        Task::batch([catalog, tier, palette])
+        Task::batch([catalog, tier, palette, saved])
     }
 }
 
@@ -136,6 +145,18 @@ pub enum Message {
     SearchInput(String),
     SearchSubmit,
     SearchDone(Result<SearchResponse, BackendError>),
+    /// D7.2: a scoped-filter input changed (directory / type / after).
+    SearchFilterInput(FilterField, String),
+    /// D7.2: the saved searches loaded from the local settings store
+    /// (pane start, and after each save).
+    SavedSearchesLoaded(Vec<soryn_core::SavedSearch>),
+    /// D7.2: run the named saved search — restores query + filters and
+    /// submits.
+    SavedSearchRun(String),
+    /// D7.2: save the current query + filters under the query's name.
+    SavedSearchSave,
+    /// D7.2: the save's outcome landed (updated list, or typed error).
+    SavedSearchSaved(Result<Vec<soryn_core::SavedSearch>, BackendError>),
     ChatInput(String),
     ChatSubmit,
     ChatDone(Result<ChatResponse, BackendError>),
@@ -328,6 +349,46 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::SearchSubmit => submit_search(state),
+        Message::SearchFilterInput(field, value) => {
+            state.search.filter_changed(field, value);
+            Task::none()
+        }
+        Message::SavedSearchesLoaded(saved) => {
+            state.search.saved_searches_loaded(saved);
+            Task::none()
+        }
+        Message::SavedSearchRun(name) => {
+            // Restores query + filters, then the normal submit path —
+            // one permission bridge, no second search path.
+            if state.search.run_saved_search(&name).is_some() {
+                submit_search(state)
+            } else {
+                Task::none()
+            }
+        }
+        Message::SavedSearchSave => {
+            if !state.search.can_save() {
+                return Task::none();
+            }
+            let request = state.search.current_request();
+            let name = request.query.clone();
+            let backend = Arc::clone(&state.backend);
+            Task::perform(backend.save_search(name, request), |result| {
+                Message::SavedSearchSaved(result)
+            })
+        }
+        Message::SavedSearchSaved(result) => match result {
+            Ok(saved) => {
+                state.search.saved_searches_loaded(saved);
+                Task::none()
+            }
+            // A failed save is visible, not silent — same honesty rule
+            // as every other pane error.
+            Err(error) => {
+                state.search.failed(format!("save failed: {error}"));
+                Task::none()
+            }
+        },
         Message::SearchDone(result) => {
             match &result {
                 Ok(response) => {
@@ -633,12 +694,14 @@ fn summarize_output(value: &Value) -> String {
 }
 
 fn submit_search(state: &mut ShellState) -> Task<Message> {
-    match state.search.submit() {
-        Some(query) => {
-            let backend = Arc::clone(&state.backend);
-            Task::perform(backend.search(query), Message::SearchDone)
-        }
-        None => Task::none(),
+    if state.search.submit().is_some() {
+        // The request carries the query plus the current scoped filters
+        // (D7.2) — exactly what the pane shows, nothing hidden.
+        let request = state.search.current_request();
+        let backend = Arc::clone(&state.backend);
+        Task::perform(backend.search(request), Message::SearchDone)
+    } else {
+        Task::none()
     }
 }
 
@@ -873,6 +936,18 @@ fn search_pane(state: &ShellState) -> Element<'_, Message> {
             body = body.push(text("Searching…").style(|_| text::Style { color: Some(MUTED) }))
         }
         SearchStatus::Results => {
+            // D7.2 honesty: a date-scoped query says what it could not
+            // verify — skipped undated docs are counted, never hidden.
+            if state.search.date_unknown_skipped() > 0 {
+                body = body.push(
+                    text(format!(
+                        "{} file(s) had no recorded date and were skipped by the date filter.",
+                        state.search.date_unknown_skipped()
+                    ))
+                    .size(12)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+                );
+            }
             let hits = state.search.hits();
             if hits.is_empty() {
                 body = body.push(
@@ -880,21 +955,48 @@ fn search_pane(state: &ShellState) -> Element<'_, Message> {
                         .style(|_| text::Style { color: Some(MUTED) }),
                 );
             }
-            for hit in hits {
-                body = body.push(surface(
-                    column![
+            // D7.1: grouped by content type in display order; within a
+            // group the ranking order is untouched — grouping is
+            // presentation, never re-scoring.
+            for group in group_hits(hits) {
+                body = body.push(
+                    text(format!(
+                        "{} · {}",
+                        group.content_type.label(),
+                        group.hits.len()
+                    ))
+                    .size(12)
+                    .style(|_| text::Style {
+                        color: Some(ACCENT),
+                    }),
+                );
+                for hit in &group.hits {
+                    // D7.1 preview: the extracted snippet, or the honest
+                    // statement that extraction never ran.
+                    let mut card = column![
                         text(hit.path.clone()).style(|_| text::Style {
                             color: Some(ACCENT)
                         }),
-                        text(hit.snippet.clone())
+                        text(preview_line(hit))
                             .size(12)
                             .style(|_| text::Style { color: Some(MUTED) }),
+                    ]
+                    .spacing(2);
+                    // D7.1 reason line: which index side matched and
+                    // which terms scored — only from real scoring
+                    // inputs; absent data renders nothing.
+                    if let Some(reason) = reason_line(hit) {
+                        card = card.push(text(reason).size(11).style(|_| text::Style {
+                            color: Some(Color::from_rgb(0.55, 0.75, 0.6)),
+                        }));
+                    }
+                    card = card.push(
                         text(format!("score {:.2}", hit.score))
                             .size(11)
                             .style(|_| text::Style { color: Some(MUTED) }),
-                    ]
-                    .spacing(2),
-                ));
+                    );
+                    body = body.push(surface(card));
+                }
             }
         }
         SearchStatus::Error(message) => {
@@ -912,12 +1014,55 @@ fn search_pane(state: &ShellState) -> Element<'_, Message> {
         }
     }
 
+    // D7.2 scoped filters: three small inputs under the query. The
+    // strings go to the capability as typed; unknown type keys and bad
+    // dates fail typed there and render in the pane's error state.
+    let filter_row = row![
+        text_input("Directory…", &state.search.filters().directory)
+            .size(12)
+            .width(Length::Fill)
+            .on_input(|value| Message::SearchFilterInput(FilterField::Directory, value)),
+        text_input(
+            "Type (document/note/image/code/other)…",
+            &state.search.filters().content_type
+        )
+        .size(12)
+        .width(Length::Fill)
+        .on_input(|value| Message::SearchFilterInput(FilterField::Type, value)),
+        text_input("After (YYYY-MM-DD)…", &state.search.filters().after)
+            .size(12)
+            .width(Length::Fill)
+            .on_input(|value| Message::SearchFilterInput(FilterField::After, value)),
+    ]
+    .spacing(6);
+
+    // D7.2 saved searches: one button per saved entry plus save. The
+    // save button appears only when there is something meaningfully new
+    // to save (state.can_save); the list is the settings store's.
+    let mut saved_row = row![].spacing(6);
+    for saved in state.search.saved_searches() {
+        saved_row = saved_row.push(
+            button(text(saved.name.clone()).size(12))
+                .on_press(Message::SavedSearchRun(saved.name.clone()))
+                .padding(6),
+        );
+    }
+    if state.search.can_save() {
+        saved_row = saved_row.push(
+            button(text("Save this search").size(12))
+                .on_press(Message::SavedSearchSave)
+                .padding(6),
+        );
+    }
+
     column![
         pane_title("Search"),
         scrollable(body).height(Length::Fill),
         text_input("Search…", state.search.query())
             .on_input(Message::SearchInput)
             .on_submit(Message::SearchSubmit),
+        filter_row,
+        saved_row,
     ]
     .spacing(8)
     .into()
