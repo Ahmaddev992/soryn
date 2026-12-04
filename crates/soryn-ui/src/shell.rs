@@ -2037,7 +2037,6 @@ fn settings_section_body<'a>(
     section: SettingsSection,
     snapshot: &'a crate::view::settings::SettingsSnapshot,
 ) -> Element<'a, Message> {
-    let _ = state;
     let lines = match section {
         SettingsSection::TierUpgrade => {
             let tier_line = if snapshot.checkout_configured {
@@ -2059,14 +2058,14 @@ fn settings_section_body<'a>(
             None => vec!["Default look — no theme persisted yet.".to_string()],
         },
         SettingsSection::AnalyticsPrivacy => {
+            // The live gate, not the boot snapshot: the toggle updates
+            // `state.usage_recording` synchronously, so the section
+            // text says what the gate holds right now.
+            let recording = state.usage_recording;
             vec![format!(
                 "Usage recording is {}. Session events {}.",
-                if snapshot.usage_recording {
-                    "ON"
-                } else {
-                    "OFF"
-                },
-                if snapshot.usage_recording {
+                if recording { "ON" } else { "OFF" },
+                if recording {
                     "feed the palette's quick actions"
                 } else {
                     "are not recorded at all"
@@ -2135,7 +2134,7 @@ fn settings_section_body<'a>(
             }
         }
         SettingsSection::AnalyticsPrivacy => {
-            let label = if snapshot.usage_recording {
+            let label = if state.usage_recording {
                 "Stop recording usage"
             } else {
                 "Resume recording usage"
