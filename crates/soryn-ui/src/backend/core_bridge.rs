@@ -18,7 +18,7 @@ use soryn_core::{CoreError, Intent, Planner, Principal};
 use super::{
     parse_chat_response, parse_search_response, BackendError, BackendFuture, ChatResponse,
     PaletteCapabilityState, PermissionState, PluginCatalogSnapshot, PluginInstallOutcome,
-    SearchResponse, ShellBackend, TierStateSnapshot,
+    SearchRequest, SearchResponse, ShellBackend, TierStateSnapshot,
 };
 
 use crate::scene::model::AuroraScene;
@@ -211,12 +211,54 @@ fn permission_state_for(
 }
 
 impl ShellBackend for CoreBackend {
-    fn search(&self, query: String) -> BackendFuture<SearchResponse> {
-        let invocation = self.invoke_typed(SEARCH_CAPABILITY, json!({ "query": query }));
+    fn search(&self, request: SearchRequest) -> BackendFuture<SearchResponse> {
+        let invocation = self.invoke_typed(SEARCH_CAPABILITY, request.to_capability_input());
         Box::pin(async move {
             let payload = invocation.await?;
             let echoed_query = payload["query"].as_str().unwrap_or_default().to_string();
             parse_search_response(&echoed_query, payload)
+        })
+    }
+
+    fn saved_searches(&self) -> BackendFuture<Vec<soryn_core::SavedSearch>> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move { Ok(settings.get().await.saved_searches().to_vec()) })
+    }
+
+    fn save_search(
+        &self,
+        name: String,
+        request: SearchRequest,
+    ) -> BackendFuture<Vec<soryn_core::SavedSearch>> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            let saved = soryn_core::SavedSearch {
+                name: name.trim().to_string(),
+                query: request.query.trim().to_string(),
+                // Empty filter fields persist as absent, not as empty
+                // strings — a filter the user cleared stays cleared.
+                directory: request.directory.filter(|d| !d.trim().is_empty()),
+                content_type: request.content_type.filter(|t| !t.trim().is_empty()),
+                after: request.after.filter(|a| !a.trim().is_empty()),
+            };
+            // Validation first (blank name/query are typed errors before
+            // any file write): the check is input-derived, not
+            // state-derived, so the closure below cannot fail it again.
+            let mut scratch = settings.get().await;
+            scratch.add_saved_search(saved.clone()).map_err(|e| {
+                BackendError::CapabilityFailed {
+                    capability: "settings.saved_searches".to_string(),
+                    message: e.to_string(),
+                }
+            })?;
+            settings
+                .update(|s| {
+                    s.add_saved_search(saved)
+                        .expect("validated above: input-derived check")
+                })
+                .await
+                .map_err(Self::map_core_error)?;
+            Ok(settings.get().await.saved_searches().to_vec())
         })
     }
 
@@ -690,7 +732,11 @@ mod tests {
     #[test]
     fn search_resolves_through_soryn_ai() {
         let backend = backend();
-        let response = pollster::block_on(backend.search("globex".to_string())).unwrap();
+        let response = pollster::block_on(backend.search(SearchRequest {
+            query: "globex".to_string(),
+            ..Default::default()
+        }))
+        .unwrap();
         assert_eq!(response.query, "globex");
         // Only the Globex invoice contains the term; BM25 is lexical,
         // no stemming.
@@ -741,7 +787,11 @@ mod tests {
         );
         // No grant: the permission gate refuses, typed, and the
         // capability never runs.
-        let error = pollster::block_on(backend.search("q".to_string())).unwrap_err();
+        let error = pollster::block_on(backend.search(SearchRequest {
+            query: "q".to_string(),
+            ..Default::default()
+        }))
+        .unwrap_err();
         assert_eq!(
             error,
             BackendError::PermissionDenied {
@@ -783,7 +833,11 @@ mod tests {
             Arc::new(FallbackPlanner),
             Principal::new("test.shell"),
         );
-        let error = pollster::block_on(backend.search("q".to_string())).unwrap_err();
+        let error = pollster::block_on(backend.search(SearchRequest {
+            query: "q".to_string(),
+            ..Default::default()
+        }))
+        .unwrap_err();
         assert!(matches!(error, BackendError::CapabilityMissing { .. }));
     }
 

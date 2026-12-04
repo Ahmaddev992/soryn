@@ -9,7 +9,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub mod bridges;
 pub mod core_bridge;
@@ -22,8 +22,19 @@ pub struct SearchHit {
     pub path: String,
     /// Retrieval score, higher is better.
     pub score: f64,
-    /// Short excerpt shown under the path.
+    /// Short excerpt shown under the path. Empty until extraction runs
+    /// at index time — the pane says so honestly rather than faking one.
     pub snippet: String,
+    /// Query terms that matched this hit (D7.1 reason lines). Empty for
+    /// payloads from an older core — reason lines render only when the
+    /// data exists, never invented.
+    pub matched_terms: Vec<String>,
+    /// Which index sides produced the hit (e.g. `bm25`); reason-line
+    /// input. Empty for older payloads.
+    pub sources: Vec<String>,
+    /// Content-type key (document/note/image/code/other) used for
+    /// grouping; empty for older payloads (ungrouped rendering).
+    pub content_type: String,
 }
 
 /// The result of a hybrid search call.
@@ -31,6 +42,10 @@ pub struct SearchHit {
 pub struct SearchResponse {
     pub query: String,
     pub hits: Vec<SearchHit>,
+    /// Docs excluded from a date-scoped query only because no date was
+    /// recorded for them at index time (D7.2 honesty counter). `0` for
+    /// older payloads without the field.
+    pub date_unknown_skipped: u64,
 }
 
 /// The palette's typed permission state for one capability (D6.1). The
@@ -181,6 +196,60 @@ pub enum BackendError {
     Unavailable { reason: String },
 }
 
+/// A search request (D7.2): the query text plus optional scoped
+/// filters. All filters optional — an all-`None` request is an unscoped
+/// query. The strings are the user-typed values; the capability
+/// validates them (unknown type keys and bad dates fail typed there).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SearchRequest {
+    pub query: String,
+    /// Path-prefix filter on doc ids.
+    pub directory: Option<String>,
+    /// Content-type key (document/note/image/code/other).
+    pub content_type: Option<String>,
+    /// Inclusive ISO date lower bound (`YYYY-MM-DD`).
+    pub after: Option<String>,
+}
+
+impl SearchRequest {
+    /// The capability input JSON: base fields plus `filters` only when
+    /// at least one is set, so unscoped queries look exactly like they
+    /// did before D7.2.
+    pub fn to_capability_input(&self) -> Value {
+        let mut input = json!({ "query": self.query });
+        let mut filters = serde_json::Map::new();
+        if let Some(directory) = self.directory.as_deref().filter(|d| !d.trim().is_empty()) {
+            filters.insert("directory".into(), json!(directory.trim()));
+        }
+        if let Some(kind) = self
+            .content_type
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+        {
+            filters.insert("type".into(), json!(kind.trim()));
+        }
+        if let Some(after) = self.after.as_deref().filter(|a| !a.trim().is_empty()) {
+            filters.insert("after".into(), json!(after.trim()));
+        }
+        if !filters.is_empty() {
+            input["filters"] = Value::Object(filters);
+        }
+        input
+    }
+
+    /// True when any filter is set — the shell's "scoped" indicator.
+    pub fn is_scoped(&self) -> bool {
+        self.directory
+            .as_deref()
+            .is_some_and(|d| !d.trim().is_empty())
+            || self
+                .content_type
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+            || self.after.as_deref().is_some_and(|a| !a.trim().is_empty())
+    }
+}
+
 /// Boxed async output; keeps the trait object-safe so the shell holds
 /// `Arc<dyn ShellBackend>` and the transport can be swapped freely.
 pub type BackendFuture<T> = Pin<Box<dyn Future<Output = Result<T, BackendError>> + Send>>;
@@ -189,8 +258,22 @@ pub type BackendFuture<T> = Pin<Box<dyn Future<Output = Result<T, BackendError>>
 /// Every call is async so the in-process bridge and a later gRPC client
 /// both fit without shell changes.
 pub trait ShellBackend: Send + Sync {
-    /// Hybrid BM25/vector search over the local index.
-    fn search(&self, query: String) -> BackendFuture<SearchResponse>;
+    /// Hybrid BM25/vector search over the local index, with optional
+    /// scoped filters (D7.2).
+    fn search(&self, request: SearchRequest) -> BackendFuture<SearchResponse>;
+
+    /// The saved searches (D7.2), oldest first, from the local settings
+    /// store. Local-only I/O: a file read, never a network call.
+    fn saved_searches(&self) -> BackendFuture<Vec<soryn_core::SavedSearch>>;
+
+    /// Persist a saved search (replace-by-name) and return the updated
+    /// list. A blank name or query is a typed backend error, not a
+    /// silent no-op.
+    fn save_search(
+        &self,
+        name: String,
+        request: SearchRequest,
+    ) -> BackendFuture<Vec<soryn_core::SavedSearch>>;
 
     /// Local chat with cited answers.
     fn chat(&self, message: String) -> BackendFuture<ChatResponse>;
@@ -279,17 +362,48 @@ pub fn parse_search_response(query: &str, value: Value) -> Result<SearchResponse
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        // D7.1 additive fields: absent in older payloads → typed
+        // defaults, so old cores and new shells (and vice versa) parse.
+        let matched_terms = string_list(hit.get("matched_terms"));
+        let sources = string_list(hit.get("sources"));
+        let content_type = hit
+            .get("content_type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         parsed.push(SearchHit {
             path: path.to_string(),
             score,
             snippet,
+            matched_terms,
+            sources,
+            content_type,
         });
     }
 
     Ok(SearchResponse {
         query: query.to_string(),
         hits: parsed,
+        date_unknown_skipped: value
+            .get("date_unknown_skipped")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
     })
+}
+
+/// String-array field with a typed default: missing/null/non-array
+/// entries parse to empty rather than failing the whole response.
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Parse a capability's JSON output into [`ChatResponse`].
@@ -327,9 +441,11 @@ mod tests {
     fn search_response_parses_hits() {
         let payload = json!({
             "hits": [
-                {"path": "~/scans/invoice-12.pdf", "score": 0.91, "snippet": "total: $1,200"},
+                {"path": "~/scans/invoice-12.pdf", "score": 0.91, "snippet": "total: $1,200",
+                 "matched_terms": ["invoice", "total"], "sources": ["bm25"], "content_type": "document"},
                 {"path": "~/notes/quarter.md", "score": 0.42}
-            ]
+            ],
+            "date_unknown_skipped": 2
         });
         let response = parse_search_response("invoice", payload).unwrap();
         assert_eq!(response.query, "invoice");
@@ -337,6 +453,25 @@ mod tests {
         assert_eq!(response.hits[0].path, "~/scans/invoice-12.pdf");
         assert_eq!(response.hits[0].score, 0.91);
         assert_eq!(response.hits[1].snippet, "");
+        // Reason surface parses when present, defaults when absent.
+        assert_eq!(response.hits[0].matched_terms, vec!["invoice", "total"]);
+        assert_eq!(response.hits[0].sources, vec!["bm25"]);
+        assert_eq!(response.hits[0].content_type, "document");
+        assert!(response.hits[1].matched_terms.is_empty());
+        assert_eq!(response.date_unknown_skipped, 2);
+    }
+
+    /// An older core without the D7.1/D7.2 fields still parses.
+    #[test]
+    fn search_response_without_reason_fields_defaults_empty() {
+        let payload = json!({
+            "hits": [{"path": "~/notes/quarter.md", "score": 0.42}]
+        });
+        let response = parse_search_response("quarter", payload).unwrap();
+        assert!(response.hits[0].matched_terms.is_empty());
+        assert!(response.hits[0].sources.is_empty());
+        assert_eq!(response.hits[0].content_type, "");
+        assert_eq!(response.date_unknown_skipped, 0);
     }
 
     #[test]
