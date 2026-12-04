@@ -41,7 +41,7 @@ pub use policy::{
     PolicyInactiveReason, PolicyPayload, PolicyRule, PolicyState, PolicyValidator,
 };
 pub use registry::{grant_scope, install_entitlements, install_policy, CapabilityRegistry};
-pub use settings::{Settings, SettingsStore, Tier};
+pub use settings::{SavedSearch, Settings, SettingsStore, Tier};
 
 use serde::Serialize;
 
