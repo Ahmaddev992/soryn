@@ -15,6 +15,8 @@ use soryn_ipc::labpb::lab::RankRequest;
 use soryn_ipc::labpb::lab::RankResponse;
 use soryn_ipc::labpb::lab::UsageAnalyticsRequest;
 use soryn_ipc::labpb::lab::UsageAnalyticsResponse;
+use soryn_ipc::labpb::lab::UsageTimingsRequest;
+use soryn_ipc::labpb::lab::UsageTimingsResponse;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 use tonic::Request;
@@ -108,6 +110,20 @@ impl LabClient {
         self.lab
             .clone()
             .rank(Request::new(request))
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|status| LabError::rpc(&self.endpoint, status))
+    }
+
+    /// Usage-timing aggregation with the clock injected via `now_ms`
+    /// (0.3 stage-2 D2.2).
+    pub async fn usage_timings(
+        &self,
+        request: UsageTimingsRequest,
+    ) -> Result<UsageTimingsResponse, LabError> {
+        self.lab
+            .clone()
+            .usage_timings(Request::new(request))
             .await
             .map(|response| response.into_inner())
             .map_err(|status| LabError::rpc(&self.endpoint, status))

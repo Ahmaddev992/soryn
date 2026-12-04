@@ -177,6 +177,163 @@ struct EchoRequest
     payload::String
     fail_with::String
 end
+
+# ---------------------------------------------------------------------------
+# 0.3 stage-2 D2.2 — usage-timing aggregation. Same event stream, same
+# determinism rule: the clock arrives in the request (`now_ms`); the same
+# request yields the same answer on every backend implementation.
+# ---------------------------------------------------------------------------
+
+# Per-kind timing aggregate over the event stream: `kind` is the tracked
+# subject (a file path, a capability name), `last_ms` its most recent event
+# (the recency view: sort by it descending for "files ranked by recent
+# use"), and the gap statistics the cadence view (a large median gap = a
+# slow cadence: the "slowest-capability" report).
+struct KindTiming
+    kind::String
+    count::UInt64
+    last_ms::UInt64
+    gap_min_ms::UInt64
+    gap_median_ms::Float64
+    gap_p90_ms::Float64
+    gap_max_ms::UInt64
+end
+KindTiming(;kind = "", count = zero(UInt64), last_ms = zero(UInt64), gap_min_ms = zero(UInt64), gap_median_ms = zero(Float64), gap_p90_ms = zero(Float64), gap_max_ms = zero(UInt64)) = KindTiming(kind, count, last_ms, gap_min_ms, gap_median_ms, gap_p90_ms, gap_max_ms)
+PB.default_values(::Type{KindTiming}) = (;kind = "", count = zero(UInt64), last_ms = zero(UInt64), gap_min_ms = zero(UInt64), gap_median_ms = zero(Float64), gap_p90_ms = zero(Float64), gap_max_ms = zero(UInt64))
+PB.field_numbers(::Type{KindTiming}) = (;kind = 1, count = 2, last_ms = 3, gap_min_ms = 4, gap_median_ms = 5, gap_p90_ms = 6, gap_max_ms = 7)
+
+function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:KindTiming}, _endpos::Int=0, _group::Bool=false)
+    kind = ""
+    count = zero(UInt64)
+    last_ms = zero(UInt64)
+    gap_min_ms = zero(UInt64)
+    gap_median_ms = zero(Float64)
+    gap_p90_ms = zero(Float64)
+    gap_max_ms = zero(UInt64)
+    while !PB.message_done(d, _endpos, _group)
+        field_number, wire_type = PB.decode_tag(d)
+        if field_number == 1
+            kind = PB.decode(d, String)
+        elseif field_number == 2
+            count = PB.decode(d, UInt64)
+        elseif field_number == 3
+            last_ms = PB.decode(d, UInt64)
+        elseif field_number == 4
+            gap_min_ms = PB.decode(d, UInt64)
+        elseif field_number == 5
+            gap_median_ms = PB.decode(d, Float64)
+        elseif field_number == 6
+            gap_p90_ms = PB.decode(d, Float64)
+        elseif field_number == 7
+            gap_max_ms = PB.decode(d, UInt64)
+        else
+            Base.skip(d, wire_type)
+        end
+    end
+    return KindTiming(kind, count, last_ms, gap_min_ms, gap_median_ms, gap_p90_ms, gap_max_ms)
+end
+
+function PB.encode(e::PB.AbstractProtoEncoder, x::KindTiming)
+    initpos = position(e.io)
+    !isempty(x.kind) && PB.encode(e, 1, x.kind)
+    x.count != zero(UInt64) && PB.encode(e, 2, x.count)
+    x.last_ms != zero(UInt64) && PB.encode(e, 3, x.last_ms)
+    x.gap_min_ms != zero(UInt64) && PB.encode(e, 4, x.gap_min_ms)
+    x.gap_median_ms !== zero(Float64) && PB.encode(e, 5, x.gap_median_ms)
+    x.gap_p90_ms !== zero(Float64) && PB.encode(e, 6, x.gap_p90_ms)
+    x.gap_max_ms != zero(UInt64) && PB.encode(e, 7, x.gap_max_ms)
+    return position(e.io) - initpos
+end
+function PB._encoded_size(x::KindTiming)
+    encoded_size = 0
+    !isempty(x.kind) && (encoded_size += PB._encoded_size(x.kind, 1))
+    x.count != zero(UInt64) && (encoded_size += PB._encoded_size(x.count, 2))
+    x.last_ms != zero(UInt64) && (encoded_size += PB._encoded_size(x.last_ms, 3))
+    x.gap_min_ms != zero(UInt64) && (encoded_size += PB._encoded_size(x.gap_min_ms, 4))
+    x.gap_median_ms !== zero(Float64) && (encoded_size += PB._encoded_size(x.gap_median_ms, 5))
+    x.gap_p90_ms !== zero(Float64) && (encoded_size += PB._encoded_size(x.gap_p90_ms, 6))
+    x.gap_max_ms != zero(UInt64) && (encoded_size += PB._encoded_size(x.gap_max_ms, 7))
+    return encoded_size
+end
+
+struct UsageTimingsRequest
+    events::Vector{UsageEvent}
+    now_ms::UInt64
+    limit::UInt32
+end
+UsageTimingsRequest(;events = Vector{UsageEvent}(), now_ms = zero(UInt64), limit = zero(UInt32)) = UsageTimingsRequest(events, now_ms, limit)
+PB.default_values(::Type{UsageTimingsRequest}) = (;events = Vector{UsageEvent}(), now_ms = zero(UInt64), limit = zero(UInt32))
+PB.field_numbers(::Type{UsageTimingsRequest}) = (;events = 1, now_ms = 2, limit = 3)
+
+function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:UsageTimingsRequest}, _endpos::Int=0, _group::Bool=false)
+    events = PB.BufferedVector{UsageEvent}()
+    now_ms = zero(UInt64)
+    limit = zero(UInt32)
+    while !PB.message_done(d, _endpos, _group)
+        field_number, wire_type = PB.decode_tag(d)
+        if field_number == 1
+            PB.decode!(d, events)
+        elseif field_number == 2
+            now_ms = PB.decode(d, UInt64)
+        elseif field_number == 3
+            limit = PB.decode(d, UInt32)
+        else
+            Base.skip(d, wire_type)
+        end
+    end
+    return UsageTimingsRequest(events[], now_ms, limit)
+end
+
+function PB.encode(e::PB.AbstractProtoEncoder, x::UsageTimingsRequest)
+    initpos = position(e.io)
+    !isempty(x.events) && PB.encode(e, 1, x.events)
+    x.now_ms != zero(UInt64) && PB.encode(e, 2, x.now_ms)
+    x.limit != zero(UInt32) && PB.encode(e, 3, x.limit)
+    return position(e.io) - initpos
+end
+function PB._encoded_size(x::UsageTimingsRequest)
+    encoded_size = 0
+    !isempty(x.events) && (encoded_size += PB._encoded_size(x.events, 1))
+    x.now_ms != zero(UInt64) && (encoded_size += PB._encoded_size(x.now_ms, 2))
+    x.limit != zero(UInt32) && (encoded_size += PB._encoded_size(x.limit, 3))
+    return encoded_size
+end
+
+struct UsageTimingsResponse
+    kinds::Vector{KindTiming}
+end
+UsageTimingsResponse(;kinds = Vector{KindTiming}()) = UsageTimingsResponse(kinds)
+PB.default_values(::Type{UsageTimingsResponse}) = (;kinds = Vector{KindTiming}())
+PB.field_numbers(::Type{UsageTimingsResponse}) = (;kinds = 1)
+
+function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:UsageTimingsResponse}, _endpos::Int=0, _group::Bool=false)
+    kinds = PB.BufferedVector{KindTiming}()
+    while !PB.message_done(d, _endpos, _group)
+        field_number, wire_type = PB.decode_tag(d)
+        if field_number == 1
+            PB.decode!(d, kinds)
+        else
+            Base.skip(d, wire_type)
+        end
+    end
+    return UsageTimingsResponse(kinds[])
+end
+
+function PB.encode(e::PB.AbstractProtoEncoder, x::UsageTimingsResponse)
+    initpos = position(e.io)
+    !isempty(x.kinds) && PB.encode(e, 1, x.kinds)
+    return position(e.io) - initpos
+end
+function PB._encoded_size(x::UsageTimingsResponse)
+    encoded_size = 0
+    !isempty(x.kinds) && (encoded_size += PB._encoded_size(x.kinds, 1))
+    return encoded_size
+end
+
+struct EchoRequest
+    payload::String
+    fail_with::String
+end
 EchoRequest(;payload = "", fail_with = "") = EchoRequest(payload, fail_with)
 PB.default_values(::Type{EchoRequest}) = (;payload = "", fail_with = "")
 PB.field_numbers(::Type{EchoRequest}) = (;payload = 1, fail_with = 2)
@@ -956,8 +1113,52 @@ end
 register_Lab_Rank!(handler::Function, server::GRPCServer; kwargs...) = register_Lab_Rank!(server, handler; kwargs...)
 export register_Lab_Rank!
 
+# soryn.lab.v1.Lab.UsageTimings (unary)
 """
-    register_Lab!(server::GRPCServer; Echo=nothing, UsageAnalytics=nothing, DetectAnomalies=nothing, Rank=nothing) -> server
+    Lab_UsageTimings_Method(handler; raw_request=false, raw_response=false) -> gRPCServer.MethodDescriptor
+
+Build the [`gRPCServer.MethodDescriptor`](@ref) for the unary RPC `/soryn.lab.v1.Lab/UsageTimings`.
+
+# Handler contract
+    (ctx::gRPCServer.ServerContext, req::UsageTimingsRequest) -> UsageTimingsResponse
+
+`raw_request=true` passes the undecoded payload as `req::Vector{UInt8}`;
+`raw_response=true` takes an already-encoded `Vector{UInt8}` return verbatim.
+Throwing a [`gRPCServer.GRPCError`](@ref) sets the response status; any other
+exception maps to INTERNAL.
+"""
+Lab_UsageTimings_Method(handler; raw_request::Bool=false, raw_response::Bool=false) =
+	gRPCServer.MethodDescriptor("UsageTimings", gRPCServer.MethodType.UNARY, UsageTimingsRequest, UsageTimingsResponse, handler; raw_request=raw_request, raw_response=raw_response)
+export Lab_UsageTimings_Method
+
+"""
+    register_Lab_UsageTimings!(server::GRPCServer, handler; raw_request=false, raw_response=false) -> server
+    register_Lab_UsageTimings!(handler::Function, server::GRPCServer; kwargs...) -> server
+
+Register the unary RPC `/soryn.lab.v1.Lab/UsageTimings` on `server`.
+
+# Handler contract
+    (ctx::gRPCServer.ServerContext, req::UsageTimingsRequest) -> UsageTimingsResponse
+
+The handler signature is validated at registration time; a mismatched shape
+throws `ArgumentError`. See [`Lab_UsageTimings_Method`](@ref) for the raw variants.
+
+# Example
+```julia
+register_Lab_UsageTimings!(server) do ctx, req
+    # compute and return a UsageTimingsResponse
+end
+```
+"""
+function register_Lab_UsageTimings!(server::GRPCServer, handler; raw_request::Bool=false, raw_response::Bool=false)
+	gRPCServer.register_method!(server.dispatcher, "soryn.lab.v1.Lab", Lab_UsageTimings_Method(handler; raw_request=raw_request, raw_response=raw_response))
+	return server
+end
+register_Lab_UsageTimings!(handler::Function, server::GRPCServer; kwargs...) = register_Lab_UsageTimings!(server, handler; kwargs...)
+export register_Lab_UsageTimings!
+
+"""
+    register_Lab!(server::GRPCServer; Echo=nothing, UsageAnalytics=nothing, DetectAnomalies=nothing, Rank=nothing, UsageTimings=nothing) -> server
 
 Register the `soryn.lab.v1.Lab` service on `server`: every non-`nothing` keyword
 registers its RPC. Each keyword accepts a handler or a `(handler,
@@ -965,7 +1166,7 @@ raw_request, raw_response)` tuple (raw flags per method). All-nothing is a
 no-op. Equivalent to calling the per-RPC `register_<Service>_<Rpc>!`
 functions individually.
 """
-function register_Lab!(server::GRPCServer; Echo=nothing, UsageAnalytics=nothing, DetectAnomalies=nothing, Rank=nothing)
+function register_Lab!(server::GRPCServer; Echo=nothing, UsageAnalytics=nothing, DetectAnomalies=nothing, Rank=nothing, UsageTimings=nothing)
 	if Echo !== nothing
 		handler, raw_request, raw_response = Echo isa Tuple ? Echo : (Echo, false, false)
 		register_Lab_Echo!(server, handler; raw_request=raw_request, raw_response=raw_response)
@@ -981,6 +1182,10 @@ function register_Lab!(server::GRPCServer; Echo=nothing, UsageAnalytics=nothing,
 	if Rank !== nothing
 		handler, raw_request, raw_response = Rank isa Tuple ? Rank : (Rank, false, false)
 		register_Lab_Rank!(server, handler; raw_request=raw_request, raw_response=raw_response)
+	end
+	if UsageTimings !== nothing
+		handler, raw_request, raw_response = UsageTimings isa Tuple ? UsageTimings : (UsageTimings, false, false)
+		register_Lab_UsageTimings!(server, handler; raw_request=raw_request, raw_response=raw_response)
 	end
 	return server
 end

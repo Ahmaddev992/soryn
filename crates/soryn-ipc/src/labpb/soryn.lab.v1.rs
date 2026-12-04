@@ -174,6 +174,62 @@ pub struct RankResponse {
     #[prost(message, repeated, tag = "1")]
     pub hits: ::prost::alloc::vec::Vec<RankedHit>,
 }
+// ---------------------------------------------------------------------------
+// 0.3 stage-2 D2.2 — usage-timing aggregation. Same event stream, same
+// determinism rule: the clock arrives in the request (`now_ms`); the same
+// request yields the same answer on every backend implementation.
+// ---------------------------------------------------------------------------
+
+/// Per-kind timing aggregate over the event stream: `kind` is the tracked
+/// subject (a file path, a capability name), `last_ms` its most recent event
+/// (the recency view: sort by it descending for "files ranked by recent
+/// use"), and the gap statistics the cadence view (a large median gap = a
+/// slow cadence: the "slowest-capability" report).
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct KindTiming {
+    #[prost(string, tag = "1")]
+    pub kind: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub count: u64,
+    #[prost(uint64, tag = "3")]
+    pub last_ms: u64,
+    #[prost(uint64, tag = "4")]
+    pub gap_min_ms: u64,
+    #[prost(double, tag = "5")]
+    pub gap_median_ms: f64,
+    #[prost(double, tag = "6")]
+    pub gap_p90_ms: f64,
+    #[prost(uint64, tag = "7")]
+    pub gap_max_ms: u64,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UsageTimingsRequest {
+    #[prost(message, repeated, tag = "1")]
+    pub events: ::prost::alloc::vec::Vec<UsageEvent>,
+    /// Injected clock: the "now" anchor. Events after this instant never
+    /// enter the aggregation (same rule as the DetectAnomalies baseline).
+    #[prost(uint64, tag = "2")]
+    pub now_ms: u64,
+    /// Maximum kinds returned. 0 = all kinds.
+    #[prost(uint32, tag = "3")]
+    pub limit: u32,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UsageTimingsResponse {
+    /// Sorted by median gap descending — the slowest cadence first — ties
+    /// broken by kind in byte order (a total order). Kinds with a single
+    /// event have no gaps: they sort last (no cadence observed) with count
+    /// = 1 and zero gap fields. Truncated to `limit` when limit > 0. The
+    /// recency view ("files ranked by recent use") is this same list read
+    /// by `last_ms` descending — every entry carries it.
+    #[prost(message, repeated, tag = "1")]
+    pub kinds: ::prost::alloc::vec::Vec<KindTiming>,
+}
+
+
 /// Generated client implementations.
 pub mod lab_client {
     #![allow(
@@ -362,6 +418,26 @@ pub mod lab_client {
             req.extensions_mut().insert(GrpcMethod::new("soryn.lab.v1.Lab", "Rank"));
             self.inner.unary(req, path, codec).await
         }
+        /// Usage-timing aggregation (0.3 stage-2 D2.2). Same event stream as
+        /// UsageAnalytics; the clock arrives in the request (`now_ms`).
+        pub async fn usage_timings(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UsageTimingsRequest>,
+        ) -> std::result::Result<tonic::Response<super::UsageTimingsResponse>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/soryn.lab.v1.Lab/UsageTimings");
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new("soryn.lab.v1.Lab", "UsageTimings"));
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -409,6 +485,12 @@ pub mod lab_server {
             &self,
             request: tonic::Request<super::RankRequest>,
         ) -> std::result::Result<tonic::Response<super::RankResponse>, tonic::Status>;
+        /// Usage-timing aggregation (0.3 stage-2 D2.2). Same event stream as
+        /// UsageAnalytics; the clock arrives in the request (`now_ms`).
+        async fn usage_timings(
+            &self,
+            request: tonic::Request<super::UsageTimingsRequest>,
+        ) -> std::result::Result<tonic::Response<super::UsageTimingsResponse>, tonic::Status>;
     }
     #[derive(Debug)]
     pub struct LabServer<T> {
@@ -660,6 +742,51 @@ pub mod lab_server {
                     };
                     Box::pin(fut)
                 }
+                "/soryn.lab.v1.Lab/UsageTimings" => {
+                    #[allow(non_camel_case_types)]
+                    struct UsageTimingsSvc<T: Lab>(pub Arc<T>);
+                    impl<
+                        T: Lab,
+                    > tonic::server::UnaryService<super::UsageTimingsRequest>
+                    for UsageTimingsSvc<T> {
+                        type Response = super::UsageTimingsResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::UsageTimingsRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Lab>::usage_timings(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = UsageTimingsSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
                 _ => {
                     Box::pin(async move {
                         let mut response = http::Response::new(
@@ -700,3 +827,5 @@ pub mod lab_server {
         const NAME: &'static str = SERVICE_NAME;
     }
 }
+
+

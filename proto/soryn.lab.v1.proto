@@ -39,6 +39,11 @@ service Lab {
   // Recency-weighted ranking (stage-2 D4). Clock injected via `now_ms`,
   // same rule as DetectAnomalies.
   rpc Rank (RankRequest) returns (RankResponse);
+
+  // Usage-timing aggregation (0.3 stage-2 D2.2). Additive: a new rpc over
+  // the same event stream `UsageAnalytics` consumes — never a mutation of
+  // an existing rpc.
+  rpc UsageTimings (UsageTimingsRequest) returns (UsageTimingsResponse);
 }
 
 message EchoRequest {
@@ -167,4 +172,44 @@ message RankResponse {
   // (byte order), so the order is total and deterministic. Truncated to
   // `limit` when limit > 0.
   repeated RankedHit hits = 1;
+}
+
+// ---------------------------------------------------------------------------
+// 0.3 stage-2 D2.2 — usage-timing aggregation. Same event stream, same
+// determinism rule: the clock arrives in the request (`now_ms`); the same
+// request yields the same answer on every backend implementation.
+// ---------------------------------------------------------------------------
+
+// Per-kind timing aggregate over the event stream: `kind` is the tracked
+// subject (a file path, a capability name), `last_ms` its most recent event
+// (the recency view: sort by it descending for "files ranked by recent
+// use"), and the gap statistics the cadence view (a large median gap = a
+// slow cadence: the "slowest-capability" report).
+message KindTiming {
+  string kind = 1;
+  uint64 count = 2;
+  uint64 last_ms = 3;
+  uint64 gap_min_ms = 4;
+  double gap_median_ms = 5;
+  double gap_p90_ms = 6;
+  uint64 gap_max_ms = 7;
+}
+
+message UsageTimingsRequest {
+  repeated UsageEvent events = 1;
+  // Injected clock: the "now" anchor. Events after this instant never enter
+  // the aggregation (same rule as the DetectAnomalies baseline).
+  uint64 now_ms = 2;
+  // Maximum kinds returned. 0 = all kinds.
+  uint32 limit = 3;
+}
+
+message UsageTimingsResponse {
+  // Sorted by median gap descending — the slowest cadence first — ties
+  // broken by kind in byte order (a total order). Kinds with a single
+  // event have no gaps: they sort last (no cadence observed) with count
+  // = 1 and zero gap fields. Truncated to `limit` when limit > 0. The
+  // recency view ("files ranked by recent use") is this same list read
+  // by `last_ms` descending — every entry carries it.
+  repeated KindTiming kinds = 1;
 }

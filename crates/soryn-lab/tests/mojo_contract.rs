@@ -3,7 +3,7 @@
 //! The Mojo toolchain cannot run in CI (Linux-only, no Windows target, no
 //! CI runner), so the contract is proven against the in-process mock
 //! standing in for a Mojo-compiled sidecar: a `MojoLab` backend must answer
-//! the three pipeline RPCs with the same semantics as any other backend on
+//! the four pipeline RPCs with the same semantics as any other backend on
 //! the `soryn.lab.v1` contract, and its spawn contract must name the
 //! expected binary and services. Default CI never compiles this file.
 
@@ -17,6 +17,7 @@ use soryn_ipc::labpb::lab::RankItem;
 use soryn_ipc::labpb::lab::RankRequest;
 use soryn_ipc::labpb::lab::UsageAnalyticsRequest;
 use soryn_ipc::labpb::lab::UsageEvent;
+use soryn_ipc::labpb::lab::UsageTimingsRequest;
 use soryn_lab::capability::LabBackend;
 use soryn_lab::mock::serve_mock;
 use soryn_lab::mojo::MojoLab;
@@ -30,8 +31,14 @@ async fn mojo_backend() -> (MojoLab, SidecarEndpoint) {
     (MojoLab::new(std::sync::Arc::new(host)), endpoint)
 }
 
+fn remove_mock_socket(endpoint: &SidecarEndpoint) {
+    if let SidecarEndpoint::UnixSocket(path) = endpoint {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 #[tokio::test]
-async fn mojo_backend_serves_the_three_pipelines_over_the_contract() {
+async fn mojo_backend_serves_the_four_pipelines_over_the_contract() {
     let (backend, endpoint) = mojo_backend().await;
 
     let analytics = backend
@@ -121,10 +128,21 @@ async fn mojo_backend_serves_the_three_pipelines_over_the_contract() {
     assert_eq!(rank.hits.len(), 2);
     assert_eq!(rank.hits[0].id, "a");
 
-    let _ = std::fs::remove_file(match endpoint {
-        SidecarEndpoint::UnixSocket(path) => path,
-        SidecarEndpoint::Tcp(_) => unreachable!("mock serves on uds"),
-    });
+    let timings = backend
+        .usage_timings(UsageTimingsRequest {
+            events: vec![UsageEvent {
+                kind: "a".into(),
+                timestamp_ms: 100,
+            }],
+            now_ms: 200,
+            limit: 0,
+        })
+        .await
+        .expect("mock serves usage timings");
+    assert_eq!(timings.kinds.len(), 1);
+    assert_eq!(timings.kinds[0].kind, "a");
+
+    remove_mock_socket(&endpoint);
 }
 
 #[tokio::test]
@@ -136,8 +154,5 @@ async fn mojo_spawn_contract_matches_the_julia_sidecar_interface() {
         contract.services,
         &["soryn.lab.v1.Lab", "grpc.health.v1.Health"]
     );
-    let _ = std::fs::remove_file(match endpoint {
-        SidecarEndpoint::UnixSocket(path) => path,
-        SidecarEndpoint::Tcp(_) => unreachable!("mock serves on uds"),
-    });
+    remove_mock_socket(&endpoint);
 }
