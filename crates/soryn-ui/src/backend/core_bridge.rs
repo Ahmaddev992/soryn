@@ -979,9 +979,9 @@ pub fn assemble_shell(
     // resolution above); the unavailable stub otherwise (same
     // owning-crate pattern as the other model-backed capabilities).
     // Per-token deltas aggregate into the one-shot capability reply
-    // until the registry carries a streaming transport; the shell
-    // surfaces the typed failure when no model is configured — no
-    // canned answers.
+    // until D1.4 wires chat onto the registry's streaming transport
+    // (`invoke_streaming`, D1.3); the shell surfaces the typed failure
+    // when no model is configured — no canned answers.
     soryn_ai::register_chat_capability(
         &registry,
         soryn_ai::chat_backend_from_dirs(&model_dirs),

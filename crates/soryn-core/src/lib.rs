@@ -19,6 +19,7 @@ pub mod policy;
 pub mod registry;
 pub mod settings;
 pub mod settings_transfer;
+pub mod streaming;
 
 pub use capability::{
     parse_input, CapabilityMetadata, HandlerFn, HandlerFuture, RegisteredCapability,
@@ -46,6 +47,7 @@ pub use settings::{SavedSearch, Settings, SettingsStore, Tier};
 pub use settings_transfer::{
     apply_imported_settings, export_settings_bytes, verify_settings_bytes, SettingsTransferError,
 };
+pub use streaming::{CapabilityStream, StreamEvent, StreamHandlerFn, STREAM_CHANNEL_CAPACITY};
 
 use serde::Serialize;
 

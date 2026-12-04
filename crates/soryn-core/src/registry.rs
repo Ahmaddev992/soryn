@@ -5,13 +5,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::Value;
+use tokio::sync::mpsc;
 use tokio::sync::RwLock;
 use tracing::instrument;
 
-use crate::capability::{CapabilityMetadata, RegisteredCapability};
+use crate::capability::{CapabilityMetadata, HandlerFuture, RegisteredCapability};
 use crate::entitlement::Entitlements;
 use crate::permission::{PermissionStore, Principal, Scope};
 use crate::policy::EnforcedPolicy;
+use crate::streaming::{CapabilityStream, STREAM_CHANNEL_CAPACITY};
 use crate::{CoreError, CoreResult};
 
 /// Registry of what SORYN can do: core built-ins now, native kernels and
@@ -88,21 +90,17 @@ impl CapabilityRegistry {
         self.policy.read().expect("policy mutex poisoned").clone()
     }
 
-    /// Invoke a capability on behalf of a principal: the admin policy's
-    /// deny rules first (D8.2 — machine-level authority, checked even
-    /// when scopes and tier would allow), then the permission check,
-    /// typed `PermissionDenied` when a required scope is missing, typed
-    /// `TierDenied` when the install's entitlement does not satisfy the
-    /// capability's tier requirement, handler failure as typed
-    /// `CapabilityFailed` — a capability's error message never becomes
-    /// an untyped crash.
-    #[instrument(name = "registry.invoke", skip(self, input))]
-    pub async fn invoke(
+    /// The shared gate sequence (0.4 D1.3): the admin policy's deny
+    /// rules first (D8.2 — machine-level authority, checked even when
+    /// scopes and tier would allow), then the first missing scope, then
+    /// tier. Both invocation transports — one-shot [`invoke`](Self::invoke)
+    /// and [`invoke_streaming`](Self::invoke_streaming) — call exactly
+    /// this, so a gate change cannot land on one path and miss the other.
+    async fn authorized(
         &self,
         name: &str,
         principal: &Principal,
-        input: Value,
-    ) -> CoreResult<Value> {
+    ) -> CoreResult<RegisteredCapability> {
         let (capability, missing, tier_unmet) = {
             let capabilities = self.capabilities.read().await;
             let capability =
@@ -157,6 +155,24 @@ impl CapabilityRegistry {
             });
         }
 
+        Ok(capability)
+    }
+
+    /// Invoke a capability on behalf of a principal: policy, scope, and
+    /// tier gates in the shared [`authorized`](Self::authorized) order,
+    /// typed `PermissionDenied` when a required scope is missing, typed
+    /// `TierDenied` when the install's entitlement does not satisfy the
+    /// capability's tier requirement, handler failure as typed
+    /// `CapabilityFailed` — a capability's error message never becomes
+    /// an untyped crash.
+    #[instrument(name = "registry.invoke", skip(self, input))]
+    pub async fn invoke(
+        &self,
+        name: &str,
+        principal: &Principal,
+        input: Value,
+    ) -> CoreResult<Value> {
+        let capability = self.authorized(name, principal).await?;
         capability
             .invoke(input)
             .await
@@ -164,6 +180,37 @@ impl CapabilityRegistry {
                 capability: name.to_string(),
                 message,
             })
+    }
+
+    /// Invoke a capability as a stream (0.4 D1.3): the same
+    /// [`authorized`](Self::authorized) gates — a denial is a typed
+    /// `CoreError` returned before any stream exists — then a bounded,
+    /// backpressure-aware [`CapabilityStream`] the caller polls.
+    /// Capabilities built with a streaming handler emit chunks as they
+    /// produce; every other capability runs its one-shot handler and
+    /// the stream carries its result as a single final chunk. No
+    /// runtime is required: the caller's polling drives the producer,
+    /// and dropping the stream cancels it (the producer future frees
+    /// its resources at that drop).
+    #[instrument(name = "registry.invoke_streaming", skip(self, input))]
+    pub async fn invoke_streaming(
+        &self,
+        name: &str,
+        principal: &Principal,
+        input: Value,
+    ) -> CoreResult<CapabilityStream> {
+        let capability = self.authorized(name, principal).await?;
+        let (sender, receiver) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let producer: HandlerFuture = match capability.stream_handler() {
+            Some(stream) => stream(input, sender.clone()),
+            None => {
+                // Compat path: the one-shot handler's future is the
+                // producer; the shared state machine wraps its result
+                // as the single terminal event.
+                Box::pin(async move { capability.invoke(input).await })
+            }
+        };
+        Ok(CapabilityStream::new(producer, sender, receiver))
     }
 }
 
