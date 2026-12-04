@@ -17,8 +17,9 @@ use soryn_core::{CoreError, Intent, Planner, Principal};
 
 use super::{
     parse_chat_response, parse_search_response, BackendError, BackendFuture, ChatResponse,
-    PaletteCapabilityState, PermissionState, PluginCatalogSnapshot, PluginInstallOutcome,
-    SearchRequest, SearchResponse, ShellBackend, TierStateSnapshot,
+    PaletteCapabilityState, PermissionState, PlanPreviewSnapshot, PlanPreviewStep,
+    PluginCatalogSnapshot, PluginInstallOutcome, SearchRequest, SearchResponse, ShellBackend,
+    TierStateSnapshot,
 };
 
 use crate::scene::model::AuroraScene;
@@ -338,9 +339,91 @@ impl CoreBackend {
         })
     }
 
+    /// D1.2: plan the intent and validate it WITHOUT executing — the
+    /// preview the shell shows before approval. Every planned step is
+    /// joined with its capability card and typed permission state,
+    /// computed by the same [`permission_state_for`] the palette uses —
+    /// the preview predicts the gate, it never decides permissions.
+    pub fn preview_intent_impl(
+        &self,
+        text: String,
+        payload: Value,
+        principal: Principal,
+    ) -> BackendFuture<PlanPreviewSnapshot> {
+        let registry = Arc::clone(&self.registry);
+        let executor = Arc::clone(&self.executor);
+        Box::pin(async move {
+            let intent = Intent::new(text).with_payload(payload);
+            let plan = executor
+                .preview(&intent)
+                .await
+                .map_err(Self::map_core_error)?;
+            let catalog = registry.list().await;
+            let permissions_guard = registry.permissions();
+            let permissions = permissions_guard
+                .read()
+                .expect("permission store mutex poisoned");
+            let entitlements = registry.current_entitlements();
+            let policy = registry.current_policy();
+
+            let steps = plan
+                .steps
+                .into_iter()
+                .map(|step| {
+                    // preview() just validated the plan against this same
+                    // catalog, so the card is always found; the fallback
+                    // arm keeps that invariant load-bearing, not assumed.
+                    let metadata = catalog
+                        .iter()
+                        .find(|card| card.name == step.capability)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            soryn_core::CapabilityMetadata::new(
+                                step.capability.clone(),
+                                "0.0.0",
+                                "capability card missing at preview time",
+                            )
+                        });
+                    PlanPreviewStep {
+                        capability: step.capability,
+                        description: metadata.description.clone(),
+                        input: step.input,
+                        permission: permission_state_for(
+                            &metadata,
+                            &principal,
+                            &permissions,
+                            &entitlements,
+                            policy.as_ref(),
+                        ),
+                    }
+                })
+                .collect();
+            Ok(PlanPreviewSnapshot { steps })
+        })
+    }
+
+    /// D1.2: run the approved plan — the previewed steps in the order
+    /// the user left them. The executor validates first (a reordered
+    /// plan naming an unregistered capability is rejected typed and
+    /// nothing runs); every step then passes the full registry gate.
+    pub fn execute_plan_impl(
+        &self,
+        steps: Vec<soryn_core::PlanStep>,
+        principal: Principal,
+    ) -> BackendFuture<soryn_core::ExecutionReport> {
+        let executor = Arc::clone(&self.executor);
+        Box::pin(async move {
+            executor
+                .execute_plan(soryn_core::Plan { steps }, &principal)
+                .await
+                .map_err(Self::map_core_error)
+        })
+    }
+
     fn map_core_error(error: CoreError) -> BackendError {
         match error {
             CoreError::UnknownIntent => BackendError::UnknownIntent,
+            CoreError::InvalidPlan(message) => BackendError::InvalidPlan { message },
             CoreError::PermissionDenied { scope, .. } => BackendError::PermissionDenied {
                 missing_scope: scope.to_string(),
             },
@@ -511,6 +594,23 @@ impl ShellBackend for CoreBackend {
                 .await
                 .map_err(Self::map_core_error)
         })
+    }
+
+    fn preview_intent(
+        &self,
+        text: String,
+        payload: Value,
+        principal: Principal,
+    ) -> BackendFuture<PlanPreviewSnapshot> {
+        self.preview_intent_impl(text, payload, principal)
+    }
+
+    fn execute_plan(
+        &self,
+        steps: Vec<soryn_core::PlanStep>,
+        principal: Principal,
+    ) -> BackendFuture<soryn_core::ExecutionReport> {
+        self.execute_plan_impl(steps, principal)
     }
 
     fn catalog(&self) -> BackendFuture<Vec<soryn_core::CapabilityMetadata>> {

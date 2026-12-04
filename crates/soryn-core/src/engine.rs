@@ -9,8 +9,8 @@ use serde_json::Value;
 use tracing::instrument;
 
 use crate::permission::Principal;
-use crate::planner::Planner;
-use crate::planner::{Intent, Plan};
+use crate::planner::validate_plan;
+use crate::planner::{Intent, Plan, Planner};
 use crate::registry::CapabilityRegistry;
 use crate::{CoreError, CoreResult};
 
@@ -94,15 +94,34 @@ impl Executor {
         Self { registry, planner }
     }
 
-    /// Plan the intent, execute the plan, record the trace.
-    #[instrument(name = "executor.execute", skip(self, intent))]
-    pub async fn execute(
+    /// Plan the intent and validate it against the catalog WITHOUT
+    /// executing anything (D1.2): the shell previews this plan — steps,
+    /// capabilities, permission requirements — before any capability
+    /// runs. The planner's output is validated here so an unregistered
+    /// capability is a typed error at preview time, not an invoke-time
+    /// surprise.
+    #[instrument(name = "executor.preview", skip(self, intent))]
+    pub async fn preview(&self, intent: &Intent) -> CoreResult<Plan> {
+        let catalog = self.registry.list().await;
+        let plan = self.planner.plan(intent, &catalog)?;
+        validate_plan(&plan, &catalog)?;
+        Ok(plan)
+    }
+
+    /// Execute an explicit plan — the approved (possibly reordered) plan
+    /// from the preview — recording the trace. The plan is validated
+    /// against the catalog first: a reordered or edited plan that names
+    /// an unregistered capability is rejected typed and nothing runs.
+    /// Validation is permissive about ORDER — the user's reordering is
+    /// honored exactly — and strict about membership.
+    #[instrument(name = "executor.execute_plan", skip(self, plan))]
+    pub async fn execute_plan(
         &self,
-        intent: &Intent,
+        plan: Plan,
         principal: &Principal,
     ) -> CoreResult<ExecutionReport> {
         let catalog = self.registry.list().await;
-        let plan = self.planner.plan(intent, &catalog)?;
+        validate_plan(&plan, &catalog)?;
 
         let mut trace = Vec::with_capacity(plan.steps.len());
         for (step_index, step) in plan.steps.iter().enumerate() {
@@ -153,6 +172,19 @@ impl Executor {
             trace,
         })
     }
+
+    /// Plan the intent, execute the plan, record the trace. The
+    /// plan-without-preview path: [`Executor::preview`] plus
+    /// [`Executor::execute_plan`] back to back.
+    #[instrument(name = "executor.execute", skip(self, intent))]
+    pub async fn execute(
+        &self,
+        intent: &Intent,
+        principal: &Principal,
+    ) -> CoreResult<ExecutionReport> {
+        let plan = self.preview(intent).await?;
+        self.execute_plan(plan, principal).await
+    }
 }
 
 #[cfg(test)]
@@ -162,8 +194,10 @@ mod tests {
     use crate::capability::RegisteredCapability;
     use crate::permission::Scope;
     use crate::planner::FallbackPlanner;
+    use crate::planner::PlanStep;
     use crate::registry::grant_scope;
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Stub capability counting the invoices it is handed — the
     /// end-to-end stand-in for a real stage-0 native kernel.
@@ -353,6 +387,133 @@ mod tests {
             StepOutcome::TierDenied {
                 required_tier: "pro".to_string(),
             }
+        );
+    }
+
+    // D1.2: capabilities that count their own invocations — the
+    // preview/executed distinction needs a side-effect witness. The
+    // closure must be 'static, so each test owns a process-wide atomic
+    // (tests run in parallel; a shared counter would race).
+    fn counting_capability(counter: &'static AtomicUsize, name: &str) -> RegisteredCapability {
+        let metadata = CapabilityMetadata::new(name, "0.1.0", "Counts its own invocations");
+        RegisteredCapability::new(metadata, move |_input: Value| async move {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Ok(json!({ "counted": true }))
+        })
+    }
+
+    /// D1.2: preview plans and validates WITHOUT executing — no
+    /// capability runs at preview time; the approved plan's execution
+    /// is what increments the counter.
+    #[tokio::test]
+    async fn preview_plans_without_executing() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let registry = Arc::new(CapabilityRegistry::new());
+        registry
+            .register(counting_capability(&COUNT, "zz.counted"))
+            .await
+            .unwrap();
+        let executor = exec(Arc::clone(&registry));
+
+        let plan = executor
+            .preview(&Intent::new("run zz.counted"))
+            .await
+            .unwrap();
+
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].capability, "zz.counted");
+        assert_eq!(
+            COUNT.load(Ordering::Relaxed),
+            0,
+            "preview must not run any capability"
+        );
+
+        // Approval: the previewed plan executes.
+        let report = executor
+            .execute_plan(plan, &Principal::new("user"))
+            .await
+            .unwrap();
+        assert_eq!(report.status, RunStatus::Completed);
+        assert_eq!(COUNT.load(Ordering::Relaxed), 1);
+    }
+
+    /// D1.2: the user's reordering is honored — the executor runs the
+    /// approved plan in the order it was approved, not catalog order.
+    #[tokio::test]
+    async fn reordered_plan_is_honored() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let registry = Arc::new(CapabilityRegistry::new());
+        registry
+            .register(counting_capability(&COUNT, "zz.counted_a"))
+            .await
+            .unwrap();
+        registry
+            .register(counting_capability(&COUNT, "zz.counted_b"))
+            .await
+            .unwrap();
+        let executor = exec(Arc::clone(&registry));
+
+        // Catalog order is a-first; the preview would return that.
+        // Approval reorders: b before a.
+        let reordered = Plan {
+            steps: vec![
+                PlanStep {
+                    capability: "zz.counted_b".to_owned(),
+                    input: json!({"which": "b"}),
+                },
+                PlanStep {
+                    capability: "zz.counted_a".to_owned(),
+                    input: json!({"which": "a"}),
+                },
+            ],
+        };
+        let report = executor
+            .execute_plan(reordered, &Principal::new("user"))
+            .await
+            .unwrap();
+
+        assert_eq!(report.status, RunStatus::Completed);
+        let order: Vec<_> = report
+            .trace
+            .iter()
+            .map(|record| record.capability.as_str())
+            .collect();
+        assert_eq!(order, vec!["zz.counted_b", "zz.counted_a"]);
+    }
+
+    /// D1.2: a reordered or edited plan that names an unregistered
+    /// capability is rejected typed (InvalidPlan) and nothing runs —
+    /// the other half of "honored or validated-rejected".
+    #[tokio::test]
+    async fn reordered_plan_with_unknown_capability_is_rejected_typed() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let registry = Arc::new(CapabilityRegistry::new());
+        registry
+            .register(counting_capability(&COUNT, "zz.counted"))
+            .await
+            .unwrap();
+        let executor = exec(Arc::clone(&registry));
+
+        let edited = Plan {
+            steps: vec![PlanStep {
+                capability: "zz.renamed_away".to_owned(),
+                input: Value::Null,
+            }],
+        };
+        let error = executor
+            .execute_plan(edited, &Principal::new("user"))
+            .await
+            .unwrap_err();
+        match error {
+            CoreError::InvalidPlan(message) => {
+                assert!(message.contains("zz.renamed_away"), "{message}");
+            }
+            other => panic!("expected InvalidPlan, got {other:?}"),
+        }
+        assert_eq!(
+            COUNT.load(Ordering::Relaxed),
+            0,
+            "a rejected plan must run no capability"
         );
     }
 }

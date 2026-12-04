@@ -38,6 +38,9 @@ pub struct SessionSummary {
     pub kernel_dot: f64,
     pub kernel_hash: u64,
     pub kernel_tokens: usize,
+    /// D1.2: the steps the final intent's preview showed before
+    /// approval — the preview ran without executing anything.
+    pub preview_steps: usize,
 }
 
 /// Drive one scripted session: catalog → search → chat → intent, with the
@@ -160,11 +163,28 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
     )
     .await?;
 
-    let report = backend
-        .submit_intent(
+    // D1.2: the interactive path — plan, preview, then run the approved
+    // steps through the executor. The preview renders before anything
+    // executes; approval is what runs the registry gate per step.
+    let preview = backend
+        .preview_intent(
             "run search.query on the scans folder".to_string(),
+            serde_json::Value::Null,
             backend.principal().clone(),
         )
+        .await
+        .map_err(|error| error.to_string())?;
+    let preview_steps = preview.steps.len();
+    let approved: Vec<soryn_core::PlanStep> = preview
+        .steps
+        .into_iter()
+        .map(|step| soryn_core::PlanStep {
+            capability: step.capability,
+            input: step.input,
+        })
+        .collect();
+    let report = backend
+        .execute_plan(approved, backend.principal().clone())
         .await
         .map_err(|error| error.to_string())?;
     let strip = PlanStrip::from_report(&report);
@@ -184,6 +204,7 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
         kernel_dot: kernel_dot["dot"].as_f64().unwrap_or(f64::NAN),
         kernel_hash: kernel_hash["hash"].as_u64().unwrap_or(u64::MAX),
         kernel_tokens: kernel_tokens["count"].as_u64().unwrap_or(0) as usize,
+        preview_steps,
     })
 }
 
@@ -283,6 +304,11 @@ mod tests {
         );
         // Frames always ticked; rendering depends on adapter availability.
         assert_eq!(summary.scene_frames, 3);
+
+        // D1.2: the final intent went through preview → approve — the
+        // preview showed exactly the plan's one step, then the approved
+        // run produced the same completed strip.
+        assert_eq!(summary.preview_steps, 1);
 
         // Stage-1 integration: the kernel results from the session match
         // the direct kernel calls on the same inputs — the full path

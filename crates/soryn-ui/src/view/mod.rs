@@ -6,6 +6,7 @@
 pub mod catalog;
 pub mod chat;
 pub mod palette;
+pub mod plan_preview;
 pub mod plan_strip;
 pub mod search;
 pub mod settings;
