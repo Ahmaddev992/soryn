@@ -23,6 +23,13 @@
 //! resurrected — the revalidation answers `Revoked` for it and any event
 //! batch carrying it is refused typed, fail-closed, with the refusal
 //! recorded in the bounded broker event log.
+//!
+//! Live revocation (D4.5): a reconnect is not required for a revocation
+//! to bite. The host checks the live authorizer on **every** event batch
+//! (`BrokerService::push_events`), so a revoked watch's events are
+//! refused from the moment of revocation; and the broker polls
+//! `PollWatchUpdates` every [`WATCH_UPDATE_POLL`] while connected, so it
+//! drops the watch from its own table without waiting for a reconnect.
 
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -46,6 +53,8 @@ use crate::brokerpb::broker::PushEventsResponse;
 use crate::brokerpb::broker::WatchDecision;
 use crate::brokerpb::broker::WatchOutcome;
 use crate::brokerpb::broker::WatchRule;
+use crate::brokerpb::broker::WatchUpdateRequest;
+use crate::brokerpb::broker::WatchUpdateResponse;
 
 /// The service name the broker transport reports health for.
 pub const BROKER_SERVICE_NAME: &str = "soryn.broker.v1.Broker";
@@ -75,6 +84,14 @@ pub const CONNECT_BUDGET: Duration = Duration::from_secs(10);
 
 /// Poll cadence while the connect budget has not expired.
 pub const CONNECT_POLL: Duration = Duration::from_millis(50);
+
+/// Cadence the broker polls live watch-rule updates (D4.5) while
+/// connected. Control-rate by design (the event-batch sizing rule): fast
+/// enough that a host-side revocation lands well within a session, slow
+/// enough never to matter next to event traffic. Tests may drive
+/// the poll explicitly through the RPC; the cadence is only the
+/// session loop's default.
+pub const WATCH_UPDATE_POLL: Duration = Duration::from_millis(250);
 
 // ---------------------------------------------------------------------------
 // Endpoint
@@ -289,8 +306,13 @@ pub enum BrokerLogEntry {
         accepted: Vec<u64>,
         refused: Vec<u64>,
     },
-    /// One watch's events were refused (revoked/unknown at revalidation).
+    /// One watch's events were refused (revoked/unknown at revalidation,
+    /// or revoked live since it — the D4.5 push-time authorizer check).
     WatchRefused { watch_id: u64 },
+    /// A watch was revoked live on a connected broker (D4.5): dropped
+    /// from the accepted set at revocation time, not at the next
+    /// reconnect.
+    WatchRevoked { watch_id: u64 },
     /// A batch was accepted in full.
     BatchAccepted { sequence: u64, events: usize },
     /// A batch was refused in full (fail-closed).
@@ -459,6 +481,34 @@ impl BrokerState {
             inner.record(BrokerLogEntry::WatchRefused { watch_id });
         }
         decisions
+    }
+
+    /// Live watch-rule revocation (D4.5): drop a watch from the accepted
+    /// set **between** reconnects and record the audit entry. The
+    /// authorizer stays the only grant authority; this keeps the
+    /// transport's accepted set in step so batches carrying the watch
+    /// are refused typed from the moment of revocation, and the
+    /// broker's next `PollWatchUpdates` answer reports `Revoked`.
+    /// Returns whether the watch had been accepted.
+    pub fn revoke_watch(&self, watch_id: u64) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("broker state lock is never poisoned while held correctly");
+        let was_accepted = inner.accepted_watches.remove(&watch_id);
+        inner.record(BrokerLogEntry::WatchRevoked { watch_id });
+        was_accepted
+    }
+
+    /// Record a push-time live refusal (the D4.5 authorizer check): the
+    /// same audit trail `accept_batch` writes for its own refusals.
+    pub fn record_watch_refused(&self, watch_id: u64, reason: String) {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("broker state lock is never poisoned while held correctly");
+        inner.record(BrokerLogEntry::WatchRefused { watch_id });
+        inner.record(BrokerLogEntry::BatchRefused { reason });
     }
 
     /// Sequence-aware batch gate + retention: mutates state (watermark,
@@ -707,11 +757,77 @@ impl Broker for BrokerService {
     ) -> Result<Response<PushEventsResponse>, Status> {
         let batch = request.into_inner();
         let size = batch.encoded_len();
+        // Live revocation gate (D4.5): the authorizer is the live
+        // authority on every batch, not only at revalidation — a watch
+        // revoked since the broker's last Connect is refused here without
+        // any reconnect (the D2 deviation, closed). Deterministic order:
+        // the lowest refused id names the failure. It applies to a
+        // serving transport only; an uninitialized one keeps the health
+        // gate's typed `broker.not_initialized` refusal below.
+        let live_refused: Vec<u64> = if self.state.is_initialized() {
+            let mut ids: Vec<u64> = batch
+                .events
+                .iter()
+                .map(|event| event.watch_id)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            ids.sort_unstable();
+            ids.into_iter()
+                .filter(|id| self.authorizer.validate(*id) != WatchValidation::Accepted)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(watch_id) = live_refused.first() {
+            let reason = format!(
+                "broker.watch_refused: watch {watch_id} is not active (revoked or unknown at \
+                 the last revalidation or revoked live since)"
+            );
+            self.state.record_watch_refused(*watch_id, reason.clone());
+            return Err(Status::permission_denied(reason));
+        }
         self.state
             .accept_batch_with_sink(&batch, size, self.sink.as_ref().map(|s| s.as_ref()))
             .map_err(BrokerService::rejection_to_status)?;
         let accepted = batch.events.len() as u64;
         Ok(Response::new(PushEventsResponse { accepted }))
+    }
+
+    async fn poll_watch_updates(
+        &self,
+        request: Request<WatchUpdateRequest>,
+    ) -> Result<Response<WatchUpdateResponse>, Status> {
+        let request = request.into_inner();
+        // Stateless live verdict (D4.5): the authorizer is asked *now*,
+        // per requested id, same order — no update history is kept, and
+        // the poll never arms or re-arms the transport (the health gate
+        // stays tied to Connect).
+        let decisions = request
+            .watch_ids
+            .iter()
+            .map(|watch_id| {
+                let outcome = match self.authorizer.validate(*watch_id) {
+                    WatchValidation::Accepted => WatchOutcome::Accepted,
+                    WatchValidation::Revoked => WatchOutcome::Revoked,
+                    WatchValidation::Unknown => WatchOutcome::Unknown,
+                };
+                let reason = match outcome {
+                    WatchOutcome::Accepted => String::new(),
+                    WatchOutcome::Revoked => "watch rule is no longer granted".to_string(),
+                    WatchOutcome::Unknown => "no record of this watch id".to_string(),
+                    WatchOutcome::Unspecified => {
+                        "authorizer returned an unspecified outcome".to_string()
+                    }
+                };
+                WatchDecision {
+                    watch_id: *watch_id,
+                    outcome: outcome as i32,
+                    reason,
+                }
+            })
+            .collect();
+        Ok(Response::new(WatchUpdateResponse { decisions }))
     }
 }
 
@@ -1042,6 +1158,22 @@ impl BrokerConnection {
             .push_events(batch)
             .await
             .map(|response| response.into_inner().accepted)
+            .map_err(BrokerError::from_status)
+    }
+
+    /// The live watch-update poll (D4.5): present the watch ids this
+    /// broker holds, receive the host's current per-rule verdict. Called
+    /// on a [`WATCH_UPDATE_POLL`] cadence while connected; a host-side
+    /// revocation takes effect at the next poll, never only at the next
+    /// reconnect.
+    pub async fn poll_watch_updates(
+        &mut self,
+        request: WatchUpdateRequest,
+    ) -> Result<WatchUpdateResponse, BrokerError> {
+        self.client
+            .poll_watch_updates(request)
+            .await
+            .map(|response| response.into_inner())
             .map_err(BrokerError::from_status)
     }
 

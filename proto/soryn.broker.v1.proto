@@ -29,6 +29,17 @@
 // Accepted / Revoked / Unknown. A watch revoked while the broker was
 // down is never resurrected — its events are refused typed.
 //
+// Live watch-rule updates (D4.5): revalidation alone leaves a
+// host-side revocation invisible until the broker's next reconnect.
+// The broker therefore polls PollWatchUpdates while connected — the
+// host answers with the current per-rule verdict, so a revocation
+// takes effect (broker drops the watch, host refuses its events)
+// without any reconnect. The poll is pull-based by design: the broker
+// is the gRPC client (the bInheritHandles=FALSE direction), so the
+// host cannot push; and the poll is stateless ("validate these ids
+// now"), keeping the host the only authority with no update history
+// to bound.
+//
 // Versioning: field numbers are never reused; breaking changes are a new
 // package (soryn.broker.v2), never a mutation of v1 (same rules as
 // soryn.lab.v1 / soryn.control.v1 / soryn.plugin.v1).
@@ -51,6 +62,17 @@ service Broker {
   // rule was not accepted at the last revalidation — fail-closed, with
   // the refusal recorded in the host's broker event log.
   rpc PushEvents (EventBatch) returns (PushEventsResponse);
+
+  // Live watch-rule updates (D4.5): the broker polls this while
+  // connected, presenting the watch ids it currently holds; the host
+  // answers with the current per-rule verdict — the same decisions
+  // Connect returns, without a reconnect. A host-side revocation takes
+  // effect at the next poll: the broker drops the watch and stops
+  // pushing its events, fail-closed. Stateless and idempotent (the
+  // host validates against its live authority; no update history is
+  // kept). Does not arm or re-arm the transport — the health gate
+  // stays tied to Connect.
+  rpc PollWatchUpdates (WatchUpdateRequest) returns (WatchUpdateResponse);
 }
 
 // One watch rule the broker holds: what it watches on the broker's side.
@@ -125,4 +147,16 @@ message PushEventsResponse {
   // Number of events accepted from the batch (the whole batch on
   // success — batches fail closed, never partially).
   uint64 accepted = 1;
+}
+
+// The broker's live watch-update poll (D4.5): which watches does the
+// host still grant right now?
+message WatchUpdateRequest {
+  // The watch ids the broker currently holds, for a per-rule verdict.
+  repeated uint64 watch_ids = 1;
+}
+
+message WatchUpdateResponse {
+  // One decision per requested watch id, same order.
+  repeated WatchDecision decisions = 1;
 }
