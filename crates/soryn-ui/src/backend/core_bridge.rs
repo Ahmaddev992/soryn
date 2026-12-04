@@ -297,11 +297,20 @@ impl CoreBackend {
     /// part of the shell grant — the registry gate (policy, tier) still
     /// runs on every press; a signed admin policy denying the capability
     /// renders as the palette's typed denial, never a bypass.
+    /// D1.5: `chat.respond` requires its own scope (the capability name),
+    /// so the shell grant covers it beside `shell.ui` — the chat pane's
+    /// path stays granted while a policy can still deny chat
+    /// per-capability.
     pub fn grant_shell_scope(&self) {
         soryn_core::grant_scope(
             &self.registry,
             self.principal.clone(),
             soryn_core::Scope::new(SHELL_SCOPE),
+        );
+        soryn_core::grant_scope(
+            &self.registry,
+            self.principal.clone(),
+            soryn_core::Scope::new(CHAT_CAPABILITY),
         );
         soryn_core::grant_scope(
             &self.registry,
@@ -985,7 +994,7 @@ pub fn assemble_shell(
     soryn_ai::register_chat_capability(
         &registry,
         soryn_ai::chat_backend_from_dirs(&model_dirs),
-        soryn_core::Scope::new(SHELL_SCOPE),
+        soryn_core::Scope::new(CHAT_CAPABILITY),
     )
     .expect("chat.respond must register");
 
@@ -1083,6 +1092,129 @@ mod tests {
                 assert!(message.contains("unavailable"), "{message}");
             }
             other => panic!("expected CapabilityFailed, got {other:?}"),
+        }
+    }
+
+    // ---- D1.5: chat's own scope, policy-deniable per-capability ----
+
+    #[test]
+    fn chat_requires_its_own_scope_not_the_shell_scope() {
+        // D1.5: the registration seam. `chat.respond` no longer requires
+        // `shell.ui` — a principal holding only the shell scope cannot
+        // invoke chat, which is what makes a per-capability chat policy
+        // and permission story possible at all.
+        let registry = stage1_registry(corpus_service());
+        // Pro entitlements (the `backend()` helper's shape): this test
+        // exercises the scope gate, not the tier gate.
+        soryn_core::install_entitlements(
+            &registry,
+            soryn_core::Entitlements::from_license_state(&soryn_core::LicenseState::Pro {
+                license_id: "test-license".to_string(),
+                expires_at: None,
+            }),
+        );
+        let backend = CoreBackend::new(
+            Arc::clone(&registry),
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell-only"),
+        );
+        backend.grant_shell_scope();
+        let shell_only = CoreBackend::new(
+            Arc::clone(&registry),
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell-scope-only"),
+        );
+        // The shell-scope-only principal gets exactly the scopes the
+        // shell grant carries minus chat — the pre-D1.5 grant shape.
+        soryn_core::grant_scope(
+            &registry,
+            shell_only.principal().clone(),
+            soryn_core::Scope::new(SHELL_SCOPE),
+        );
+
+        let error = pollster::block_on(shell_only.chat("hello".to_string())).unwrap_err();
+        match error {
+            BackendError::PermissionDenied { missing_scope } => {
+                // The missing scope is chat's own, not the shell's.
+                assert_eq!(missing_scope, CHAT_CAPABILITY, "{missing_scope}");
+            }
+            other => panic!("expected PermissionDenied, got {other:?}"),
+        }
+        // The full shell grant (chat scope included) goes through the
+        // gate to the handler, which degrades typed without a model.
+        let error = pollster::block_on(backend.chat("hello".to_string())).unwrap_err();
+        assert!(
+            matches!(error, BackendError::CapabilityFailed { .. }),
+            "granted chat reaches the handler: {error:?}"
+        );
+    }
+
+    #[test]
+    fn chat_policy_denial_agrees_between_palette_and_chat() {
+        // D1.5 AC: a deny policy on chat blocks invocation with the
+        // typed denial surfaced in the palette (denied-by-policy state)
+        // and in the chat pane (typed PolicyDenied error) — computed in
+        // the registry's gate order, so the label predicts the gate.
+        let registry = stage1_registry(corpus_service());
+        soryn_core::install_entitlements(&registry, free_entitlements());
+        soryn_core::install_policy(
+            &registry,
+            Some(soryn_core::EnforcedPolicy::from_payload(
+                soryn_core::PolicyPayload {
+                    policy_id: "deny-chat".to_string(),
+                    issued_at: 0,
+                    expires_at: None,
+                    rules: vec![soryn_core::PolicyRule {
+                        capability: CHAT_CAPABILITY.to_string(),
+                        principal: None,
+                    }],
+                },
+            )),
+        );
+        let backend = CoreBackend::new(
+            Arc::clone(&registry),
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+        );
+        backend.grant_shell_scope();
+
+        // Palette: chat renders denied-by-policy with the policy id.
+        let states = pollster::block_on(backend.palette_state()).unwrap();
+        let chat = states
+            .iter()
+            .find(|s| s.id == CHAT_CAPABILITY)
+            .expect("chat.respond in the palette snapshot");
+        assert_eq!(
+            chat.state,
+            PermissionState::DeniedByPolicy {
+                policy_id: "deny-chat".to_string()
+            }
+        );
+        // The denial is per-capability: search is untouched.
+        let search = states
+            .iter()
+            .find(|s| s.id == SEARCH_CAPABILITY)
+            .expect("search.query in the palette snapshot");
+        assert_ne!(
+            search.state,
+            PermissionState::DeniedByPolicy {
+                policy_id: "deny-chat".to_string()
+            }
+        );
+
+        // Chat pane: the same policy denies typed, rule quoted.
+        let error = pollster::block_on(backend.chat("hello".to_string())).unwrap_err();
+        match error {
+            BackendError::PolicyDenied {
+                capability,
+                policy_id,
+                rule,
+            } => {
+                assert_eq!(capability, CHAT_CAPABILITY);
+                assert_eq!(policy_id, "deny-chat");
+                assert!(rule.contains("any principal"), "{rule}");
+            }
+            other => panic!("expected PolicyDenied, got {other:?}"),
         }
     }
 

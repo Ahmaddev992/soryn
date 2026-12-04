@@ -306,6 +306,108 @@ pub fn sign_policy(
     })
 }
 
+/// D1.5: the typed migration for policies saved before `chat.respond`
+/// had its own scope. Pre-0.4 stage-1 assemblies registered chat under
+/// the shell scope (`shell.ui`), so an admin who wanted to deny chat had
+/// no per-capability rule to write — the capability name was still the
+/// only rule form. Migration is therefore a pure payload rewrite: a deny
+/// rule naming `chat.respond` is already the correct, specific form and
+/// passes through untouched; a rule naming the old shared scope
+/// (`shell.ui` or its `shell.*` family) is rewritten to name the
+/// capabilities it actually denied on a pre-change install — the ones
+/// that required `shell.ui` — so the admin's intent survives the scope
+/// change instead of silently widening or evaporating.
+///
+/// The rewrite is typed and auditable: every rule touched is reported in
+/// the returned [`MigratedPolicy`], and the migrated payload re-signs
+/// through the normal provisioning path (`soryn-provision sign-policy`) —
+/// a migration never fabricates a signature.
+pub fn migrate_policy_payload(payload: PolicyPayload) -> MigratedPolicy {
+    const LEGACY_SHELL_SCOPE: &str = "shell.ui";
+    /// The capabilities a pre-change install registered under
+    /// `shell.ui` (D1.5 removes chat from this set; search keeps it).
+    const LEGACY_SHELL_SCOPE_CAPABILITIES: [&str; 2] = ["search.query", "chat.respond"];
+
+    let mut notes = Vec::new();
+    let rules = payload
+        .rules
+        .into_iter()
+        .map(|rule| {
+            let matches_legacy = match rule.capability.strip_suffix('*') {
+                Some(prefix) => LEGACY_SHELL_SCOPE.starts_with(prefix),
+                None => rule.capability == LEGACY_SHELL_SCOPE,
+            };
+            if !matches_legacy {
+                return (vec![rule], None);
+            }
+            let principal_note = match &rule.principal {
+                Some(p) => format!(" (principal '{p}')"),
+                None => String::new(),
+            };
+            let note = format!(
+                "rule '{}'{} rewritten to name the capabilities shell.ui gated pre-D1.5: {}",
+                rule.capability,
+                principal_note,
+                LEGACY_SHELL_SCOPE_CAPABILITIES.join(", ")
+            );
+            let rewritten = LEGACY_SHELL_SCOPE_CAPABILITIES
+                .map(|capability| PolicyRule {
+                    capability: capability.to_string(),
+                    principal: rule.principal.clone(),
+                })
+                .into_iter()
+                .collect::<Vec<_>>();
+            (rewritten, Some(note))
+        })
+        .collect::<Vec<_>>();
+
+    let mut migrated_rules = Vec::new();
+    for (rule, note) in rules {
+        match note {
+            Some(note) => {
+                notes.push(note);
+                migrated_rules.extend(rule);
+            }
+            None => migrated_rules.extend(rule),
+        }
+    }
+
+    let changed = notes.iter().any(|note| {
+        // A rewrite that names chat.respond preserves a chat denial;
+        // one that does not means the admin's rule no longer denies
+        // chat — surfaced so the operator can decide, never guessed.
+        !note.contains("chat.respond")
+    });
+    MigratedPolicy {
+        payload: PolicyPayload {
+            policy_id: payload.policy_id,
+            issued_at: payload.issued_at,
+            expires_at: payload.expires_at,
+            rules: migrated_rules,
+        },
+        notes,
+        chat_denial_preserved: !changed,
+    }
+}
+
+/// The outcome of [`migrate_policy_payload`]: the migrated payload (re-sign
+/// through provisioning) plus the audit trail — what was rewritten and
+/// whether a legacy shell-scope denial still covers chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigratedPolicy {
+    /// The migrated payload. Same policy id and expiry; only rules may
+    /// differ from the input.
+    pub payload: PolicyPayload,
+    /// One human-readable note per rewritten rule, in rule order.
+    pub notes: Vec<String>,
+    /// Whether every legacy shell-scope rule this migration rewrote
+    /// still denies `chat.respond` after the rewrite. `false` means the
+    /// admin's signed intent no longer covers chat and a human should
+    /// re-sign a policy that says what they mean — the migration never
+    /// silently drops or invents a chat denial.
+    pub chat_denial_preserved: bool,
+}
+
 fn decode_hex(s: &str) -> Result<Vec<u8>, PolicyError> {
     hex::decode(s.trim()).map_err(|e| PolicyError::Malformed(format!("bad hex: {e}")))
 }
@@ -547,5 +649,172 @@ mod tests {
             .validate_bytes(&bytes, payload.issued_at + 1)
             .expect("signed policy verifies");
         assert_eq!(verified, payload);
+    }
+
+    // ---- D1.5: the typed migration for pre-chat-scope policies ----
+
+    /// A pre-D1.5 policy: rules written when `chat.respond` required
+    /// `shell.ui`. The fixture shape is exactly what an admin's
+    /// `policy-payload.json` held before the scope change.
+    fn pre_d1_5_payload(rules: Vec<PolicyRule>) -> PolicyPayload {
+        PolicyPayload {
+            policy_id: "legacy-shell-scope".to_string(),
+            issued_at: 1_700_000_000,
+            expires_at: None,
+            rules,
+        }
+    }
+
+    #[test]
+    fn migration_passes_chat_named_rules_through_untouched() {
+        // The specific form already denies chat per-capability on both
+        // the old and the new assembly — migration is a no-op for it.
+        let payload = pre_d1_5_payload(vec![PolicyRule {
+            capability: "chat.respond".to_string(),
+            principal: None,
+        }]);
+        let migrated = migrate_policy_payload(payload.clone());
+        assert_eq!(migrated.payload, payload);
+        assert!(migrated.notes.is_empty(), "{:?}", migrated.notes);
+        assert!(migrated.chat_denial_preserved);
+    }
+
+    #[test]
+    fn migration_rewrites_legacy_shell_scope_rule_to_capabilities() {
+        // The seam this deliverable fixes: a rule naming the shared
+        // scope was the only way to deny chat. The rewrite names the
+        // capabilities that scope actually gated, chat included.
+        let payload = pre_d1_5_payload(vec![PolicyRule {
+            capability: "shell.ui".to_string(),
+            principal: None,
+        }]);
+        let migrated = migrate_policy_payload(payload);
+        assert_eq!(
+            migrated
+                .payload
+                .rules
+                .iter()
+                .map(|r| r.capability.as_str())
+                .collect::<Vec<_>>(),
+            vec!["search.query", "chat.respond"]
+        );
+        assert!(migrated.chat_denial_preserved);
+        assert_eq!(migrated.notes.len(), 1);
+        assert!(
+            migrated.notes[0].contains("shell.ui"),
+            "{:?}",
+            migrated.notes
+        );
+    }
+
+    #[test]
+    fn migration_rewrites_the_shell_scope_family_glob() {
+        // `shell.*` matched `shell.ui` under the old registration, so
+        // the family rule migrates the same way; an unrelated glob
+        // (`fs.*`) passes through untouched.
+        let payload = pre_d1_5_payload(vec![
+            PolicyRule {
+                capability: "shell.*".to_string(),
+                principal: Some("ci-runner".to_string()),
+            },
+            PolicyRule {
+                capability: "fs.*".to_string(),
+                principal: None,
+            },
+        ]);
+        let migrated = migrate_policy_payload(payload);
+        let capabilities: Vec<&str> = migrated
+            .payload
+            .rules
+            .iter()
+            .map(|r| r.capability.as_str())
+            .collect();
+        // `shell.*` rewrites to the two capabilities it gated; `fs.*`
+        // is untouched.
+        assert_eq!(capabilities, vec!["search.query", "chat.respond", "fs.*"]);
+        // The principal carries through the rewrite.
+        assert_eq!(
+            migrated.payload.rules[0].principal,
+            Some("ci-runner".to_string())
+        );
+        assert_eq!(migrated.notes.len(), 1);
+        assert!(migrated.chat_denial_preserved);
+    }
+
+    #[test]
+    fn migrated_payload_re_signs_and_enforces_chat_denial() {
+        // The full pre-change path: the legacy payload signs, the
+        // migration rewrites it, the re-signed file verifies against the
+        // admin key, and the enforced policy denies chat — the exact
+        // acceptance the scope change promises.
+        let legacy = pre_d1_5_payload(vec![PolicyRule {
+            capability: "shell.ui".to_string(),
+            principal: None,
+        }]);
+        let migrated = migrate_policy_payload(legacy);
+        assert!(migrated.chat_denial_preserved);
+
+        let file = sign_policy(&dev_signing_key(), &migrated.payload).unwrap();
+        let verified = validator()
+            .validate_bytes(
+                &serde_json::to_vec(&file).unwrap(),
+                migrated.payload.issued_at + 1,
+            )
+            .expect("re-signed migrated policy verifies");
+        let enforced = EnforcedPolicy::from_payload(verified);
+        assert!(
+            enforced
+                .denies("chat.respond", &Principal::new("user"))
+                .is_some(),
+            "migrated policy must deny chat.respond"
+        );
+    }
+
+    #[test]
+    fn migration_fixture_file_still_loads_and_migrates() {
+        // AC: pre-change policies still load. The on-disk fixture is a
+        // signed pre-D1.5 policy file (the exact bytes an old install
+        // shipped); it verifies, migrates, re-signs, and verifies again.
+        let dir = std::env::temp_dir().join("soryn-policy-d15-fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("policy.json");
+        write_policy(
+            &path,
+            &pre_d1_5_payload(vec![
+                PolicyRule {
+                    capability: "shell.ui".to_string(),
+                    principal: None,
+                },
+                PolicyRule {
+                    capability: "net.*".to_string(),
+                    principal: None,
+                },
+            ]),
+            &dev_signing_key(),
+        );
+
+        // Load: the pre-change file verifies against the admin key —
+        // the format never migrated, only the rule semantics did.
+        let payload = validator()
+            .validate(&path, 1_760_000_000)
+            .expect("pre-D1.5 policy file still loads");
+        assert_eq!(payload.policy_id, "legacy-shell-scope");
+
+        // Migrate + re-sign + reload: the rewritten payload is a valid
+        // policy file in the current format.
+        let migrated = migrate_policy_payload(payload);
+        assert!(migrated.chat_denial_preserved);
+        let file = sign_policy(&dev_signing_key(), &migrated.payload).unwrap();
+        let reloaded = validator()
+            .validate_bytes(&serde_json::to_vec(&file).unwrap(), 1_760_000_000)
+            .expect("migrated policy file loads");
+        let enforced = EnforcedPolicy::from_payload(reloaded);
+        assert!(enforced
+            .denies("chat.respond", &Principal::new("user"))
+            .is_some());
+        // The untouched `net.*` family rule survives verbatim.
+        assert!(enforced
+            .denies("net.egress", &Principal::new("user"))
+            .is_some());
     }
 }

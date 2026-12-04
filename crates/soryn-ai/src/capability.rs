@@ -8,8 +8,12 @@
 //! design", `lib.rs`).
 //!
 //! The registry owns permission gating: the registrar takes the scope the
-//! invoking principal must hold (the shell passes its own `shell.ui`), and
-//! `registry.invoke` denies typed before this code ever runs.
+//! invoking principal must hold, and `registry.invoke` denies typed before
+//! this code ever runs. Each capability registers under its own scope —
+//! `search.query` under `search.query`, `chat.respond` under
+//! `chat.respond` (D1.5: chat's own scope is what lets a policy deny chat
+//! per-capability instead of with every shell capability that shared
+//! `shell.ui`) — and the shell grants its session the scopes it drives.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -683,14 +687,16 @@ pub fn chat_backend_from_dirs(dirs: &ModelDirs) -> SharedChatBackend {
     ))
 }
 
-/// Register `chat.respond` — local chat generation behind the shell's
-/// scope. Input `{ "message": "…" }`; output `{ "reply", "citations":
-/// [], "deltas" }` — `deltas` counts the streamed token chunks the
-/// backend emitted. The registry transport is one-shot, so the handler
-/// aggregates the per-token deltas into the reply; `deltas` > 1 proves
-/// streaming ran end-to-end through the real model loop. An unready
-/// backend (no model configured) fails typed — a capability failure
-/// carrying the backend's reason, never a canned reply.
+/// Register `chat.respond` — local chat generation behind its own scope
+/// (D1.5: the capability name is the scope, so a policy can deny chat
+/// per-capability; the shell grants its session this scope beside
+/// `shell.ui`). Input `{ "message": "…" }`; output `{ "reply",
+/// "citations": [], "deltas" }` — `deltas` counts the streamed token
+/// chunks the backend emitted. The registry transport is one-shot, so the
+/// handler aggregates the per-token deltas into the reply; `deltas` > 1
+/// proves streaming ran end-to-end through the real model loop. An
+/// unready backend (no model configured) fails typed — a capability
+/// failure carrying the backend's reason, never a canned reply.
 pub fn register_chat_capability(
     registry: &Arc<CapabilityRegistry>,
     backend: SharedChatBackend,
