@@ -94,6 +94,9 @@ impl CommandPalette {
         self.open = true;
         self.query = String::new();
         self.selected = 0;
+        // A fresh open is a fresh gate round — the previous outcome
+        // refers to an action that has already rendered.
+        self.outcome = None;
     }
 
     pub fn close(&mut self) {

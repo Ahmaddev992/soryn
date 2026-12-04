@@ -106,7 +106,11 @@ impl ShellState {
 /// Every interaction the shell can receive.
 #[derive(Debug, Clone)]
 pub enum Message {
-    OpenPalette,
+    /// Ctrl+K toggles the palette; opening it focuses the command
+    /// input so typing lands immediately — keyboard-first by design.
+    TogglePalette,
+    /// A key the shell ignores — the focus task's no-op map target.
+    Noop,
     /// Escape closes whichever overlay is open (palette first, then
     /// the tier panel) — one key, one exit, no modal traps.
     CloseOverlay,
@@ -188,10 +192,16 @@ pub enum QuickActionKind {
 /// The update loop: pure state transitions plus at most one Task spawn.
 pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
     match message {
-        Message::OpenPalette => {
-            state.palette.open();
-            Task::none()
+        Message::TogglePalette => {
+            if state.palette.is_open() {
+                state.palette.close();
+                Task::none()
+            } else {
+                state.palette.open();
+                text_input::focus::<Message>(PALETTE_INPUT_ID).map(|_| Message::Noop)
+            }
         }
+        Message::Noop => Task::none(),
         Message::CloseOverlay => {
             if state.palette.is_open() {
                 state.palette.close();
@@ -211,29 +221,36 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::PaletteMove(delta) => {
-            state.palette.move_selection(delta);
+            if state.palette.is_open() {
+                state.palette.move_selection(delta);
+            }
             Task::none()
         }
-        Message::PaletteChoose => match state.palette.choose() {
-            Some(PaletteAction::PromptSearch(id)) => {
-                // The pane flow routes through the permission bridge
-                // inside submit_search; the palette just hands off.
-                state.palette.close();
-                state.search.query_changed(id);
-                submit_search(state)
+        Message::PaletteChoose => {
+            if !state.palette.is_open() {
+                return Task::none();
             }
-            Some(PaletteAction::PromptChat(id)) => {
-                state.palette.close();
-                state.chat.draft_changed(format!("Use {id} to answer: "));
-                Task::none()
+            match state.palette.choose() {
+                Some(PaletteAction::PromptSearch(id)) => {
+                    // The pane flow routes through the permission bridge
+                    // inside submit_search; the palette just hands off.
+                    state.palette.close();
+                    state.search.query_changed(id);
+                    submit_search(state)
+                }
+                Some(PaletteAction::PromptChat(id)) => {
+                    state.palette.close();
+                    state.chat.draft_changed(format!("Use {id} to answer: "));
+                    Task::none()
+                }
+                // D6.1: every other capability invokes right here, through
+                // the same permission bridge the panes use — policy, scope,
+                // tier, handler. The palette stays open to render the typed
+                // outcome; a denial is never a silent close.
+                Some(PaletteAction::Invoke(name)) => invoke_capability(state, name),
+                None => Task::none(),
             }
-            // D6.1: every other capability invokes right here, through
-            // the same permission bridge the panes use — policy, scope,
-            // tier, handler. The palette stays open to render the typed
-            // outcome; a denial is never a silent close.
-            Some(PaletteAction::Invoke(name)) => invoke_capability(state, name),
-            None => Task::none(),
-        },
+        }
         Message::PaletteStateLoaded(entries) => {
             state
                 .palette
@@ -625,20 +642,25 @@ fn submit_search(state: &mut ShellState) -> Task<Message> {
     }
 }
 
-/// Ctrl+K opens the palette, Escape closes the palette or the tier
-/// panel (whichever is open). Everything else passes through to
-/// focused widgets.
+/// Ctrl+K toggles the palette (opening it focuses the command input),
+/// Enter executes the selection, arrows move it, Escape closes the
+/// palette or the tier panel (whichever is open). Everything else
+/// passes through to focused widgets.
 pub fn keyboard_subscription() -> Subscription<Message> {
     keyboard::on_key_press(|key, modifiers| {
-        if modifiers.control() {
-            if let keyboard::Key::Character(character) = &key {
-                if character.as_str() == "k" {
-                    return Some(Message::OpenPalette);
-                }
-            }
+        if let keyboard::Key::Named(named) = &key {
+            return match named {
+                keyboard::key::Named::ArrowUp => Some(Message::PaletteMove(-1)),
+                keyboard::key::Named::ArrowDown => Some(Message::PaletteMove(1)),
+                keyboard::key::Named::Enter => Some(Message::PaletteChoose),
+                keyboard::key::Named::Escape => Some(Message::CloseOverlay),
+                _ => None,
+            };
         }
-        if let keyboard::Key::Named(keyboard::key::Named::Escape) = key {
-            return Some(Message::CloseOverlay);
+        if let keyboard::Key::Character(character) = &key {
+            if modifiers.control() && character.as_str() == "k" {
+                return Some(Message::TogglePalette);
+            }
         }
         None
     })
@@ -901,6 +923,30 @@ fn search_pane(state: &ShellState) -> Element<'_, Message> {
     .into()
 }
 
+/// The palette's command-input widget id — focused when the palette
+/// opens, so keystrokes land in the filter immediately.
+const PALETTE_INPUT_ID: &str = "palette-command-input";
+
+/// Palette entry button style: quiet surface normally, a subtle
+/// accent highlight on the selected row — never the default filled
+/// blue, which painted whole scroll rows.
+fn palette_entry_style(selected: bool) -> button::Style {
+    button::Style {
+        background: Some(Background::Color(if selected {
+            Color::from_rgba(0.35, 0.45, 0.95, 0.20)
+        } else {
+            Color::from_rgba(0.0, 0.0, 0.0, 0.0)
+        })),
+        border: Border {
+            radius: 6.0.into(),
+            width: if selected { 1.0 } else { 0.0 },
+            color: ACCENT,
+        },
+        text_color: INK,
+        ..button::Style::default()
+    }
+}
+
 fn palette_overlay(state: &ShellState) -> Element<'_, Message> {
     let filtered = state.palette.filtered();
     let no_matches = filtered.is_empty();
@@ -951,22 +997,33 @@ fn palette_overlay(state: &ShellState) -> Element<'_, Message> {
                 (Some(format!("denied by policy · {policy_id}")), ERROR)
             }
         };
-        let mut entry_row = row![
-            text(format!("{marker} {}", entry.id)).style(|_| text::Style { color: Some(INK) }),
-            text(entry.description.clone())
-                .size(12)
-                .style(|_| text::Style { color: Some(MUTED) }),
+        // Two compact lines per entry: id + inline permission label,
+        // then the description. Width-bound buttons, custom styling —
+        // the default filled style paints whole scroll rows blue.
+        let mut header_row = row![
+            text(format!("{marker} {}", entry.id)).style(|_| text::Style { color: Some(INK) })
         ]
         .spacing(8);
         if let Some(line) = state_line {
-            entry_row = entry_row.push(text(line).size(12).style(move |_| text::Style {
+            header_row = header_row.push(text(line).size(11).style(move |_| text::Style {
                 color: Some(state_color),
             }));
         }
         entries = entries.push(
-            button(entry_row)
-                .on_press_maybe((!in_flight).then_some(Message::PaletteChoose))
-                .padding(6),
+            button(
+                column![
+                    header_row,
+                    text(entry.description.clone())
+                        .size(11)
+                        .style(|_| { text::Style { color: Some(MUTED) } })
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .on_press_maybe((!in_flight).then_some(Message::PaletteChoose))
+            .padding(6)
+            .style(move |_, _| palette_entry_style(index == selected)),
         );
     }
     if no_matches {
@@ -1004,9 +1061,13 @@ fn palette_overlay(state: &ShellState) -> Element<'_, Message> {
     let mut box_column = column![
         text_input("Type a command…", state.palette.query())
             .on_input(Message::PaletteQuery)
+            // The focused input consumes Enter for submit — the palette's
+            // execute key lives here, not only in the key subscription.
+            .on_submit(Message::PaletteChoose)
+            .id(text_input::Id::new(PALETTE_INPUT_ID))
             .width(Length::Fill),
         quick_row,
-        scrollable(entries).height(Length::Shrink),
+        scrollable(entries).height(Length::Fixed(280.0)),
     ]
     .spacing(8);
     if let Some(line) = outcome_line {
