@@ -33,6 +33,89 @@ pub struct SearchResponse {
     pub hits: Vec<SearchHit>,
 }
 
+/// The palette's typed permission state for one capability (D6.1). The
+/// label is computed in the registry's own gate order — policy deny,
+/// then scope, then tier — so it predicts what `registry.invoke` will
+/// enforce for the same principal. The palette renders the label; it
+/// never decides permissions itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionState {
+    /// Every required scope is granted, tier satisfied, no policy deny.
+    Allowed,
+    /// A required scope is not granted to this principal: invoking
+    /// returns the typed permission denial naming this scope.
+    NeedsApproval { scope: String },
+    /// The install's entitlement does not meet the capability's tier
+    /// requirement; the tier panel's upgrade/import path is the fix.
+    TierLocked { required_tier: String },
+    /// A signed admin policy denies this principal this capability —
+    /// binding even when scopes and tier would allow.
+    DeniedByPolicy { policy_id: String },
+}
+
+/// One palette row: the capability card plus its typed permission
+/// state, as of the snapshot call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteCapabilityState {
+    /// Registry capability name, e.g. `search.query`.
+    pub id: String,
+    /// One-line description from the capability card.
+    pub description: String,
+    /// The typed permission state (D6.1), computed in gate order.
+    pub state: PermissionState,
+}
+
+/// One per-kind row of a `lab.usage_timings` response (stage-2
+/// pipeline), view-ready. The pipeline's own order is slowest median
+/// cadence first — the "slowest capability" ranking; "top by recent
+/// use" re-ranks by `last_ms` descending.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KindTimingRow {
+    pub kind: String,
+    pub count: u64,
+    pub last_ms: u64,
+    pub gap_median_ms: f64,
+    pub gap_p90_ms: f64,
+}
+
+/// Parse a `lab.usage_timings` capability payload into view rows.
+/// Pure so malformed backend payloads fail here, not in a widget.
+/// Rows arrive in the pipeline's order (slowest cadence first) and are
+/// returned unchanged — ranking for the "recent" quick action is a
+/// separate pure sort on `last_ms`.
+pub fn parse_usage_timings(value: Value) -> Result<Vec<KindTimingRow>, BackendError> {
+    let kinds = value
+        .get("kinds")
+        .and_then(Value::as_array)
+        .ok_or_else(|| BackendError::CapabilityFailed {
+            capability: "lab.usage_timings".to_string(),
+            message: "output missing 'kinds' array".to_string(),
+        })?;
+    let mut rows = Vec::with_capacity(kinds.len());
+    for kind in kinds {
+        let name = kind.get("kind").and_then(Value::as_str).ok_or_else(|| {
+            BackendError::CapabilityFailed {
+                capability: "lab.usage_timings".to_string(),
+                message: "kind row missing 'kind'".to_string(),
+            }
+        })?;
+        rows.push(KindTimingRow {
+            kind: name.to_string(),
+            count: kind.get("count").and_then(Value::as_u64).unwrap_or(0),
+            last_ms: kind.get("last_ms").and_then(Value::as_u64).unwrap_or(0),
+            gap_median_ms: kind
+                .get("gap_median_ms")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            gap_p90_ms: kind
+                .get("gap_p90_ms")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+        });
+    }
+    Ok(rows)
+}
+
 /// The install's tier state for the shell's tier surface (D6.4): the
 /// entitlement state the registry enforces (D6.2/D6.3) plus the
 /// settings store's resolved tier (D6.1 — what `SORYN_TIER` overrides).
@@ -84,6 +167,12 @@ pub enum BackendError {
     PermissionDenied { missing_scope: String },
     #[error("tier denied: this capability requires the '{required_tier}' tier")]
     TierDenied { required_tier: String },
+    #[error("denied by policy '{policy_id}': rule denies '{capability}' — {rule}")]
+    PolicyDenied {
+        capability: String,
+        policy_id: String,
+        rule: String,
+    },
     #[error("capability '{capability}' failed: {message}")]
     CapabilityFailed { capability: String, message: String },
     #[error("capability '{name}' is not registered")]
@@ -116,6 +205,20 @@ pub trait ShellBackend: Send + Sync {
 
     /// The capability catalog, for the command palette and status line.
     fn catalog(&self) -> BackendFuture<Vec<soryn_core::CapabilityMetadata>>;
+
+    /// The palette snapshot (D6.1): every registered capability with
+    /// its typed permission state as of this call — the same state the
+    /// registry's invoke gate will enforce for this principal, read in
+    /// the same precedence (policy, then scope, then tier).
+    fn palette_state(&self) -> BackendFuture<Vec<PaletteCapabilityState>>;
+
+    /// Invoke one capability by name through the registry's permission
+    /// bridge (D6.1) — the same gate path `search`/`chat` take: admin
+    /// policy deny first, then scope, then tier, then the handler. A
+    /// denial arrives typed; the palette renders it, never a silent
+    /// failure. Input is the caller's responsibility — the palette
+    /// sends `{}` for capabilities without a pane flow.
+    fn invoke_capability(&self, name: String, input: Value) -> BackendFuture<Value>;
 
     /// The install's tier state (D6.4): entitlements plus the settings
     /// tier, for the tier panel and status-bar badge.
