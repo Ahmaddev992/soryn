@@ -679,4 +679,62 @@ mod tests {
         write_png(&dir.join("tc-1-after.png"), &after);
         assert_ne!(before, after, "the preset must change the rendered frame");
     }
+
+    /// Stage-8 QA evidence (D8.1): with `SORYN_QA_EVIDENCE_DIR` set,
+    /// renders before/after pairs for each shipped theme — before is
+    /// the default look, after is the built-in preset applied through
+    /// the same host-side motion pairing the shell uses — at one
+    /// viewport (1280×720). Adapter-gated like the pixel test.
+    #[test]
+    fn qa_evidence_theme_pairs_per_preset() {
+        let Some(dir) = std::env::var_os("SORYN_QA_EVIDENCE_DIR") else {
+            return; // evidence capture is opt-in; CI runs without it
+        };
+        let Some(renderer) = SceneRenderer::try_new(1280, 720) else {
+            eprintln!("no wgpu adapter — theme QA evidence capture skipped");
+            return;
+        };
+
+        let write_png = |path: &std::path::Path, rgba: &[u8]| {
+            let file = std::fs::File::create(path).expect("create evidence png");
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 1280, 720);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("png header");
+            writer.write_image_data(rgba).expect("png data");
+        };
+
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create evidence dir");
+
+        for (case, name) in [
+            ("tc-2", "calm"),
+            ("tc-3", "high-contrast"),
+            ("tc-4", "reduced-motion"),
+        ] {
+            let preset = crate::scene::preset::builtin_presets()
+                .into_iter()
+                .find(|preset| preset.name == name)
+                .unwrap_or_else(|| panic!("{name} must be a shipped builtin"));
+
+            // Before: the default look, freshly seeded — the same scene
+            // state a user starts from.
+            let mut scene = AuroraScene::new(256, 42, MotionPolicy::Animated);
+            let before = renderer.read_frame_rgba(&scene.params()).unwrap();
+
+            // After: the runtime path — preset applied, then the
+            // host-side motion pairing (reduced-motion freezes the
+            // model; the others stay animated).
+            scene.apply_preset(&preset);
+            scene.set_motion(crate::view::theme::motion_for_theme(name));
+            let after = renderer.read_frame_rgba(&scene.params()).unwrap();
+
+            write_png(dir.join(format!("{case}-before.png")).as_path(), &before);
+            write_png(dir.join(format!("{case}-after.png")).as_path(), &after);
+            assert_ne!(
+                before, after,
+                "{name} must change the rendered frame at equal viewport"
+            );
+        }
+    }
 }
