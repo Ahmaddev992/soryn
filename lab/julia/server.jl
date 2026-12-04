@@ -128,6 +128,80 @@ function lab_rank(request::RankRequest)
     RankResponse(hits = hits)
 end
 
+# Usage-timing aggregation (0.3 stage-2 D2.2): per-kind gap statistics and
+# the last-seen instant over the same event stream lab_usage_analytics
+# consumes. Events are sorted by (timestamp_ms, kind); consecutive events
+# of one kind form gaps; response reports min / median / p90 / max over the
+# gaps plus last_ms and the event count. Kinds sort by median gap
+# DESCENDING (slowest cadence first), ties by kind byte-order; a
+# single-event kind has no gaps and sorts last with zero gap fields.
+# Events after the injected clock (now_ms) never enter the aggregation.
+function lab_usage_timings(request::UsageTimingsRequest)
+    # Observable events only, paired in timestamp order with kind as the
+    # deterministic tiebreak — the same rule the Rust mirror applies.
+    observable = sort(
+        [e for e in request.events if e.timestamp_ms <= request.now_ms];
+        by = e -> (e.timestamp_ms, e.kind),
+    )
+    gaps = Dict{String, Vector{UInt64}}()
+    last_ms = Dict{String, UInt64}()
+    counts = Dict{String, UInt64}()
+    for e in observable
+        k = e.kind
+        if haskey(last_ms, k)
+            # UInt64 arithmetic wraps in Julia; event order is ascending by
+            # construction, so the difference is non-negative anyway.
+            push!(get!(gaps, k, Vector{UInt64}()), e.timestamp_ms - last_ms[k])
+        end
+        counts[k] = get(counts, k, zero(UInt64)) + one(UInt64)
+        last_ms[k] = e.timestamp_ms
+    end
+
+    function median_of(vs::Vector{UInt64})::Float64
+        n = length(vs)
+        n == zero(Int) && return zero(Float64)
+        sorted = sort(vs)
+        if isodd(n)
+            Float64(sorted[cld(n, 2)])
+        else
+            (Float64(sorted[cld(n, 2) - 1]) + Float64(sorted[cld(n, 2)])) / 2.0
+        end
+    end
+    function p90_of(vs::Vector{UInt64})::Float64
+        n = length(vs)
+        n == zero(Int) && return zero(Float64)
+        sorted = sort(vs)
+        rank = max(1, Int(ceil(0.9 * Float64(n))))
+        Float64(sorted[rank])
+    end
+
+    timings = [
+        begin
+            has_cadence = counts[k] > one(UInt64)
+            vs = get(gaps, k, UInt64[])
+            KindTiming(
+                kind = k,
+                count = counts[k],
+                last_ms = last_ms[k],
+                gap_min_ms = has_cadence ? minimum(vs) : zero(UInt64),
+                gap_median_ms = median_of(vs),
+                gap_p90_ms = p90_of(vs),
+                gap_max_ms = has_cadence ? maximum(vs) : zero(UInt64),
+            )
+        end
+        for k in sort(collect(keys(counts)); by = first)
+    ]
+    # Slowest cadence first; kinds with no gaps (single event) sort last;
+    # ties by kind byte-order — a total order, like lab_rank's.
+    sort!(timings; by = t -> (
+        t.count <= one(UInt64),              # no-cadence kinds last
+        t.count > one(UInt64) ? -t.gap_median_ms : 0.0,
+        t.kind,
+    ))
+    limit = request.limit == zero(UInt32) ? length(timings) : Int(request.limit)
+    UsageTimingsResponse(kinds = timings[1:min(end, limit)])
+end
+
 function main()
     (port, init_delay_ms, debug) = parse_args(ARGS)
     server = GRPCServer("127.0.0.1", port; enable_health_check = true, debug_mode = debug)
@@ -162,6 +236,10 @@ function main()
 
     register_Lab_Rank!(server) do ctx, request::RankRequest
         lab_rank(request)
+    end
+
+    register_Lab_UsageTimings!(server) do ctx, request::UsageTimingsRequest
+        lab_usage_timings(request)
     end
 
     # Simulated init: health stays NOT_SERVING until the window elapses,

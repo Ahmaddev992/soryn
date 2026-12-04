@@ -254,6 +254,7 @@ mod tests {
                 soryn_lab::DETECT_ANOMALIES_CAPABILITY,
                 soryn_lab::RANK_CAPABILITY,
                 soryn_lab::USAGE_ANALYTICS_CAPABILITY,
+                soryn_lab::USAGE_TIMINGS_CAPABILITY,
                 soryn_native::CHUNK_HASH_CAPABILITY,
                 soryn_native::DOT_F32_CAPABILITY,
                 soryn_native::SCAN_TOKENS_CAPABILITY,

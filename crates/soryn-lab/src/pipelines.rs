@@ -20,6 +20,7 @@ use soryn_ipc::labpb::lab::AnomalyRequest;
 use soryn_ipc::labpb::lab::AnomalyResponse;
 use soryn_ipc::labpb::lab::AnomalySample;
 use soryn_ipc::labpb::lab::KindCount;
+use soryn_ipc::labpb::lab::KindTiming;
 use soryn_ipc::labpb::lab::RankItem;
 use soryn_ipc::labpb::lab::RankRequest;
 use soryn_ipc::labpb::lab::RankResponse;
@@ -28,6 +29,8 @@ use soryn_ipc::labpb::lab::UsageAnalyticsRequest;
 use soryn_ipc::labpb::lab::UsageAnalyticsResponse;
 use soryn_ipc::labpb::lab::UsageBucket;
 use soryn_ipc::labpb::lab::UsageEvent;
+use soryn_ipc::labpb::lab::UsageTimingsRequest;
+use soryn_ipc::labpb::lab::UsageTimingsResponse;
 use std::collections::BTreeMap;
 
 /// Usage analytics: count events per kind, and (when `bucket_ms > 0`)
@@ -192,6 +195,123 @@ pub fn rank(request: RankRequest) -> RankResponse {
         .collect();
 
     RankResponse { hits }
+}
+
+/// Usage-timing aggregation (0.3 stage-2 D2.2): per-kind gap statistics and
+/// the last-seen instant over the same event stream [`usage_analytics`]
+/// consumes.
+///
+/// Events are first sorted by `(timestamp_ms, kind)` — pairing is by
+/// timestamp order, with kind as the deterministic tiebreak. For each kind,
+/// consecutive events of that kind in that order form gaps; the response
+/// reports min / median / p90 / max over those gaps plus `last_ms` (the
+/// kind's most recent event at or before `now_ms`) and the event count.
+///
+/// Output contract (every backend implementation must match):
+/// - kinds sorted by median gap **descending** — the slowest cadence
+///   first — ties broken by kind in byte order (a total order),
+/// - a kind with a single event has no gaps: it sorts last (no cadence
+///   observed), with count = 1 and zero gap fields,
+/// - events after the injected clock (`now_ms`) never enter the
+///   aggregation, and `last_ms` never exceeds `now_ms`,
+/// - median of an even number of gaps is the mean of the two middle
+///   values; p90 is nearest-rank (ceil(0.9 * n), 1-based).
+///
+/// Degenerate inputs are answers, not errors: an empty request yields an
+/// empty response, and a single-event kind is a valid row.
+pub fn usage_timings(request: UsageTimingsRequest) -> UsageTimingsResponse {
+    let UsageTimingsRequest {
+        events,
+        now_ms,
+        limit,
+    } = request;
+
+    // Observable events only: the injected clock bounds the stream, same
+    // rule as the anomaly baseline.
+    let mut observable: Vec<&UsageEvent> = events
+        .iter()
+        .filter(|event| event.timestamp_ms <= now_ms)
+        .collect();
+    // Pair by timestamp order; kind is the deterministic tiebreak so the
+    // same multiset of events always pairs identically.
+    observable.sort_by(|a, b| {
+        a.timestamp_ms
+            .cmp(&b.timestamp_ms)
+            .then_with(|| a.kind.cmp(&b.kind))
+    });
+
+    // Accumulate per kind: count, last timestamp, sorted gap list.
+    let mut per_kind: BTreeMap<String, (u64, u64, Vec<u64>)> = BTreeMap::new();
+    for event in observable {
+        let entry = per_kind
+            .entry(event.kind.clone())
+            .or_insert((0, 0, Vec::new()));
+        if entry.0 > 0 {
+            let gap = event.timestamp_ms - entry.1;
+            entry.2.push(gap);
+        }
+        entry.0 += 1;
+        entry.1 = event.timestamp_ms;
+    }
+
+    // A kind with gaps has median = mean of the two middle values; a
+    // single-event kind has no cadence and sorts last.
+    let mut timings: Vec<KindTiming> = per_kind
+        .into_iter()
+        .map(|(kind, (count, last_ms, mut gaps))| {
+            gaps.sort_unstable();
+            let n = gaps.len();
+            let median = if n == 0 {
+                0.0
+            } else if n % 2 == 1 {
+                gaps[n / 2] as f64
+            } else {
+                (gaps[n / 2 - 1] + gaps[n / 2]) as f64 / 2.0
+            };
+            let p90 = if n == 0 {
+                0.0
+            } else {
+                // Nearest-rank p90, 1-based: ceil(0.9 * n).
+                let rank = (0.9 * n as f64).ceil().max(1.0) as usize;
+                gaps[rank - 1] as f64
+            };
+            KindTiming {
+                kind,
+                count,
+                last_ms,
+                gap_min_ms: gaps.first().copied().unwrap_or(0),
+                gap_median_ms: median,
+                gap_p90_ms: p90,
+                gap_max_ms: gaps.last().copied().unwrap_or(0),
+            }
+        })
+        .collect();
+
+    // Slowest cadence first; kinds with no gaps (single event) sort last.
+    // Ties by kind in byte order — a total order, like `rank`'s.
+    timings.sort_by(|a, b| {
+        let a_has_gaps = a.count > 1;
+        let b_has_gaps = b.count > 1;
+        match (a_has_gaps, b_has_gaps) {
+            (true, true) => b
+                .gap_median_ms
+                .partial_cmp(&a.gap_median_ms)
+                .expect("NaN medians are impossible: gaps are finite u64 differences")
+                .then_with(|| a.kind.cmp(&b.kind)),
+            // No-cadence kinds sort after every cadence kind.
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => a.kind.cmp(&b.kind),
+        }
+    });
+
+    timings.truncate(if limit == 0 {
+        usize::MAX
+    } else {
+        limit as usize
+    });
+
+    UsageTimingsResponse { kinds: timings }
 }
 
 #[cfg(test)]
@@ -479,6 +599,164 @@ mod tests {
         assert_ne!(
             no_decay.hits[0].score.to_bits(),
             first.hits[0].score.to_bits()
+        );
+    }
+
+    // ---- usage timings (0.3 stage-2 D2.2) ----
+
+    #[test]
+    fn timings_report_gap_statistics_slowest_first() {
+        // "slow" gaps: 8_000, 9_000 → median 8_500. "fast" gaps: 100, 200 →
+        // median 150. Slowest cadence first.
+        let response = usage_timings(UsageTimingsRequest {
+            events: vec![
+                event("slow", 0),
+                event("slow", 8_000),
+                event("slow", 17_000),
+                event("fast", 100),
+                event("fast", 200),
+                event("fast", 400),
+            ],
+            now_ms: 20_000,
+            limit: 0,
+        });
+        assert_eq!(response.kinds.len(), 2);
+        assert_eq!(response.kinds[0].kind, "slow");
+        assert_eq!(response.kinds[0].count, 3);
+        assert_eq!(response.kinds[0].last_ms, 17_000);
+        assert_eq!(response.kinds[0].gap_min_ms, 8_000);
+        assert!((response.kinds[0].gap_median_ms - 8_500.0).abs() < 1e-9);
+        // p90 nearest-rank over [8_000, 9_000]: ceil(0.9*2)=2 → 9_000.
+        assert!((response.kinds[0].gap_p90_ms - 9_000.0).abs() < 1e-9);
+        assert_eq!(response.kinds[0].gap_max_ms, 9_000);
+        assert_eq!(response.kinds[1].kind, "fast");
+        assert!((response.kinds[1].gap_median_ms - 150.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn timings_events_after_the_clock_never_enter_and_last_respects_now() {
+        // The 60_000 event is future at now_ms = 20_000: it neither extends
+        // the gap list (a 43-second gap) nor drags last_ms past the clock.
+        let response = usage_timings(UsageTimingsRequest {
+            events: vec![
+                event("file", 1_000),
+                event("file", 3_000),
+                event("file", 60_000),
+            ],
+            now_ms: 20_000,
+            limit: 0,
+        });
+        assert_eq!(response.kinds.len(), 1);
+        assert_eq!(response.kinds[0].count, 2);
+        assert_eq!(response.kinds[0].last_ms, 3_000);
+        assert_eq!(response.kinds[0].gap_min_ms, 2_000);
+        assert_eq!(response.kinds[0].gap_max_ms, 2_000);
+    }
+
+    #[test]
+    fn timings_single_event_kind_sorts_last_with_no_cadence() {
+        let response = usage_timings(UsageTimingsRequest {
+            events: vec![
+                event("lonely", 5_000),
+                event("busy", 0),
+                event("busy", 1_000),
+            ],
+            now_ms: 10_000,
+            limit: 0,
+        });
+        assert_eq!(response.kinds.len(), 2);
+        assert_eq!(response.kinds[0].kind, "busy");
+        assert_eq!(response.kinds[1].kind, "lonely");
+        assert_eq!(response.kinds[1].count, 1);
+        assert_eq!(response.kinds[1].last_ms, 5_000);
+        assert_eq!(response.kinds[1].gap_min_ms, 0);
+        assert_eq!(response.kinds[1].gap_median_ms, 0.0);
+        assert_eq!(response.kinds[1].gap_p90_ms, 0.0);
+        assert_eq!(response.kinds[1].gap_max_ms, 0);
+    }
+
+    #[test]
+    fn timings_median_of_even_gaps_is_the_mean_of_the_middle_two() {
+        let response = usage_timings(UsageTimingsRequest {
+            events: vec![
+                event("k", 0),
+                event("k", 100),
+                event("k", 100 + 1_000),
+                event("k", 100 + 1_000 + 2_000),
+                event("k", 100 + 1_000 + 2_000 + 300),
+            ],
+            now_ms: 10_000,
+            limit: 0,
+        });
+        // Gaps: 100, 1_000, 2_000, 300 → sorted 100, 300, 1_000, 2_000 →
+        // median (300 + 1_000) / 2 = 650; p90 nearest-rank ceil(0.9*4)=4 →
+        // 2_000.
+        assert!((response.kinds[0].gap_median_ms - 650.0).abs() < 1e-9);
+        assert!((response.kinds[0].gap_p90_ms - 2_000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn timings_empty_request_is_an_empty_answer_and_limit_truncates() {
+        let empty = usage_timings(UsageTimingsRequest {
+            events: vec![],
+            now_ms: 1_000,
+            limit: 0,
+        });
+        assert!(empty.kinds.is_empty());
+
+        let events: Vec<UsageEvent> = (0..5)
+            .map(|i| event(&format!("kind-{i}"), i as u64 * 10))
+            .collect();
+        let all = usage_timings(UsageTimingsRequest {
+            events: events.clone(),
+            now_ms: 1_000,
+            limit: 0,
+        });
+        assert_eq!(all.kinds.len(), 5);
+        // All kinds are single-event: ties broken by kind byte order.
+        assert_eq!(all.kinds[0].kind, "kind-0");
+
+        let truncated = usage_timings(UsageTimingsRequest {
+            events,
+            now_ms: 1_000,
+            limit: 2,
+        });
+        assert_eq!(truncated.kinds.len(), 2);
+        assert_eq!(truncated.kinds[0].kind, "kind-0");
+        assert_eq!(truncated.kinds[1].kind, "kind-1");
+    }
+
+    /// Fake-clock determinism (same acceptance shape as anomaly/rank): the
+    /// same request twice is bitwise identical; an advanced clock is the
+    /// documented different result — the future event joins the stream and
+    /// extends the kind's cadence.
+    #[test]
+    fn timings_are_bitwise_deterministic_under_one_clock() {
+        let make = |now_ms| UsageTimingsRequest {
+            events: vec![
+                event("file", 1_000),
+                event("file", 3_000),
+                event("file", 12_000),
+            ],
+            now_ms,
+            limit: 0,
+        };
+        let first = usage_timings(make(5_000));
+        let second = usage_timings(make(5_000));
+        assert_eq!(first, second);
+        // At now 5_000: only the 1_000/3_000 pair observable, one gap of
+        // 2_000.
+        assert_eq!(first.kinds[0].count, 2);
+        assert_eq!(first.kinds[0].gap_median_ms, 2_000.0);
+
+        let advanced = usage_timings(make(20_000));
+        // Documented different result: the 12_000 event joins, gaps become
+        // {2_000, 9_000}, median 5_500.
+        assert_eq!(advanced.kinds[0].count, 3);
+        assert!((advanced.kinds[0].gap_median_ms - 5_500.0).abs() < 1e-9);
+        assert_ne!(
+            advanced.kinds[0].gap_median_ms.to_bits(),
+            first.kinds[0].gap_median_ms.to_bits()
         );
     }
 }
