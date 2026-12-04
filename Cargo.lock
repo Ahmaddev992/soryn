@@ -5676,6 +5676,7 @@ dependencies = [
  "tokenizers",
  "tokio",
  "toml",
+ "tracing",
 ]
 
 [[package]]

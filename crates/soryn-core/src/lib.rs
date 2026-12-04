@@ -36,7 +36,7 @@ pub use license::{
     LicenseValidator,
 };
 pub use permission::{PendingGrant, PermissionStore, Principal, Scope};
-pub use planner::{FallbackPlanner, Intent, Plan, PlanStep, Planner};
+pub use planner::{validate_plan, FallbackPlanner, Intent, Plan, PlanStep, Planner};
 pub use policy::{
     evaluate_policy_from_env, sign_policy, EnforcedPolicy, PolicyError, PolicyFile,
     PolicyInactiveReason, PolicyPayload, PolicyRule, PolicyState, PolicyValidator,

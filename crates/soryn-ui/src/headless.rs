@@ -64,7 +64,7 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
     let registry = assembly.registry;
     let mut backend = CoreBackend::new(
         Arc::clone(&registry),
-        Arc::new(soryn_core::FallbackPlanner),
+        Arc::clone(&assembly.planner),
         soryn_core::Principal::new("soryn.shell"),
     );
     backend.with_scene_state(Arc::clone(&assembly.scene));
