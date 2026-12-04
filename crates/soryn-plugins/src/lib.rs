@@ -25,6 +25,11 @@
 //!    keeps running.
 //! 4. **Process isolation (D3).** Unsigned-publisher plugins run in a
 //!    helper process; this crate is the in-process core that host wraps.
+//!    Since D7.2 the rule is *enforced*, not documented:
+//!    [`signature::classify_package`] verifies a package's publisher
+//!    signature before anything loads — a verified package may take the
+//!    in-process path; unsigned or untrusted ones are routed to the
+//!    helper, quotas always.
 //!
 //! # Registry integration
 //!
@@ -44,6 +49,7 @@ mod package;
 mod registry;
 mod runtime;
 mod sandbox;
+mod signature;
 
 pub use error::{
     bridge_error_to_rhai_string, PluginBridgeError, PluginError, Suspension, SuspensionReason,
@@ -70,6 +76,11 @@ pub use registry::register_plugin_capability;
 pub use runtime::{InvocationLog, InvocationRecord, PluginBridge, PluginRuntime};
 pub use sandbox::{
     HelperSpec, ProcessSandbox, SandboxError, SandboxLimits, SandboxProcess, SpawnSandbox,
+};
+pub use signature::{
+    classify_package, parse_signature, sign_package, signature_sidecar_name, verify_package,
+    PackageSignature, PackageTrust, PublisherTrustStore, TrustDeficiency, TrustedPublisher,
+    SIGNATURE_EXTENSION,
 };
 // The hardened Windows spawn path is part of the crate's public API: the
 // desktop assembly (stage-2 D6/shell wiring) selects it there. Compile-tested

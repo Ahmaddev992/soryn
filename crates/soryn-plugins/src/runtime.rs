@@ -7,7 +7,8 @@
 //! cooperative — so the real gates are the manifest-first grants checked
 //! at every bridge call, the host-side counters, and (for unsigned
 //! publishers, D3) the helper process. This runtime is the in-process
-//! core those layers wrap.
+//! core those layers wrap — and since D7.2, reaching it at all requires
+//! a publisher-verified package (`signature::classify_package`);
 //!
 //! Mirrors soryn-automation's shape: a bridge trait injected at
 //! construction, invocation records for the plan strip, and a fresh
