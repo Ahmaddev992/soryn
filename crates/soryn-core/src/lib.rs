@@ -38,8 +38,9 @@ pub use license::{
 pub use permission::{PendingGrant, PermissionStore, Principal, Scope};
 pub use planner::{validate_plan, FallbackPlanner, Intent, Plan, PlanStep, Planner};
 pub use policy::{
-    evaluate_policy_from_env, sign_policy, EnforcedPolicy, PolicyError, PolicyFile,
-    PolicyInactiveReason, PolicyPayload, PolicyRule, PolicyState, PolicyValidator,
+    evaluate_policy_from_env, migrate_policy_payload, sign_policy, EnforcedPolicy, MigratedPolicy,
+    PolicyError, PolicyFile, PolicyInactiveReason, PolicyPayload, PolicyRule, PolicyState,
+    PolicyValidator,
 };
 pub use registry::{grant_scope, install_entitlements, install_policy, CapabilityRegistry};
 pub use settings::{SavedSearch, Settings, SettingsStore, Tier};
