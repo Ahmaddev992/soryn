@@ -27,6 +27,16 @@ pub const LICENSE_PUBKEY_ENV: &str = "SORYN_LICENSE_PUBKEY";
 /// alongside the license file; absent on ordinary (Pro) installs.
 pub const LICENSE_SEAT_ENV: &str = "SORYN_LICENSE_SEAT";
 
+/// The admin policy file (D8.2): exe-adjacent `policy.json`, resolved
+/// like the license file. `SORYN_POLICY` overrides the whole path — CI
+/// and tests point at an explicit file that way. The admin public key
+/// the validator verifies against is deploy-time configuration
+/// (`SORYN_POLICY_PUBKEY`, hex-encoded Ed25519), never embedded or
+/// in-repo: a policy that cannot verify is never enforced.
+pub const POLICY_FILE: &str = "policy.json";
+pub const POLICY_PATH_ENV: &str = "SORYN_POLICY";
+pub const POLICY_PUBKEY_ENV: &str = "SORYN_POLICY_PUBKEY";
+
 /// The config path loaders use: `SORYN_CONFIG` when set, else the first
 /// existing `soryn.toml` beside the executable or in the working
 /// directory, else the working-directory path (absent files parse as
@@ -57,6 +67,25 @@ pub fn default_license_path() -> PathBuf {
     let cwd = PathBuf::from(LICENSE_FILE);
     if let Ok(exe) = std::env::current_exe() {
         let exe_adjacent = exe.parent().unwrap_or(Path::new(".")).join(LICENSE_FILE);
+        if exe_adjacent.exists() {
+            return exe_adjacent;
+        }
+    }
+    cwd
+}
+
+/// The admin policy path (D8.2), same discovery shape as the license
+/// file. `SORYN_POLICY` when set, else the first existing `policy.json`
+/// beside the executable or in the working directory, else the
+/// working-directory path (an absent file evaluates to no policy — the
+/// unmanaged state, not an error).
+pub fn default_policy_path() -> PathBuf {
+    if let Some(explicit) = std::env::var_os(POLICY_PATH_ENV) {
+        return PathBuf::from(explicit);
+    }
+    let cwd = PathBuf::from(POLICY_FILE);
+    if let Ok(exe) = std::env::current_exe() {
+        let exe_adjacent = exe.parent().unwrap_or(Path::new(".")).join(POLICY_FILE);
         if exe_adjacent.exists() {
             return exe_adjacent;
         }

@@ -15,6 +15,7 @@ pub mod error;
 pub mod license;
 pub mod permission;
 pub mod planner;
+pub mod policy;
 pub mod registry;
 pub mod settings;
 
@@ -35,7 +36,11 @@ pub use license::{
 };
 pub use permission::{PendingGrant, PermissionStore, Principal, Scope};
 pub use planner::{FallbackPlanner, Intent, Plan, PlanStep, Planner};
-pub use registry::{grant_scope, install_entitlements, CapabilityRegistry};
+pub use policy::{
+    evaluate_policy_from_env, sign_policy, EnforcedPolicy, PolicyError, PolicyFile,
+    PolicyInactiveReason, PolicyPayload, PolicyRule, PolicyState, PolicyValidator,
+};
+pub use registry::{grant_scope, install_entitlements, install_policy, CapabilityRegistry};
 pub use settings::{Settings, SettingsStore, Tier};
 
 use serde::Serialize;
