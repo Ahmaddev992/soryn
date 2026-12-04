@@ -200,6 +200,85 @@ impl ShellBackend for CoreBackend {
             })
         })
     }
+
+    fn open_checkout(&self) -> BackendFuture<soryn_core::CheckoutOutcome> {
+        // The URL is configuration: the settings store's `checkout_url`,
+        // overridden by `SORYN_CHECKOUT_URL` (CI). Resolved and validated
+        // per press — the owner can flip sandbox/production mid-session
+        // without a restart. The app itself makes no connection; the OS
+        // browser launcher is the only network touch.
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            let settings_value = settings.get().await.checkout_url().map(str::to_string);
+            let env_value = std::env::var(soryn_core::CHECKOUT_URL_ENV).ok();
+            match soryn_core::resolve_checkout_url(settings_value.as_deref(), env_value.as_deref())
+            {
+                Ok(url) => match soryn_core::open_checkout(&url) {
+                    Ok(()) => Ok(soryn_core::CheckoutOutcome::Opened),
+                    Err(e) => Ok(soryn_core::CheckoutOutcome::Failed(e)),
+                },
+                Err(e) => Ok(soryn_core::CheckoutOutcome::Failed(e)),
+            }
+        })
+    }
+
+    fn import_license(&self, bytes: Vec<u8>) -> BackendFuture<soryn_core::ImportOutcome> {
+        // Validate first, write second (the checkout module's rule): a
+        // rejected license never replaces the installed one. On success
+        // the install's enforcement state is re-evaluated from the new
+        // file — the same evaluation the D6.2 assembly ran at startup —
+        // and the settings tier follows it, so the flip survives a
+        // restart. The pubkey is the deploy-time configuration the
+        // assembly used; without it no license can verify and the
+        // import is refused up front.
+        let registry = Arc::clone(&self.registry);
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            let pubkey = std::env::var(soryn_core::config_path::LICENSE_PUBKEY_ENV).ok();
+            let destination = soryn_core::LicenseDestination::Default;
+            let outcome = soryn_core::import_license_bytes(
+                &bytes,
+                pubkey.as_deref(),
+                &destination,
+                now_unix(),
+            );
+
+            if matches!(outcome, soryn_core::ImportOutcome::Installed { .. }) {
+                // Re-evaluate from disk (not from the imported bytes) so
+                // enforcement and any later restart see exactly the same
+                // state.
+                let license_path = destination.path();
+                let state =
+                    soryn_core::tier_after_import(pubkey.as_deref(), &license_path, now_unix());
+                soryn_core::install_entitlements(
+                    &registry,
+                    soryn_core::Entitlements::from_license_state(&state),
+                );
+                let tier = if state.is_pro() {
+                    soryn_core::Tier::Pro
+                } else {
+                    soryn_core::Tier::Free
+                };
+                if let Err(e) = settings.update(|s| s.set_tier(tier)).await {
+                    eprintln!(
+                        "soryn-ui: license installed but the settings tier could not be \
+                         persisted: {e}; enforcement is live, the display tier may revert on restart"
+                    );
+                }
+            }
+            Ok(outcome)
+        })
+    }
+}
+
+/// Unix seconds now — the injected-clock contract's caller side. The
+/// import path is the one place wall-clock time is read: import is a
+/// user action, not a test.
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
 }
 
 /// Stage-1 registry: the owning crates' capabilities assembled for the

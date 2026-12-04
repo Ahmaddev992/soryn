@@ -4,6 +4,7 @@
 //! elements and routes messages. The scene layer is imported read-only —
 //! the shell never renders it, per the two-renderer split.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use iced::widget::{button, column, container, row, scrollable, stack, text, text_input};
@@ -100,9 +101,21 @@ pub enum Message {
     TierPanelToggled,
     /// D6.4: the backend's tier-state read landed.
     TierStateLoaded(Result<TierStateSnapshot, BackendError>),
-    /// D6.4: the upgrade action was pressed — renders the reserved
-    /// "purchase not yet available" notice (the D6.5 integration point).
+    /// D6.4: the upgrade action was pressed — the backend resolves the
+    /// configured external checkout (D6.5) and opens it in the user's
+    /// default browser; the outcome renders in the panel.
     UpgradeRequested,
+    /// D6.5: the checkout-open outcome landed.
+    CheckoutOpened(Result<soryn_core::CheckoutOutcome, BackendError>),
+    /// D6.5: the user picked a license file to import — the backend
+    /// reads it, validates it offline, and flips the tier on success.
+    LicenseFilePicked(Option<PathBuf>),
+    /// D6.5: a license import's outcome landed.
+    LicenseImported(Result<soryn_core::ImportOutcome, BackendError>),
+    /// D6.5: the paste-a-license input changed.
+    LicensePasteInput(String),
+    /// D6.5: the pasted license was submitted for validation.
+    LicensePasteSubmitted,
 }
 
 /// The update loop: pure state transitions plus at most one Task spawn.
@@ -254,15 +267,97 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             }
         },
         Message::UpgradeRequested => {
-            // The reserved D6.5 integration point: purchase is not
-            // available yet, so the press renders the honest notice and
-            // changes nothing else. D6.5 replaces this arm's body with
-            // external checkout; the panel re-renders from the next
-            // tier_state read once the license file lands.
-            if let Some(tier) = &mut state.tier {
-                tier.upgrade_requested();
+            // D6.5: the reserved integration point, now live — resolve
+            // the configured external checkout and open it in the
+            // user's default browser. The app makes no connection
+            // itself; the OS launcher is the only network touch.
+            let backend = Arc::clone(&state.backend);
+            Task::perform(backend.open_checkout(), |result| {
+                Message::CheckoutOpened(result)
+            })
+        }
+        Message::CheckoutOpened(result) => {
+            match result {
+                Ok(outcome) => {
+                    if let Some(tier) = &mut state.tier {
+                        tier.checkout_opened(outcome);
+                    }
+                }
+                Err(error) => {
+                    if let Some(tier) = &mut state.tier {
+                        tier.checkout_opened(soryn_core::CheckoutOutcome::Failed(
+                            soryn_core::CheckoutError::BrowserLaunch(error.to_string()),
+                        ));
+                    }
+                }
             }
             Task::none()
+        }
+        Message::LicenseFilePicked(picked) => {
+            // The native file dialog returned: `None` is the user
+            // cancelling — no state change, no error. A picked path is
+            // read here (small file, one-shot) and handed to the
+            // backend's offline validator.
+            match picked {
+                Some(path) => match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let backend = Arc::clone(&state.backend);
+                        Task::perform(backend.import_license(bytes), |result| {
+                            Message::LicenseImported(result)
+                        })
+                    }
+                    Err(error) => {
+                        if let Some(tier) = &mut state.tier {
+                            tier.import_unreadable(error.to_string());
+                        }
+                        Task::none()
+                    }
+                },
+                None => Task::none(),
+            }
+        }
+        Message::LicenseImported(result) => {
+            match result {
+                Ok(outcome) => {
+                    if let Some(tier) = &mut state.tier {
+                        tier.import_finished(&outcome);
+                    }
+                    // A successful install changed enforcement state on
+                    // the registry — re-read so the badge and panel show
+                    // what is true now.
+                    if matches!(&outcome, soryn_core::ImportOutcome::Installed { .. }) {
+                        let backend = Arc::clone(&state.backend);
+                        Task::perform(backend.tier_state(), Message::TierStateLoaded)
+                    } else {
+                        Task::none()
+                    }
+                }
+                Err(error) => {
+                    if let Some(tier) = &mut state.tier {
+                        tier.import_unreadable(error.to_string());
+                    }
+                    Task::none()
+                }
+            }
+        }
+        Message::LicensePasteInput(draft) => {
+            if let Some(tier) = &mut state.tier {
+                tier.paste_changed(draft);
+            }
+            Task::none()
+        }
+        Message::LicensePasteSubmitted => {
+            // Same import path as the file picker — the validator takes
+            // bytes, so paste and file need no second code path.
+            match state.tier.as_ref().and_then(|tier| tier.pasted_bytes()) {
+                Some(bytes) => {
+                    let backend = Arc::clone(&state.backend);
+                    Task::perform(backend.import_license(bytes), |result| {
+                        Message::LicenseImported(result)
+                    })
+                }
+                None => Task::none(),
+            }
         }
     }
 }
@@ -684,7 +779,10 @@ fn tier_panel_overlay(state: &ShellState) -> Element<'_, Message> {
     body = body.push(row![free_list, pro_list].spacing(24).width(Length::Fill));
 
     // The upgrade action: absent on Pro (no upsell to a paying
-    // customer); on free it renders the reserved D6.5 notice on press.
+    // customer); on free it opens the configured external checkout in
+    // the user's default browser (D6.5) — the app never sees payment
+    // data, only the signed license file the purchase fulfills, which
+    // the import action below activates.
     if !matches!(tier.display, crate::view::tier::TierDisplay::Free { .. }) {
         // Pro: no upgrade affordance at all.
     } else {
@@ -694,14 +792,46 @@ fn tier_panel_overlay(state: &ShellState) -> Element<'_, Message> {
                 .on_press(Message::UpgradeRequested)
                 .padding(8),
         );
-        if tier.upgrade == crate::view::tier::UpgradeState::NoticeShown {
-            upgrade_row = upgrade_row.push(
-                text(crate::view::tier::TierPanel::upgrade_notice())
+        upgrade_row = upgrade_row.push(
+            button(text("Import license…").style(|_| text::Style { color: Some(INK) }))
+                .on_press(Message::LicenseFilePicked(
+                    // The OS picker runs synchronously here (iced runs
+                    // `view` on the UI thread); `None` is the user
+                    // cancelling, which is not an error. A picker
+                    // failure degrades to the same cancel — the user
+                    // can retry, nothing was judged.
+                    native_dialog::FileDialog::new()
+                        .add_filter("SORYN license", &["json"])
+                        .show_open_single_file()
+                        .unwrap_or(None),
+                ))
+                .padding(8),
+        );
+        body = body.push(upgrade_row);
+
+        // Optional paste path: the same validator takes bytes, so a
+        // pasted license activates exactly like a picked one.
+        body = body.push(
+            row![
+                text_input("…or paste a license file's contents", &tier.paste_draft)
+                    .on_input(Message::LicensePasteInput)
+                    .on_submit(Message::LicensePasteSubmitted)
+                    .size(13)
+                    .width(Length::Fill),
+                button(text("Activate").style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::LicensePasteSubmitted)
+                    .padding(8),
+            ]
+            .spacing(8)
+            .width(Length::Fill),
+        );
+        if let Some(line) = tier.upgrade_status_line() {
+            body = body.push(
+                text(line)
                     .size(12)
                     .style(|_| text::Style { color: Some(MUTED) }),
             );
         }
-        body = body.push(upgrade_row);
     }
 
     body = body.push(

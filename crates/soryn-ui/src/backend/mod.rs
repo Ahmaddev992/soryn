@@ -97,6 +97,20 @@ pub trait ShellBackend: Send + Sync {
     /// The install's tier state (D6.4): entitlements plus the settings
     /// tier, for the tier panel and status-bar badge.
     fn tier_state(&self) -> BackendFuture<TierStateSnapshot>;
+
+    /// Open the configured external checkout (D6.5) in the user's
+    /// default browser. The app makes no network connection itself —
+    /// the OS browser launcher is the only network touch, and the URL
+    /// is configuration (settings store / env), not code. The outcome
+    /// is typed: opened, or the reason checkout could not start.
+    fn open_checkout(&self) -> BackendFuture<soryn_core::CheckoutOutcome>;
+
+    /// Import license bytes (a picked file's contents or pasted text),
+    /// validate them offline against the deploy-time public key, and on
+    /// success flip the install's tier — enforcement and the persisted
+    /// settings tier together. Every failure mode is typed and leaves
+    /// the install on free tier with data access unchanged.
+    fn import_license(&self, bytes: Vec<u8>) -> BackendFuture<soryn_core::ImportOutcome>;
 }
 
 /// Parse a capability's JSON output into [`SearchResponse`].

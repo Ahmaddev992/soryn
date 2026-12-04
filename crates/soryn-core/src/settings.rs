@@ -54,6 +54,13 @@ pub struct Settings {
     /// User preferences, string-keyed for the same reason.
     #[serde(default)]
     preferences: Preferences,
+    /// The Paddle checkout URL (D6.5): the hosted checkout page the
+    /// upgrade action opens in the user's default browser. Configuration,
+    /// not code — the owner points an install at the Paddle sandbox or
+    /// production checkout by setting this value, no rebuild. Empty/absent
+    /// means checkout is not set up; the panel says so honestly.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    checkout_url: String,
 }
 
 /// License tier state. Runtime entitlements, not compile-time features —
@@ -129,6 +136,20 @@ impl Settings {
     /// Set a preference in memory; [`SettingsStore::save`] persists it.
     pub fn set_preference(&mut self, key: &str, value: bool) {
         self.preferences.entries.insert(key.to_string(), value);
+    }
+
+    /// The configured Paddle checkout URL (D6.5), if any. Read by the
+    /// shell's upgrade action; validated at open time, not here.
+    pub fn checkout_url(&self) -> Option<&str> {
+        let url = self.checkout_url.trim();
+        (!url.is_empty()).then_some(url)
+    }
+
+    /// Set the checkout URL in memory; [`SettingsStore::save`] persists
+    /// it. Accepts anything — validation happens at open time so a
+    /// value typed into the file is never silently rewritten.
+    pub fn set_checkout_url(&mut self, url: impl Into<String>) {
+        self.checkout_url = url.into();
     }
 
     /// Promote to Pro in memory. The license file (D6.3) is what earns
