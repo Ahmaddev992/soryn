@@ -53,6 +53,8 @@ mod runtime;
 mod sandbox;
 mod signature;
 
+#[cfg(feature = "catalog-download")]
+pub use catalog::HttpsCatalogFetcher;
 pub use catalog::{
     catalog_url, catalog_url_resolved, compare_versions, default_plugin_dir, install_from_catalog,
     parse_catalog, parse_catalog_signature, read_installed, sign_catalog, uninstall_plugin,

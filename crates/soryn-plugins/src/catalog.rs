@@ -419,11 +419,92 @@ impl CatalogFetcher for FileCatalogFetcher {
     }
 }
 
+/// Fetch over HTTPS, compiled only behind the `catalog-download`
+/// feature. Same door as [`FileCatalogFetcher`], one wall over: rustls
+/// (no openssl), redirects followed, no streaming — a catalog artifact
+/// is a bounded file, read into memory and verified before use.
+#[cfg(feature = "catalog-download")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HttpsCatalogFetcher;
+
+#[cfg(feature = "catalog-download")]
+impl CatalogFetcher for HttpsCatalogFetcher {
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, PluginError> {
+        // A non-https target is a configuration error, not a runtime
+        // surprise: the one network touch stays encrypted.
+        if !url.starts_with("https://") {
+            return Err(PluginError::Catalog(format!(
+                "catalog fetch requires an https:// URL, got {url}"
+            )));
+        }
+        let response = reqwest::blocking::get(url)
+            .map_err(|err| PluginError::Catalog(format!("catalog fetch {url} failed: {err}")))?;
+        if !response.status().is_success() {
+            return Err(PluginError::Catalog(format!(
+                "catalog fetch {url}: HTTP {}",
+                response.status()
+            )));
+        }
+        response
+            .bytes()
+            .map(|bytes| bytes.to_vec())
+            .map_err(|err| PluginError::Catalog(format!("catalog read {url} failed: {err}")))
+    }
+}
+
 /// The catalog URL for this install: `SORYN_CATALOG_URL` when set, else
 /// the settings store's `catalog_url` value. `None` is the zero-config
 /// state — the panel says so honestly; it is not an error path.
 pub fn catalog_url(settings_value: Option<&str>) -> Option<String> {
     catalog_url_resolved(settings_value, |name| std::env::var(name).ok())
+}
+
+/// Resolve one artifact against the catalog's base URL. An absolute
+/// artifact URL is used as-is (a CDN entry, or a self-hosted catalog
+/// whose packages live elsewhere); a relative one joins the base —
+/// `./name.sorynplug` style, the shape `sign_catalog` fixtures emit.
+fn join_catalog_url(base: &str, artifact: &str) -> String {
+    let artifact = artifact.trim();
+    if artifact.starts_with("http://")
+        || artifact.starts_with("https://")
+        || artifact.starts_with("file://")
+    {
+        return artifact.to_string();
+    }
+    let base = base.trim_end_matches('/');
+    let rel = artifact.trim_start_matches("./").trim_start_matches('/');
+    format!("{base}/{rel}")
+}
+
+/// Fetch, parse, and verify the catalog manifest from its base URL:
+/// manifest bytes, sidecar bytes, signature verification against the
+/// trust store (cryptographic check first, trust lookup second — the
+/// package-verification order), then structural validation. A catalog
+/// the app cannot vouch for never becomes a listing.
+pub fn fetch_verified_catalog(
+    base_url: &str,
+    fetcher: &dyn CatalogFetcher,
+    trusted: &PublisherTrustStore,
+) -> Result<CatalogManifest, PluginError> {
+    let manifest_bytes = fetcher.fetch(&join_catalog_url(base_url, CATALOG_FILE))?;
+    let sig_bytes = fetcher.fetch(&join_catalog_url(base_url, CATALOG_SIGNATURE_FILE))?;
+    let sig = parse_catalog_signature(&sig_bytes)?;
+    verify_catalog(&manifest_bytes, &sig, trusted)?;
+    parse_catalog(&manifest_bytes)
+}
+
+/// Fetch one entry's package bytes and its signature sidecar, resolved
+/// against the catalog base. Read-only — verification is not done here;
+/// the install gate owns it, because a fetched package is not an
+/// installed one and the two checks must not merge.
+pub fn fetch_entry_package(
+    base_url: &str,
+    entry: &CatalogEntry,
+    fetcher: &dyn CatalogFetcher,
+) -> Result<(Vec<u8>, Vec<u8>), PluginError> {
+    let package = fetcher.fetch(&join_catalog_url(base_url, &entry.package_url))?;
+    let sig = fetcher.fetch(&join_catalog_url(base_url, &entry.signature_url))?;
+    Ok((package, sig))
 }
 
 /// Pure core of [`catalog_url`] with the env read injected — the
@@ -892,6 +973,87 @@ mod tests {
         entries.insert("plugin.toml".into(), rewritten.into_bytes());
         let metadata = package.metadata.clone();
         crate::package::render_package(&metadata, &entries)
+    }
+
+    #[test]
+    fn fetch_verified_catalog_serves_and_verifies_end_to_end() {
+        let root = temp_root("fetch-catalog");
+        // Serve the signed manifest from real files via the file
+        // fetcher — the exact shape a static-manifest deployment has.
+        let manifest = CatalogManifest {
+            format_version: CATALOG_FORMAT_VERSION,
+            plugins: vec![catalog_entry_for("demo", "1.0.0", &[1, 2, 3])],
+        };
+        let bytes = serde_json::to_vec(&manifest).expect("serializes");
+        let sig = serde_json::to_vec(&sign_catalog(&bytes, &dev_signing_key())).expect("sig");
+        std::fs::write(root.join(CATALOG_FILE), &bytes).expect("manifest");
+        std::fs::write(root.join(CATALOG_SIGNATURE_FILE), &sig).expect("sig");
+
+        let fetched =
+            fetch_verified_catalog(&file_url(&root), &FileCatalogFetcher, &dev_trust_store())
+                .expect("verifies");
+        assert_eq!(fetched.plugins.len(), 1);
+        assert_eq!(fetched.plugins[0].name, "demo");
+    }
+
+    #[test]
+    fn fetch_verified_catalog_rejects_a_wrong_signer_typed() {
+        let root = temp_root("fetch-catalog-wrong-key");
+        let manifest = CatalogManifest {
+            format_version: CATALOG_FORMAT_VERSION,
+            plugins: Vec::new(),
+        };
+        let bytes = serde_json::to_vec(&manifest).expect("serializes");
+        // Signed by a key the trust store does not carry.
+        let other = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let sig = serde_json::to_vec(&sign_catalog(&bytes, &other)).expect("sig");
+        std::fs::write(root.join(CATALOG_FILE), &bytes).expect("manifest");
+        std::fs::write(root.join(CATALOG_SIGNATURE_FILE), &sig).expect("sig");
+
+        let err = fetch_verified_catalog(&file_url(&root), &FileCatalogFetcher, &dev_trust_store())
+            .expect_err("wrong signer");
+        assert!(matches!(
+            err,
+            PluginError::SignatureBad | PluginError::PublisherUntrusted
+        ));
+    }
+
+    #[test]
+    fn fetch_entry_package_resolves_relative_artifact_urls() {
+        let root = temp_root("fetch-entry");
+        std::fs::write(root.join("demo.sorynplug"), b"package").expect("package");
+        std::fs::write(root.join("demo.sorynplug.sig"), b"sig").expect("sig");
+        let entry = catalog_entry_for("demo", "1.0.0", &[1]);
+
+        let (package, sig) =
+            fetch_entry_package(&file_url(&root), &entry, &FileCatalogFetcher).expect("fetches");
+        assert_eq!(package, b"package".to_vec());
+        assert_eq!(sig, b"sig".to_vec());
+    }
+
+    #[test]
+    fn join_catalog_url_handles_absolute_relative_and_slashes() {
+        // Private helper, but the URL contract is load-bearing enough
+        // to pin: absolute wins, relative joins, trailing slashes
+        // collapse, and a `./` prefix does not double.
+        let join = |base, artifact| join_catalog_url(base, artifact);
+        assert_eq!(
+            join("file:///srv/catalog", "./demo.sorynplug"),
+            "file:///srv/catalog/demo.sorynplug"
+        );
+        assert_eq!(
+            join("https://catalog.example/", "demo.sorynplug"),
+            "https://catalog.example/demo.sorynplug"
+        );
+        assert_eq!(
+            join("file:///srv/catalog", "https://cdn.example/demo.sorynplug"),
+            "https://cdn.example/demo.sorynplug"
+        );
+    }
+
+    /// The file URL for a temp root, with the scheme the fetcher strips.
+    fn file_url(root: &Path) -> String {
+        format!("file://{}", root.display())
     }
 
     #[test]
