@@ -38,10 +38,13 @@ use soryn_ipc::labpb::lab::RankResponse;
 use soryn_ipc::labpb::lab::UsageAnalyticsRequest;
 use soryn_ipc::labpb::lab::UsageAnalyticsResponse;
 use soryn_ipc::labpb::lab::UsageEvent;
+use soryn_ipc::labpb::lab::UsageTimingsRequest;
+use soryn_ipc::labpb::lab::UsageTimingsResponse;
 
 /// Registry names — natural tokens the fallback planner can plan
 /// (`lab.<pipeline>` shape, spec art_VqnokaFa §2.3).
 pub const USAGE_ANALYTICS_CAPABILITY: &str = "lab.usage_analytics";
+pub const USAGE_TIMINGS_CAPABILITY: &str = "lab.usage_timings";
 pub const DETECT_ANOMALIES_CAPABILITY: &str = "lab.detect_anomalies";
 pub const RANK_CAPABILITY: &str = "lab.rank";
 
@@ -63,6 +66,12 @@ pub trait LabBackend: Send + Sync + 'static {
         request: AnomalyRequest,
     ) -> BackendFuture<'_, soryn_ipc::labpb::lab::AnomalyResponse>;
     fn rank(&self, request: RankRequest) -> BackendFuture<'_, soryn_ipc::labpb::lab::RankResponse>;
+    /// Usage-timing aggregation (0.3 stage-2 D2.2) — additive fourth
+    /// pipeline, same sidecar contract.
+    fn usage_timings(
+        &self,
+        request: UsageTimingsRequest,
+    ) -> BackendFuture<'_, soryn_ipc::labpb::lab::UsageTimingsResponse>;
 }
 
 /// The real backend: a supervised sidecar host from the D1 lifecycle.
@@ -103,6 +112,13 @@ impl LabBackend for SidecarLab {
 
     fn rank(&self, request: RankRequest) -> BackendFuture<'_, soryn_ipc::labpb::lab::RankResponse> {
         Box::pin(async move { self.client().await?.rank(request).await })
+    }
+
+    fn usage_timings(
+        &self,
+        request: UsageTimingsRequest,
+    ) -> BackendFuture<'_, soryn_ipc::labpb::lab::UsageTimingsResponse> {
+        Box::pin(async move { self.client().await?.usage_timings(request).await })
     }
 }
 
@@ -145,6 +161,14 @@ impl LabBackend for UnavailableLab {
         let reason = self.reason.clone();
         Box::pin(async move { Err(LabError::Unavailable { reason }) })
     }
+
+    fn usage_timings(
+        &self,
+        _request: UsageTimingsRequest,
+    ) -> BackendFuture<'_, soryn_ipc::labpb::lab::UsageTimingsResponse> {
+        let reason = self.reason.clone();
+        Box::pin(async move { Err(LabError::Unavailable { reason }) })
+    }
 }
 
 /// The deterministic reference backend: the pure-Rust pipelines from
@@ -170,6 +194,13 @@ impl LabBackend for LocalLab {
 
     fn rank(&self, request: RankRequest) -> BackendFuture<'_, RankResponse> {
         Box::pin(async move { Ok(crate::pipelines::rank(request)) })
+    }
+
+    fn usage_timings(
+        &self,
+        request: UsageTimingsRequest,
+    ) -> BackendFuture<'_, UsageTimingsResponse> {
+        Box::pin(async move { Ok(crate::pipelines::usage_timings(request)) })
     }
 }
 
@@ -220,7 +251,8 @@ pub fn register_lab_capabilities(
 ) -> Result<(), CoreError> {
     register_usage_analytics(registry, Arc::clone(&backend))?;
     register_detect_anomalies(registry, Arc::clone(&backend))?;
-    register_rank(registry, backend)
+    register_rank(registry, Arc::clone(&backend))?;
+    register_usage_timings(registry, backend)
 }
 
 fn register_usage_analytics(
@@ -378,6 +410,63 @@ fn register_rank(
     pollster::block_on(registry.register(capability))
 }
 
+fn register_usage_timings(
+    registry: &Arc<CapabilityRegistry>,
+    backend: Arc<dyn LabBackend>,
+) -> Result<(), CoreError> {
+    let metadata = CapabilityMetadata::new(
+        USAGE_TIMINGS_CAPABILITY,
+        "0.1.0",
+        "Usage-timing aggregation over a supplied event list: per-kind last-seen instants and gap statistics (files ranked by recent use, slowest-cadence report; clock injected from the request; lab sidecar; unavailable without one)",
+    )
+    .requiring(Scope::new(USAGE_TIMINGS_CAPABILITY));
+
+    let capability = RegisteredCapability::new(metadata, move |input: Value| {
+        let backend = Arc::clone(&backend);
+        async move {
+            let now_ms = require_u64(&input, "now_ms")?;
+            let events = input["events"]
+                .as_array()
+                .ok_or_else(|| "missing array field 'events'".to_owned())?
+                .iter()
+                .map(|event| {
+                    Ok(UsageEvent {
+                        kind: event["kind"]
+                            .as_str()
+                            .ok_or_else(|| "event missing string field 'kind'".to_owned())?
+                            .to_string(),
+                        timestamp_ms: event["timestamp_ms"].as_u64().unwrap_or(0),
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let request = UsageTimingsRequest {
+                events,
+                now_ms,
+                limit: input["limit"].as_u64().unwrap_or(0) as u32,
+            };
+            let response = backend
+                .usage_timings(request)
+                .await
+                .map_err(|ref e| lab_error_string(e))?;
+            Ok(json!({
+                "kinds": response.kinds.iter()
+                    .map(|k| json!({
+                        "kind": k.kind,
+                        "count": k.count,
+                        "last_ms": k.last_ms,
+                        "gap_min_ms": k.gap_min_ms,
+                        "gap_median_ms": k.gap_median_ms,
+                        "gap_p90_ms": k.gap_p90_ms,
+                        "gap_max_ms": k.gap_max_ms,
+                    }))
+                    .collect::<Vec<_>>(),
+            }))
+        }
+    });
+
+    pollster::block_on(registry.register(capability))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +488,7 @@ mod tests {
         let nobody = Principal::new("test.unprivileged");
         for capability in [
             USAGE_ANALYTICS_CAPABILITY,
+            USAGE_TIMINGS_CAPABILITY,
             DETECT_ANOMALIES_CAPABILITY,
             RANK_CAPABILITY,
         ] {
@@ -427,6 +517,7 @@ mod tests {
                 USAGE_ANALYTICS_CAPABILITY,
                 json!({"events": [], "bucket_ms": 1_000}),
             ),
+            (USAGE_TIMINGS_CAPABILITY, json!({"events": [], "now_ms": 1})),
             (
                 DETECT_ANOMALIES_CAPABILITY,
                 json!({"samples": [], "now_ms": 1}),
