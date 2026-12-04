@@ -13,6 +13,7 @@ use serde_json::Value;
 
 pub mod bridges;
 pub mod core_bridge;
+pub mod scene_bridge;
 
 /// One search result from the local index.
 #[derive(Debug, Clone, PartialEq)]
