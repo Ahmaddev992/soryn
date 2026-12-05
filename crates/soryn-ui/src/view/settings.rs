@@ -194,6 +194,11 @@ pub struct SettingsSnapshot {
     /// Empty is the honest zero-policy state — every capability is
     /// governed by the ordinary gates, as before.
     pub policies: Vec<PolicyRowSnapshot>,
+    /// The first-run tour's persisted completion (0.4 D7.4). `true`
+    /// means the user finished or skipped the tour — the shell never
+    /// re-opens it. Rides the boot snapshot: one local read decides
+    /// the welcome overlay, like every other persisted boot value.
+    pub first_run_complete: bool,
 }
 
 /// One permission grant as the permissions section renders it (D6.3).
@@ -580,6 +585,7 @@ mod tests {
             audit: Vec::new(),
             grants: Vec::new(),
             policies: Vec::new(),
+            first_run_complete: false,
         });
         let snapshot = view.snapshot().expect("snapshot loaded");
         assert_eq!(snapshot.theme.as_deref(), Some("calm"));
@@ -612,6 +618,7 @@ mod tests {
             audit: rows.clone(),
             grants: Vec::new(),
             policies: Vec::new(),
+            first_run_complete: false,
         });
         let snapshot = view.snapshot().expect("snapshot loaded");
         assert_eq!(snapshot.audit, rows);

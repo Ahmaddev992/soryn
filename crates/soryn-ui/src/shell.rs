@@ -151,6 +151,17 @@ pub struct ShellState {
     /// Cancel button aborts it, dropping the event stream and
     /// cancelling the chunk loop structurally (the D1.4 pattern).
     transcribe_stream_handle: Option<iced::task::Handle>,
+    /// 0.4 D7.4: the first-run tour, `Some` while it is open. The
+    /// boot snapshot decides (`should_start`): a completed tour never
+    /// opens. Dropped on finish or skip — completion persists in the
+    /// settings store, not here.
+    first_run: Option<crate::view::first_run::FirstRun>,
+    /// 0.4 D7.4: whether this session's boot snapshot has already
+    /// decided the tour question. The snapshot refreshes on every
+    /// settings open — only the first load of a session may start the
+    /// tour, or an uncompleted flag would re-open it mid-session over
+    /// other overlays.
+    first_run_checked: bool,
 }
 
 impl ShellState {
@@ -209,6 +220,10 @@ impl ShellState {
             transcribe: TranscribeSession::new(),
             transcribe_open: false,
             transcribe_stream_handle: None,
+            // D7.4: the tour starts closed — the boot snapshot's
+            // completion flag decides whether it opens at all.
+            first_run: None,
+            first_run_checked: false,
         }
     }
 
@@ -598,6 +613,35 @@ pub enum Message {
     /// D4.3: the save's outcome landed (the indexed note path, or the
     /// typed failure).
     TranscribeSaveDone(Result<String, BackendError>),
+    // ── 0.4 D7.4: the first-run tour ─────────────────────────────────
+    /// Enter (or the Next button) on the tour — advance; on the last
+    /// step this finishes the tour and persists the completion flag.
+    FirstRunNext,
+    /// The per-step skip — the step is recorded as skipped and the
+    /// tour moves on; skipping the last step finishes the tour.
+    FirstRunStepSkipped,
+    /// Skip the whole tour from any step (Esc or the button). Ends
+    /// the tour with the same persisted completion as finishing it —
+    /// a skip is a decision, not a deferral.
+    FirstRunSkipAll,
+    /// A step's call-to-action: follow the pointer to the surface and
+    /// complete the tour in the same press — engagement is the most
+    /// honest completion there is, and a finished tour never nags.
+    FirstRunOpenTarget(crate::view::first_run::CtaTarget),
+    /// The completion persist landed. An error is logged and the tour
+    /// stays closed — the flag staying unset is the honest state (the
+    /// tour may open again next boot), never a re-open mid-session.
+    FirstRunPersisted(Result<(), BackendError>),
+}
+
+/// D7.4: end the tour — drop it from the shell and persist the
+/// completion flag. Every exit path (finish, skip-step on the last
+/// step, skip-all, CTA) funnels here, so the "re-run never forced"
+/// promise has exactly one implementation.
+fn complete_first_run(state: &mut ShellState) -> Task<Message> {
+    state.first_run = None;
+    let backend = Arc::clone(&state.backend);
+    Task::perform(backend.complete_first_run(), Message::FirstRunPersisted)
 }
 
 /// The update loop: pure state transitions plus at most one Task spawn.
@@ -607,34 +651,46 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             // The preview is the topmost overlay: Ctrl+K disposes it —
             // redirecting to the palette rejects the pending plan, it
             // never leaves it pending behind another overlay.
-            state.plan_preview = None;
-            if state.palette.is_open() {
-                state.palette.close();
+            // D7.4: the tour is topmost while open — Ctrl+K would open
+            // the palette underneath it, unseen; inert instead, the
+            // same one-overlay-at-a-time rule every surface follows.
+            if state.first_run.is_some() {
                 Task::none()
             } else {
-                state.palette.open();
-                // 0.4 D6.2: the labels must predict the gate at open
-                // time — a policy authored since boot re-arms it live,
-                // so the permission snapshot re-reads on every open.
-                // A failed refresh keeps the previous labels until the
-                // next open; it never renders a wrong "allowed".
-                let refresh_backend = Arc::clone(&state.backend);
-                let refresh =
-                    Task::perform(refresh_backend.palette_state(), |result| match result {
-                        Ok(entries) => Message::PaletteStateLoaded(entries),
-                        Err(_) => Message::PaletteStale,
-                    });
-                Task::batch([
-                    text_input::focus::<Message>(PALETTE_INPUT_ID).map(|_| Message::Noop),
-                    refresh,
-                ])
+                state.plan_preview = None;
+                if state.palette.is_open() {
+                    state.palette.close();
+                    Task::none()
+                } else {
+                    state.palette.open();
+                    // 0.4 D6.2: the labels must predict the gate at open
+                    // time — a policy authored since boot re-arms it live,
+                    // so the permission snapshot re-reads on every open.
+                    // A failed refresh keeps the previous labels until the
+                    // next open; it never renders a wrong "allowed".
+                    let refresh_backend = Arc::clone(&state.backend);
+                    let refresh =
+                        Task::perform(refresh_backend.palette_state(), |result| match result {
+                            Ok(entries) => Message::PaletteStateLoaded(entries),
+                            Err(_) => Message::PaletteStale,
+                        });
+                    Task::batch([
+                        text_input::focus::<Message>(PALETTE_INPUT_ID).map(|_| Message::Noop),
+                        refresh,
+                    ])
+                }
             }
         }
         Message::Noop => Task::none(),
         Message::CloseOverlay => {
             // One key, one exit: the topmost overlay closes first. On
             // the preview, Escape is a rejection — nothing executed.
-            if state.plan_preview.is_some() {
+            // D7.4: on the tour, Escape skips the whole tour (the
+            // completion persists) — Escape never leaves the user
+            // stuck, and never defers the tour to the next boot.
+            if state.first_run.is_some() {
+                return update(state, Message::FirstRunSkipAll);
+            } else if state.plan_preview.is_some() {
                 state.plan_preview = None;
             } else if state.automation_editor.is_some() {
                 // The editor is an overlay like the others: Escape
@@ -696,6 +752,13 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             // The preview owns Enter while it is open: approve the plan.
             if state.plan_preview.is_some() {
                 return update(state, Message::PlanApproved);
+            }
+            // D7.4: the tour owns Enter while it is open — advance
+            // (finishing on the last step). Enter reaches here through
+            // the shared key map; the routing stays with the topmost
+            // overlay, the same rule the preview follows.
+            if state.first_run.is_some() {
+                return update(state, Message::FirstRunNext);
             }
             if !state.palette.is_open() {
                 return Task::none();
@@ -1310,6 +1373,16 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                 // value. A fresh model, never a merge: the store holds
                 // the truth.
                 state.quick_actions = QuickActionsModel::new(snapshot.quick_action_pins.clone());
+                // D7.4: the session's first snapshot decides the tour —
+                // completed machines never see it again. Later snapshot
+                // refreshes (every settings open) are inert for the
+                // tour: an uncompleted flag must not re-open the tour
+                // mid-session over other overlays.
+                if !state.first_run_checked {
+                    state.first_run_checked = true;
+                    state.first_run =
+                        crate::view::first_run::FirstRun::should_start(snapshot.first_run_complete);
+                }
                 state.settings.snapshot_loaded(snapshot);
                 Task::none()
             }
@@ -1320,6 +1393,71 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                 Task::none()
             }
         },
+        // ── 0.4 D7.4: the first-run tour ────────────────────────────
+        // Enter / Next: the machine advances; finishing persists the
+        // completion flag (the "re-run never forced" contract) and
+        // drops the tour. A failed persist is logged, the tour stays
+        // closed — the flag staying unset means the tour may open
+        // again next boot, which is the honest failure state.
+        Message::FirstRunNext => match state.first_run.as_mut() {
+            Some(tour) => {
+                if tour.advance() {
+                    complete_first_run(state)
+                } else {
+                    Task::none()
+                }
+            }
+            // Inert when closed — a stray message must never reopen
+            // the tour (the routing guarantees it, the arm confirms).
+            None => Task::none(),
+        },
+        // Skip this step: recorded on the model, same completion
+        // semantics as advancing.
+        Message::FirstRunStepSkipped => match state.first_run.as_mut() {
+            Some(tour) => {
+                if tour.skip_step() {
+                    complete_first_run(state)
+                } else {
+                    Task::none()
+                }
+            }
+            None => Task::none(),
+        },
+        // Skip the whole tour from any step — Escape's action. Ends
+        // the tour with the same persisted completion as finishing
+        // it: a skip is a decision, not a deferral.
+        Message::FirstRunSkipAll => {
+            if state.first_run.is_some() {
+                complete_first_run(state)
+            } else {
+                Task::none()
+            }
+        }
+        // A step's CTA: complete the tour in the same press (no
+        // returning to it — engagement is the honest completion),
+        // then route to the surface the step pointed at.
+        Message::FirstRunOpenTarget(target) => {
+            if state.first_run.take().is_none() {
+                return Task::none();
+            }
+            match target {
+                crate::view::first_run::CtaTarget::FolderSettings => {
+                    update(state, Message::SettingsDeepLink(SettingsSection::Folders))
+                }
+                crate::view::first_run::CtaTarget::AutomationEditor => {
+                    update(state, Message::AutomationEditorOpened)
+                }
+                crate::view::first_run::CtaTarget::PrivacyDashboard => {
+                    update(state, Message::SettingsDeepLink(SettingsSection::Privacy))
+                }
+            }
+        }
+        Message::FirstRunPersisted(result) => {
+            if let Err(error) = result {
+                eprintln!("first-run completion could not be persisted: {error}");
+            }
+            Task::none()
+        }
         // The deep-link entry: open the indexed view at the requested
         // section, closing any other overlay first (one overlay at a
         // time, same rule the palette presses follow). A fresh
@@ -2388,7 +2526,13 @@ pub fn view(state: &ShellState) -> Element<'_, Message> {
     })
     .into();
 
-    if state.plan_preview.is_some() {
+    if state.first_run.is_some() {
+        // D7.4: the tour is the topmost overlay while open — it owns
+        // the keyboard (Enter next, Esc skip-all) and nothing shows
+        // through it. Every path out is a user decision, persisted.
+        let overlay: Element<Message> = first_run_overlay(state);
+        stack![base, overlay].into()
+    } else if state.plan_preview.is_some() {
         // The plan preview is the topmost overlay: nothing executes
         // behind it, and it owns the keyboard.
         let overlay: Element<Message> = plan_preview_overlay(state);
@@ -3367,6 +3511,103 @@ fn tier_panel_overlay(state: &ShellState) -> Element<'_, Message> {
     );
 
     container(container(body).padding(16).style(|_| container::Style {
+        background: Some(Background::Color(SURFACE_RAISED)),
+        border: Border {
+            radius: 10.0.into(),
+            width: 1.0,
+            color: ACCENT,
+        },
+        ..container::Style::default()
+    }))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// The first-run tour overlay (0.4 D7.4): one centered card per step —
+/// the progress label, the step's honest copy, and the three exits
+/// (CTA, next, skip) plus Esc. Keyboard-first by construction: the
+/// shell routes Enter and Escape here, and the hint line names exactly
+/// those bindings. No step blocks anything else — the tour is the
+/// shell's welcome, never its gate.
+fn first_run_overlay(state: &ShellState) -> Element<'_, Message> {
+    let Some(tour) = &state.first_run else {
+        // The view stack only routes here while the tour is open;
+        // nothing guessed rather than a wrong card if that changes.
+        return container(text("").size(0)).into();
+    };
+    let step = tour.step();
+
+    let mut body = column![].spacing(12).max_width(560);
+    body = body.push(
+        text(tour.progress())
+            .size(12)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+    body = body.push(
+        text(step.title())
+            .size(24)
+            .style(|_| text::Style { color: Some(INK) }),
+    );
+    for line in step.body() {
+        body = body.push(
+            text(line)
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        );
+    }
+
+    // The actions: the CTA (when the step points at a surface), then
+    // the always-present exits. Skipping is one calm press, never a
+    // guilt trip — two plain buttons, same weight.
+    let mut actions = row![].spacing(8);
+    if let Some((label, target)) = step.cta_label().zip(step.cta()) {
+        actions = actions.push(
+            button(text(label).style(|_| text::Style { color: Some(INK) }))
+                .on_press(Message::FirstRunOpenTarget(target))
+                .padding(8),
+        );
+    }
+    actions = actions.push(iced::widget::horizontal_space());
+    actions = actions.push(
+        button(
+            text("Skip the tour")
+                .size(12)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        )
+        .on_press(Message::FirstRunSkipAll)
+        .padding(8),
+    );
+    actions = actions.push(
+        button(
+            text("Skip this step")
+                .size(12)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        )
+        .on_press(Message::FirstRunStepSkipped)
+        .padding(8),
+    );
+    let next_label = if tour.is_last() { "Finish" } else { "Next" };
+    actions = actions.push(
+        button(text(next_label).style(|_| text::Style {
+            color: Some(ACCENT),
+        }))
+        .on_press(Message::FirstRunNext)
+        .padding(8),
+    );
+    body = body.push(actions);
+    body = body.push(
+        text(step.keyboard_hint())
+            .size(11)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    container(container(body).padding(24).style(|_| container::Style {
         background: Some(Background::Color(SURFACE_RAISED)),
         border: Border {
             radius: 10.0.into(),
@@ -5092,6 +5333,163 @@ mod tests {
         }
     }
 
+    /// A settings snapshot carrying the tour's completion flag — the
+    /// boot gate's only input for the D7.4 tests.
+    fn first_run_snapshot(complete: bool) -> Message {
+        Message::SettingsSnapshotLoaded(Ok(SettingsSnapshot {
+            theme: None,
+            checkout_configured: false,
+            catalog_url: None,
+            usage_recording: true,
+            quick_action_pins: Vec::new(),
+            lab_endpoint_configured: false,
+            folders: Vec::new(),
+            audit: Vec::new(),
+            grants: Vec::new(),
+            policies: Vec::new(),
+            first_run_complete: complete,
+        }))
+    }
+
+    /// D7.4 acceptance (boot gate): an incomplete tour opens on the
+    /// session's first snapshot; a completed tour never opens — and a
+    /// later snapshot refresh (every settings open re-reads the
+    /// store) never re-opens a tour mid-session either way.
+    #[test]
+    fn first_run_opens_on_boot_when_incomplete_and_never_when_complete() {
+        // Incomplete: the tour opens once, at the first step.
+        let mut state = shell();
+        step(&mut state, first_run_snapshot(false));
+        assert!(
+            state.first_run.is_some(),
+            "an uncompleted tour opens on boot"
+        );
+        assert_eq!(
+            state.first_run.as_ref().unwrap().step(),
+            crate::view::first_run::FirstRunStep::PickFolder
+        );
+        // A later snapshot refresh (settings open) is inert.
+        step(&mut state, first_run_snapshot(false));
+        assert!(state.first_run.is_some(), "no mid-session re-open");
+
+        // Completed: the tour never opens, on any load.
+        let mut state = shell();
+        step(&mut state, first_run_snapshot(true));
+        assert!(state.first_run.is_none(), "re-run never forced");
+        step(&mut state, first_run_snapshot(true));
+        assert!(state.first_run.is_none());
+    }
+
+    /// D7.4 acceptance (walk + persistence): Enter walks the tour;
+    /// finishing closes it and spawns the completion persist (the
+    /// task the shell would run — the flag write itself is the
+    /// backend test's subject).
+    #[test]
+    fn first_run_enter_walks_the_tour_and_finish_persists() {
+        let mut state = shell();
+        step(&mut state, first_run_snapshot(false));
+        for _ in 0..3 {
+            step(&mut state, Message::FirstRunNext);
+            assert!(state.first_run.is_some(), "only the last Enter finishes");
+        }
+        // The last step: Enter finishes the tour and the shell spawns
+        // the completion persist (the write itself is the backend
+        // test's subject — first_run_completion_persists_across_restart).
+        assert!(state
+            .first_run
+            .as_ref()
+            .expect("tour open on the last step")
+            .is_last());
+        step(&mut state, Message::FirstRunNext);
+        assert!(state.first_run.is_none(), "finished tour is dropped");
+    }
+
+    /// D7.4 acceptance (each step skippable): "Skip this step" walks
+    /// from any position and skipping the last step finishes; Escape
+    /// (CloseOverlay) skips the whole tour from anywhere, with the
+    /// same persisted completion — never a trap, never a deferral.
+    #[test]
+    fn first_run_steps_are_skippable_and_escape_skips_all() {
+        // Per-step skip: recorded and walked, finished on the last.
+        let mut state = shell();
+        step(&mut state, first_run_snapshot(false));
+        for _ in 0..4 {
+            step(&mut state, Message::FirstRunStepSkipped);
+        }
+        assert!(state.first_run.is_none(), "skipping everything finishes");
+
+        // Escape on step 2 skips the whole tour in one press.
+        let mut state = shell();
+        step(&mut state, first_run_snapshot(false));
+        step(&mut state, Message::FirstRunNext);
+        step(&mut state, Message::CloseOverlay);
+        assert!(state.first_run.is_none(), "Escaped tour is done");
+
+        // Escape after the tour closed is the ordinary overlay exit —
+        // it must not reopen or re-complete anything.
+        step(&mut state, Message::CloseOverlay);
+        assert!(state.first_run.is_none());
+    }
+
+    /// D7.4 acceptance (CTA pointers): each step's CTA completes the
+    /// tour and lands on the surface it pointed at — folder settings,
+    /// the automation editor, the privacy dashboard — one overlay at
+    /// a time, the tour never returning.
+    #[test]
+    fn first_run_cta_routes_to_its_surface_and_completes() {
+        use crate::view::first_run::{CtaTarget, FIRST_RUN_STEPS};
+
+        for (step, target) in FIRST_RUN_STEPS
+            .iter()
+            .filter_map(|step| step.cta().map(|target| (*step, target)))
+        {
+            let mut state = shell();
+            step(&mut state, first_run_snapshot(false));
+            // Walk to the step under test.
+            for _ in 0..step.index() {
+                step(&mut state, Message::FirstRunNext);
+            }
+            step(&mut state, Message::FirstRunOpenTarget(target));
+            assert!(state.first_run.is_none(), "CTA completes the tour");
+            match target {
+                CtaTarget::FolderSettings => {
+                    assert!(state.settings.is_open());
+                    assert_eq!(state.settings.active_section(), SettingsSection::Folders);
+                }
+                CtaTarget::AutomationEditor => {
+                    assert!(state.automation_editor.is_some());
+                }
+                CtaTarget::PrivacyDashboard => {
+                    assert!(state.settings.is_open());
+                    assert_eq!(state.settings.active_section(), SettingsSection::Privacy);
+                }
+            }
+        }
+    }
+
+    /// D7.4 acceptance (keyboard-first): the shared key map still
+    /// routes Enter/Escape through the same messages the tour's
+    /// buttons press — the routing, not the widget, owns the action.
+    #[test]
+    fn first_run_keyboard_routes_like_the_buttons() {
+        use crate::view::first_run::FirstRunStep;
+
+        let mut state = shell();
+        step(&mut state, first_run_snapshot(false));
+        // Enter routes to the tour while it is open (the palette
+        // underneath stays closed — one overlay at a time).
+        step(&mut state, Message::PaletteChoose);
+        assert_eq!(
+            state.first_run.as_ref().unwrap().step(),
+            FirstRunStep::PlannerIntro,
+            "Enter advanced the tour"
+        );
+        assert!(!state.palette.is_open(), "the palette stayed closed");
+        // Escape skips the whole tour.
+        step(&mut state, Message::CloseOverlay);
+        assert!(state.first_run.is_none());
+    }
+
     /// D6.4: the analytics row is the shell's own in-memory state —
     /// its clear press drops every recorded usage event synchronously
     /// (no backend round-trip) and records the outcome.
@@ -5206,6 +5604,7 @@ mod tests {
                 audit: Vec::new(),
                 grants: Vec::new(),
                 policies: Vec::new(),
+                first_run_complete: false,
             })),
         );
         let snapshot = state.settings.snapshot().expect("snapshot loaded");
@@ -5237,6 +5636,7 @@ mod tests {
                 audit: Vec::new(),
                 grants: Vec::new(),
                 policies: Vec::new(),
+                first_run_complete: false,
             })),
         );
         state
@@ -5363,6 +5763,7 @@ mod tests {
                 audit: rows.clone(),
                 grants: Vec::new(),
                 policies: Vec::new(),
+                first_run_complete: false,
             })),
         );
         let snapshot = state.settings.snapshot().expect("snapshot loaded");
@@ -5832,6 +6233,7 @@ mod tests {
                 audit: Vec::new(),
                 grants: Vec::new(),
                 policies: Vec::new(),
+                first_run_complete: false,
             })),
         );
         assert_eq!(

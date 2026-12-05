@@ -678,7 +678,34 @@ impl CoreBackend {
                         effect: entry.effect.as_str().to_string(),
                     })
                     .collect(),
+                // 0.4 D7.4: whether the first-run tour was completed —
+                // the boot gate reads this, never a second file.
+                first_run_complete: live
+                    .preference(crate::view::first_run::FIRST_RUN_COMPLETE_PREFERENCE, false),
             })
+        })
+    }
+
+    /// 0.4 D7.4: persist the first-run tour's completion. One
+    /// preference write; the tour never re-runs once the store holds
+    /// it. A failed write is the caller's typed error — the flag
+    /// staying unset means the tour may open again next boot, which
+    /// is the honest failure state, not one to paper over.
+    pub fn complete_first_run(&self) -> BackendFuture<()> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            settings
+                .update(|live| {
+                    live.set_preference(
+                        crate::view::first_run::FIRST_RUN_COMPLETE_PREFERENCE,
+                        true,
+                    );
+                })
+                .await
+                .map(|_| ())
+                .map_err(|e| BackendError::Unavailable {
+                    reason: format!("first-run completion could not be saved: {e}"),
+                })
         })
     }
 
@@ -2217,6 +2244,10 @@ impl ShellBackend for CoreBackend {
 
     fn set_usage_recording(&self, enabled: bool) -> BackendFuture<()> {
         self.set_usage_recording(enabled)
+    }
+
+    fn complete_first_run(&self) -> BackendFuture<()> {
+        CoreBackend::complete_first_run(self)
     }
 
     fn set_quick_action_pins(&self, pins: Vec<String>) -> BackendFuture<()> {
@@ -3888,6 +3919,39 @@ mod tests {
         );
         assert!(!snapshot.checkout_configured);
         assert!(snapshot.usage_recording, "default is on");
+    }
+
+    /// D7.4: the tour's completion persists — a fresh store reports
+    /// incomplete, one write flips it, and a store reopened from the
+    /// same file (the restart path) still reports it. That reloaded
+    /// read is the "re-run never forced" contract's other half: the
+    /// next boot's gate reads the file, and the file now says done.
+    #[tokio::test]
+    async fn first_run_completion_persists_across_restart() {
+        let (backend, temp) = settings_backend().await;
+        assert!(
+            !pollster::block_on(backend.settings_snapshot())
+                .unwrap()
+                .first_run_complete,
+            "a fresh install has not seen the tour"
+        );
+        pollster::block_on(backend.complete_first_run()).expect("persist");
+        assert!(
+            pollster::block_on(backend.settings_snapshot())
+                .unwrap()
+                .first_run_complete,
+            "the snapshot reports completion in-session"
+        );
+        // The restart path: a fresh store over the same file.
+        let reloaded = soryn_core::SettingsStore::open_at(&temp.path().join("soryn.toml"))
+            .expect("reopened store");
+        assert!(
+            reloaded
+                .get()
+                .await
+                .preference(crate::view::first_run::FIRST_RUN_COMPLETE_PREFERENCE, false),
+            "completion survives restart"
+        );
     }
 
     /// D9.1: the stop persists — a set of `false` flips the store, and

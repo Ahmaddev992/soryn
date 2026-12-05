@@ -602,6 +602,11 @@ pub trait ShellBackend: Send + Sync {
     /// store; it changes recording behavior only — no data is deleted.
     fn set_usage_recording(&self, enabled: bool) -> BackendFuture<()>;
 
+    /// 0.4 D7.4: persist the first-run tour's completion. Once the
+    /// store holds the preference, the shell never re-opens the tour —
+    /// a skipped tour is a declined tour, not one to ask again.
+    fn complete_first_run(&self) -> BackendFuture<()>;
+
     /// D4.4: persist the palette's pinned quick actions (capability
     /// ids, pin order). The full list replaces the store's list —
     /// pin/unpin is a whole-row write.

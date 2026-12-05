@@ -190,6 +190,7 @@ downloads a model or touches a network.
 | [`docs/multimodal.md`](docs/multimodal.md) | Vision, OCR, and transcribe surfaces |
 | [`docs/privacy-dashboard.md`](docs/privacy-dashboard.md) | Privacy dashboard, policies, grants, tiers, egress |
 | [`docs/settings.md`](docs/settings.md) | The settings view, env overrides, signed backup |
+| [`docs/first-run.md`](docs/first-run.md) | The first-run welcome tour: steps, skips, completion flag |
 | [`docs/models/models.md`](docs/models/models.md) | Model supply: recommended models and download |
 | [`docs/command-palette.md`](docs/command-palette.md) | The command palette |
 | [`docs/driver/README.md`](docs/driver/README.md) | The kernel minifilter driver: signing, distribution, validation |
