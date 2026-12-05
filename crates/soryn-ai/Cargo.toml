@@ -20,7 +20,13 @@ serde = { version = "1.0", features = ["derive"] }
 # loop on `spawn_blocking` and sends StreamEvents over the registry's
 # tokio mpsc channel. `rt` is the minimum spawn_blocking needs; `sync`
 # is the channel (soryn-core already carries it).
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+# D2.2: the watch→index ingest loop consumes the fs-event sources (the
+# env-selected driver/broker path, the user-mode watcher, or the
+# unavailable stub) through the same FileEventSource trait the pump
+# drives. The owning-crate direction: the index consumes events; the
+# events crate never depends back.
+soryn-fsevents = { path = "../soryn-fsevents" }
 # Model-directory config file (D5.4): `soryn.toml` `[models]` table.
 toml = "0.8"
 pollster.workspace = true
@@ -43,6 +49,8 @@ tokio.workspace = true
 # chat-kill test registers `chat.respond` and invokes it).
 soryn-core = { path = "../soryn-core" }
 serde_json.workspace = true
+# D2.2 tests: tempdir watched folders and snapshot data directories.
+tempfile = "3"
 
 # Heavy local-inference runtimes are feature-gated: the default build has
 # no native runtimes and no model downloads, keeping CI offline-safe.
