@@ -6771,6 +6771,61 @@ mod tests {
         crate::capture::encode_png(&frame).expect("encode capture PNG")
     }
 
+    /// D1.3: the anchor surfaces render offscreen — the same
+    /// convention as the first-run capture: the tiny-skia backend
+    /// drives the real `view`, and the PNGs are written only when
+    /// `SORYN_NOTES_CAPTURE` points at a directory (the render still
+    /// runs in CI; only the write is capture-run-only).
+    #[test]
+    fn notes_anchor_surfaces_render_offscreen() {
+        let capture_dir = std::env::var("SORYN_NOTES_CAPTURE").ok();
+
+        // tc-1: the repair surface — banner line plus the moved
+        // note's row marker, over a selected note with its anchor.
+        let mut moved = shell();
+        step(&mut moved, Message::NotesOverlayToggled);
+        step(&mut moved, Message::NotesLoaded(Ok(notes_fixture())));
+        step(
+            &mut moved,
+            Message::NoteRepairsDrained(Ok(vec![crate::view::notes::AnchorRepairNotice {
+                note_id: "n1".into(),
+                note_title: "Invoice follow-up".into(),
+                from_label: "~/scans/invoice.pdf".into(),
+                to_label: "~/2026/invoice.pdf".into(),
+                at_ms: 1_700_000_030_000,
+            }])),
+        );
+        step(&mut moved, Message::NoteSelected("n1".into()));
+
+        // tc-2: the re-anchor panel open mid-edit — kind cycled to
+        // transcript so the offset field renders, the typed error
+        // slot empty (a clean draft).
+        let mut panel = shell();
+        step(&mut panel, Message::NotesOverlayToggled);
+        step(&mut panel, Message::NotesLoaded(Ok(notes_fixture())));
+        step(&mut panel, Message::NoteSelected("n1".into()));
+        step(&mut panel, Message::NoteAnchorPanelOpened);
+        step(&mut panel, Message::NoteAnchorPanelKindCycled);
+        step(&mut panel, Message::NoteAnchorPanelKindCycled);
+        step(
+            &mut panel,
+            Message::NoteAnchorPanelValueChanged("~/media/interview.wav".into()),
+        );
+        step(
+            &mut panel,
+            Message::NoteAnchorPanelStartMsChanged("90_000".into()),
+        );
+
+        for (name, state) in [("tc-1-repair-banner", &moved), ("tc-2-reanchor-panel", &panel)] {
+            let png = first_run_capture_frame(state);
+            if let Some(dir) = &capture_dir {
+                std::fs::create_dir_all(dir).expect("create capture dir");
+                let path = format!("{dir}/{name}.png");
+                std::fs::write(&path, &png).expect("write capture PNG");
+            }
+        }
+    }
+
     /// D6.4: the analytics row is the shell's own in-memory state —
     /// its clear press drops every recorded usage event synchronously
     /// (no backend round-trip) and records the outcome.
