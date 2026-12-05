@@ -104,6 +104,35 @@ jobs:
       - name: Chat token-loop bench (CPU leg)
         run: cargo bench -p soryn-ai --bench chat_tokens --features chat
 
+      # D7.3: the performance harness over the hot paths 0.4 touches —
+      # index write/read/persist (the durable index), planner latency
+      # (fallback + validate legs; the scripted llm leg needs the
+      # planner feature), and streaming transport throughput. Baselines
+      # are saved under a fixed name and uploaded, so every CI run
+      # leaves the acceptance-corpus numbers 0.5 inherits.
+      - name: D7.3 index hot-path benches
+        run: cargo bench -p soryn-ai --bench index_hot_paths -- --save-baselines d7-3
+
+      - name: D7.3 planner latency bench
+        run: cargo bench -p soryn-ai --bench planner_latency --features planner
+
+      - name: D7.3 streaming throughput bench
+        run: cargo bench -p soryn-core --bench streaming_throughput -- --save-baselines d7-3
+
+      # D7.3: the latency side of the budget, enforced as a typed
+      # failure on CI hardware (the benches above record, this asserts).
+      - name: D7.3 planner latency budget
+        run: cargo test -p soryn-core --test planner_budget
+
+      - name: Upload criterion baselines (D7.3)
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-baselines-d7-3
+          path: |
+            target/criterion/**/estimates.json
+            target/criterion/**/tukey.json
+          if-no-files-found: error
+
       - name: Env-gated quality suites compile and skip typed
         run: |
           cargo test -p soryn-ai --features embeddings --test embedding_quality

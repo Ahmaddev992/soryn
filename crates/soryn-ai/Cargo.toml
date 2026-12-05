@@ -96,6 +96,19 @@ name = "chat_tokens"
 harness = false
 required-features = ["chat"]
 
+# D7.3: the index hot-path bench runs in the default build (the
+# deterministic stub needs no features).
+[[bench]]
+name = "index_hot_paths"
+harness = false
+
+# D7.3: planner latency. The fallback + validate legs run in the
+# default build; the Candle llm leg is cfg-gated on `planner` inside
+# the file, so no required-features is needed.
+[[bench]]
+name = "planner_latency"
+harness = false
+
 [dependencies.ort]
 # Exactly rc.10: the rc series breaks between releases and rc.15 requires
 # a newer rustc than the workspace pin (1.90.0).

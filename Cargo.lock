@@ -5784,6 +5784,7 @@ dependencies = [
 name = "soryn-core"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "ed25519-dalek",
  "getrandom 0.2.17",
  "hex",
