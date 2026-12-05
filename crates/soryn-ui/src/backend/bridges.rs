@@ -417,4 +417,148 @@ mod tests {
 
         std::fs::remove_dir_all(&root).ok();
     }
+
+    // ---- D1.5: notes through the automation bridge ----
+
+    /// A registry with the real `notes.manage` capability over a tempdir
+    /// store — the same registration the shell assembly runs
+    /// (core_bridge.rs), minus the model-backed capabilities.
+    fn notes_registry(
+        root: &std::path::Path,
+    ) -> (
+        Arc<CapabilityRegistry>,
+        Arc<soryn_ai::NoteStore>,
+        std::path::PathBuf,
+    ) {
+        let data_dir = root.join("notes-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (store, load) = soryn_ai::NoteStore::open_at(&data_dir);
+        assert_eq!(load, soryn_ai::NotesLoad::Absent);
+        let registry = Arc::new(CapabilityRegistry::new());
+        soryn_ai::register_notes_capability(
+            &registry,
+            Arc::new(soryn_ai::SearchService::new()),
+            Arc::clone(&store),
+            Scope::new(soryn_ai::NOTES_CAPABILITY),
+        )
+        .expect("notes.manage registers");
+        (registry, store, data_dir)
+    }
+
+    /// The canonical notes-creating automation: one `automation.call`
+    /// under the `ai` grant, returning the created note's id.
+    const NOTE_CREATE_SCRIPT: &str = r#"
+local result = automation.call("ai", "capability", {
+  capability = "notes.manage",
+  input = {
+    operation = "create",
+    title = "Follow up",
+    body = "Re-check the March duplicate",
+    anchor = { kind = "file", path = "~/scans/invoice.pdf" }
+  }
+})
+return { id = result.note.id }
+"#;
+
+    #[test]
+    fn automation_creates_a_note_through_the_bridge_and_audits_it() {
+        let root = std::env::temp_dir().join(format!(
+            "soryn-bridge-notes-ok-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let (registry, store, _data_dir) = notes_registry(&root);
+        let principal = Principal::new("soryn.shell");
+        let bridge = Arc::new(RegistryAutomationBridge::new(
+            Arc::clone(&registry),
+            principal.clone(),
+            BTreeMap::from([("note-taker".to_string(), vec![Capability::Ai])]),
+        ));
+        grant(&registry, &principal, soryn_ai::NOTES_CAPABILITY);
+
+        // Drive the script the way the automation host does: a LuaJIT
+        // run over the bridge-backed capability API.
+        let runtime = soryn_automation::ScriptRuntime::new(
+            "note-taker",
+            Arc::clone(&bridge) as Arc<dyn CapabilityBridge>,
+            soryn_automation::TimeoutConfig::default(),
+        )
+        .expect("runtime assembles");
+        let result = runtime.run(NOTE_CREATE_SCRIPT).expect("the script runs");
+        let id = result["id"].as_str().expect("the script returns the id");
+        assert!(id.starts_with("note-"), "generated note id, got {id}");
+
+        // The note really exists in the store the capability owns.
+        assert!(store.get(id).is_some(), "the note was created");
+
+        // The run is audited: one invocation record, outcome ok.
+        let records = runtime.invocations();
+        assert_eq!(records.len(), 1, "one audited invocation");
+        assert_eq!(records[0].capability, "ai");
+        assert_eq!(records[0].action, "capability");
+        assert_eq!(records[0].outcome, "ok");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn automation_notes_deny_policy_blocks_the_note_typed() {
+        let root = std::env::temp_dir().join(format!(
+            "soryn-bridge-notes-denied-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let (registry, store, _data_dir) = notes_registry(&root);
+        let principal = Principal::new("soryn.shell");
+        let bridge = Arc::new(RegistryAutomationBridge::new(
+            Arc::clone(&registry),
+            principal.clone(),
+            BTreeMap::from([("note-taker".to_string(), vec![Capability::Ai])]),
+        ));
+        // The scope is granted — the deny comes from the user's own
+        // policy, which sits ahead of the scope check by design.
+        grant(&registry, &principal, soryn_ai::NOTES_CAPABILITY);
+        soryn_core::install_user_policy(
+            &registry,
+            Some(soryn_core::UserPolicy::new(vec![
+                soryn_core::CapabilityPolicyEntry {
+                    capability: "notes.*".to_string(),
+                    effect: soryn_core::PolicyEffect::Deny,
+                },
+            ])),
+        );
+
+        let runtime = soryn_automation::ScriptRuntime::new(
+            "note-taker",
+            Arc::clone(&bridge) as Arc<dyn CapabilityBridge>,
+            soryn_automation::TimeoutConfig::default(),
+        )
+        .expect("runtime assembles");
+        let outcome = runtime.run(NOTE_CREATE_SCRIPT);
+        match outcome {
+            Err(soryn_automation::AutomationError::Script(message)) => {
+                assert!(
+                    message.contains(soryn_automation::DENIED_ERROR_TAG),
+                    "the script sees the typed denial tag: {message}"
+                );
+            }
+            other => panic!("expected a typed script denial, got {other:?}"),
+        }
+
+        // Nothing was written: the deny is fail-closed.
+        assert!(store.list().is_empty(), "a denied create writes no note");
+
+        // The denial is audited like every invocation.
+        let records = runtime.invocations();
+        assert_eq!(records.len(), 1, "one audited invocation");
+        assert_eq!(records[0].outcome, "denied");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
 }

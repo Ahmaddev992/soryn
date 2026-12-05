@@ -86,11 +86,13 @@ pub fn validate_plan(plan: &Plan, catalog: &[CapabilityMetadata]) -> CoreResult<
 /// Check one planned step's input against its capability's declared
 /// input schema (D4.5). Pure, and deliberately shallow: the check walks
 /// the schema's `properties` — every listed key with a truthy "required"
-/// marker must be present and type-compatible in the step input. Unknown
-/// properties pass (handlers own their full validation, per capability);
-/// a schemaless card (no properties) never constrains its input —
-/// validation is permissive about inputs it has no contract for. Any
-/// violation is a typed `InvalidPlan` naming the step and the parameter.
+/// marker must be present and type-compatible in the step input, and a
+/// string parameter carrying an `enum` list (D1.5) must hold a listed
+/// member. Unknown properties pass (handlers own their full validation,
+/// per capability); a schemaless card (no properties) never constrains
+/// its input — validation is permissive about inputs it has no contract
+/// for. Any violation is a typed `InvalidPlan` naming the step and the
+/// parameter.
 fn validate_step_input(
     index: usize,
     capability: &str,
@@ -131,6 +133,28 @@ fn validate_step_input(
                     "plan step {index} ({capability}) passes parameter `{name}` as {} where the schema requires {expected}",
                     json_type_name(value)
                 )));
+            }
+        }
+        // A string parameter may pin its members with an `enum` list
+        // (D1.5): a value outside the list is rejected at plan time —
+        // the same shallow depth as the type check, but for switches.
+        if value.is_string() {
+            if let Some(members) = spec.get("enum").and_then(|e| e.as_array()) {
+                let allowed = members
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|member| member == value.as_str().unwrap_or_default());
+                if !allowed {
+                    return Err(CoreError::InvalidPlan(format!(
+                        "plan step {index} ({capability}) passes parameter `{name}` the value {} where the schema allows {}",
+                        value.as_str().unwrap_or_default(),
+                        members
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )));
+                }
             }
         }
     }
@@ -318,6 +342,74 @@ mod tests {
             CoreError::InvalidPlan(message) => {
                 assert!(message.contains("image"), "{message}");
                 assert!(message.contains("array"), "{message}");
+            }
+            other => panic!("expected InvalidPlan, got {other:?}"),
+        }
+    }
+
+    // ---- D1.5: enum membership for switch parameters ----
+
+    /// A card with an enum-pinned string parameter — the `notes.manage`
+    /// operation switch shape.
+    fn enum_card(name: &str) -> CapabilityMetadata {
+        CapabilityMetadata::new(name, "0.1.0", "enum-carrying test card")
+            .requiring(Scope::new("test"))
+            .with_input_schema(serde_json::json!({
+                "properties": {
+                    "operation": {
+                        "type": "string",
+                        "required": true,
+                        "enum": ["create", "get", "update", "delete", "list", "move"]
+                    }
+                }
+            }))
+    }
+
+    #[test]
+    fn enum_validation_accepts_a_listed_member() {
+        let plan = Plan {
+            steps: vec![PlanStep {
+                capability: "notes.manage".to_owned(),
+                input: serde_json::json!({"operation": "create"}),
+            }],
+        };
+        assert!(validate_plan(&plan, &[enum_card("notes.manage")]).is_ok());
+    }
+
+    #[test]
+    fn enum_validation_rejects_an_unlisted_member() {
+        let plan = Plan {
+            steps: vec![PlanStep {
+                capability: "notes.manage".to_owned(),
+                input: serde_json::json!({"operation": "purge"}),
+            }],
+        };
+        let err = validate_plan(&plan, &[enum_card("notes.manage")]).unwrap_err();
+        match err {
+            CoreError::InvalidPlan(message) => {
+                assert!(message.contains("step 0"), "{message}");
+                assert!(message.contains("notes.manage"), "{message}");
+                assert!(message.contains("operation"), "{message}");
+                assert!(message.contains("purge"), "{message}");
+            }
+            other => panic!("expected InvalidPlan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enum_validation_ignores_non_string_values() {
+        // The enum rule is a string-membership rule; a non-string value
+        // is the type check's failure (or the handler's), not ours.
+        let plan = Plan {
+            steps: vec![PlanStep {
+                capability: "notes.manage".to_owned(),
+                input: serde_json::json!({"operation": 7}),
+            }],
+        };
+        let err = validate_plan(&plan, &[enum_card("notes.manage")]).unwrap_err();
+        match err {
+            CoreError::InvalidPlan(message) => {
+                assert!(message.contains("string"), "{message}");
             }
             other => panic!("expected InvalidPlan, got {other:?}"),
         }
