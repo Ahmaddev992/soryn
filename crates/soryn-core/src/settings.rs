@@ -55,6 +55,7 @@ impl Default for Settings {
             usage_recording: true,
             theme: String::new(),
             saved_searches: Vec::new(),
+            indexed_folders: Vec::new(),
         }
     }
 }
@@ -114,6 +115,14 @@ pub struct Settings {
     /// replace-by-name so the section can never grow unbounded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     saved_searches: Vec<SavedSearch>,
+    /// Indexed folders (D2.3): the machine-local folder scope the
+    /// indexer covers, in add order. Paused folders keep their place
+    /// and documents but are skipped by reindex/scan work. The status
+    /// field is the indexer's own last-known outcome for the folder —
+    /// written by the indexing run, never hand-edited (a hand-edited
+    /// status is overwritten at the next scan, not trusted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    indexed_folders: Vec<IndexedFolder>,
 }
 
 /// One saved search (D7.2): a named query plus its scoped filters.
@@ -134,6 +143,53 @@ pub struct SavedSearch {
     /// as the ISO string the user typed — validated at query time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+}
+
+/// The indexer's last-known outcome for one indexed folder (D2.3).
+/// Written by the indexing run itself — the settings surface renders
+/// it, it never decides it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FolderStatus {
+    /// A scan is running for this folder right now (or has not yet
+    /// reported its outcome — a fresh record's state).
+    #[default]
+    Indexing,
+    /// The last scan completed: the folder's documents are in the index.
+    Indexed,
+    /// The last scan could not read the folder (missing, permissions,
+    /// or another I/O failure). The folder stays in the list so the
+    /// user can act on it; re-adding or a later scan rewrites this.
+    Error,
+}
+
+impl FolderStatus {
+    /// The stable string the capability protocol and the settings UI
+    /// both render (`indexed` / `indexing` / `error`).
+    pub fn key(self) -> &'static str {
+        match self {
+            FolderStatus::Indexing => "indexing",
+            FolderStatus::Indexed => "indexed",
+            FolderStatus::Error => "error",
+        }
+    }
+}
+
+/// One indexed folder (D2.3): a machine-local path in the index scope,
+/// its pause flag, and the indexer's last-known status for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedFolder {
+    /// The folder path as added (trimmed). Machine-local by design —
+    /// the signed settings export excludes nothing here because the
+    /// list carries no user content, only paths.
+    pub path: String,
+    /// Paused folders keep their indexed documents but are skipped by
+    /// scan work (the stage-6 tier enforcement reads this list too).
+    #[serde(default)]
+    pub paused: bool,
+    /// The indexer's last-known outcome for this folder.
+    #[serde(default)]
+    pub status: FolderStatus,
 }
 
 /// License tier state. Runtime entitlements, not compile-time features —
@@ -330,6 +386,84 @@ impl Settings {
         Ok(())
     }
 
+    /// The indexed folders (D2.3), in add order.
+    pub fn indexed_folders(&self) -> &[IndexedFolder] {
+        &self.indexed_folders
+    }
+
+    /// Add an indexed folder in memory; [`SettingsStore::update`]
+    /// persists it. The path is trimmed and must be non-empty; a
+    /// duplicate add is a typed error (the caller re-scans instead of
+    /// silently stacking a second record on the same path).
+    pub fn add_indexed_folder(&mut self, path: &str) -> Result<(), SettingsError> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err(SettingsError::InvalidFolder(
+                "indexed folder needs a path".into(),
+            ));
+        }
+        if self
+            .indexed_folders
+            .iter()
+            .any(|existing| existing.path == path)
+        {
+            return Err(SettingsError::InvalidFolder(format!(
+                "'{path}' is already in the indexed-folder list"
+            )));
+        }
+        self.indexed_folders.push(IndexedFolder {
+            path: path.to_string(),
+            paused: false,
+            status: FolderStatus::Indexing,
+        });
+        Ok(())
+    }
+
+    /// Remove an indexed folder by path. Returns whether a record was
+    /// removed — removing an unknown path is a no-op, not an error
+    /// (removal is idempotent by design; the index-side document
+    /// cleanup rides the same call in soryn-ai).
+    pub fn remove_indexed_folder(&mut self, path: &str) -> bool {
+        let path = path.trim();
+        let before = self.indexed_folders.len();
+        self.indexed_folders
+            .retain(|existing| existing.path != path);
+        self.indexed_folders.len() != before
+    }
+
+    /// Set a folder's pause flag in memory; [`SettingsStore::update`]
+    /// persists it. An unknown path is a typed error — a pause that
+    /// silently did nothing would hide the drift between UI and list.
+    pub fn set_folder_paused(&mut self, path: &str, paused: bool) -> Result<(), SettingsError> {
+        let path = path.trim();
+        self.indexed_folders
+            .iter_mut()
+            .find(|folder| folder.path == path)
+            .map(|folder| folder.paused = paused)
+            .ok_or_else(|| {
+                SettingsError::InvalidFolder(format!("'{path}' is not in the indexed-folder list"))
+            })
+    }
+
+    /// Record the indexer's outcome for a folder in memory;
+    /// [`SettingsStore::update`] persists it. Only the indexing run
+    /// calls this — the status is the indexer's own report, never a
+    /// user-editable field.
+    pub fn set_folder_status(
+        &mut self,
+        path: &str,
+        status: FolderStatus,
+    ) -> Result<(), SettingsError> {
+        let path = path.trim();
+        self.indexed_folders
+            .iter_mut()
+            .find(|folder| folder.path == path)
+            .map(|folder| folder.status = status)
+            .ok_or_else(|| {
+                SettingsError::InvalidFolder(format!("'{path}' is not in the indexed-folder list"))
+            })
+    }
+
     /// Pure resolution: file values first, `SORYN_TIER` wins when the
     /// env provides it. `env` receives the variable name so tests inject
     /// a lookup instead of touching process state.
@@ -502,8 +636,14 @@ pub enum SettingsError {
     Serialize(String),
     #[error("settings file could not be written: {0}")]
     Write(String),
+    /// A saved search needs a name/query before it can be re-invoked.
     #[error("invalid saved search: {0}")]
     InvalidSearch(String),
+    /// A folder-scope operation was invalid: a blank path, a duplicate
+    /// add, or a pause/status change naming a folder that is not in
+    /// the list.
+    #[error("invalid indexed folder: {0}")]
+    InvalidFolder(String),
 }
 
 #[cfg(test)]
@@ -797,6 +937,82 @@ mod tests {
         let settings = load_settings_file(&path).expect("parses");
         assert!(settings.saved_searches().is_empty());
         assert_eq!(settings.tier(), Tier::Pro);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// D2.3 folder-scope CRUD: add appends a fresh record, pause/resume
+    /// flip only the flag, remove drops the record, and every mutation
+    /// survives a save/reload (the restart-persistence contract).
+    #[test]
+    fn indexed_folder_crud_round_trips_through_the_file() {
+        let path = tmp_path("soryn-settings-folders");
+        std::fs::remove_file(&path).ok();
+
+        let mut settings = load_settings_file(&path).expect("absent file is defaults");
+        assert!(settings.indexed_folders().is_empty());
+
+        settings
+            .add_indexed_folder("/home/user/scans")
+            .expect("add");
+        settings
+            .add_indexed_folder(" /home/user/notes ")
+            .expect("add trims");
+        assert_eq!(settings.indexed_folders().len(), 2);
+        assert_eq!(settings.indexed_folders()[1].path, "/home/user/notes");
+        assert!(!settings.indexed_folders()[0].paused);
+        assert_eq!(
+            settings.indexed_folders()[0].status,
+            FolderStatus::Indexing,
+            "a fresh record is Indexing until a scan reports"
+        );
+
+        // Duplicate add is a typed error, not a silent second record.
+        assert!(matches!(
+            settings.add_indexed_folder("/home/user/scans"),
+            Err(SettingsError::InvalidFolder(_))
+        ));
+        // Blank path likewise.
+        assert!(matches!(
+            settings.add_indexed_folder("   "),
+            Err(SettingsError::InvalidFolder(_))
+        ));
+
+        settings
+            .set_folder_paused("/home/user/scans", true)
+            .expect("pause");
+        // The indexer reports its outcome — only it writes status.
+        settings
+            .set_folder_status("/home/user/scans", FolderStatus::Indexed)
+            .expect("status");
+        // Unknown paths are typed errors on both flag and status writes.
+        assert!(matches!(
+            settings.set_folder_paused("/nope", true),
+            Err(SettingsError::InvalidFolder(_))
+        ));
+        assert!(matches!(
+            settings.set_folder_status("/nope", FolderStatus::Error),
+            Err(SettingsError::InvalidFolder(_))
+        ));
+
+        save_settings_file(&path, settings).expect("save");
+
+        // Restart: a fresh store reads the same list back.
+        let mut reloaded = load_settings_file(&path).expect("re-parse");
+        assert_eq!(reloaded.indexed_folders().len(), 2);
+        assert_eq!(reloaded.indexed_folders()[0].path, "/home/user/scans");
+        assert!(reloaded.indexed_folders()[0].paused);
+        assert_eq!(
+            reloaded.indexed_folders()[0].status,
+            FolderStatus::Indexed,
+            "last-known indexer status persists"
+        );
+        assert_eq!(reloaded.indexed_folders()[1].path, "/home/user/notes");
+        assert!(!reloaded.indexed_folders()[1].paused);
+
+        // Removal is exact-match and idempotent.
+        assert!(reloaded.remove_indexed_folder("/home/user/scans"));
+        assert!(!reloaded.remove_indexed_folder("/home/user/scans"));
+        assert_eq!(reloaded.indexed_folders().len(), 1);
         std::fs::remove_file(&path).ok();
     }
 }

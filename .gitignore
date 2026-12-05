@@ -6,4 +6,8 @@
 # marketplace/catalog-draft/ is the committed artifact of record)
 /marketplace-review/
 
+# Machine-local automation store output (the dev-run data dir
+# resolves here; regenerable, never source)
+/automations/
+
 __pycache__/

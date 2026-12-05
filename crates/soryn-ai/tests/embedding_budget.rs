@@ -195,8 +195,10 @@ fn both_embedding_backends_honor_the_scheduling_contract() {
 #[test]
 fn assembled_backend_yields_under_foreground_load_and_resumes() {
     let budget = EmbeddingBudget::new(EmbeddingBudgetConfig::default());
-    let mut dirs = ModelDirs::default();
-    dirs.embedding = Some(std::path::PathBuf::from("/definitely/not/a/model/dir"));
+    let dirs = ModelDirs {
+        embedding: Some(std::path::PathBuf::from("/definitely/not/a/model/dir")),
+        ..Default::default()
+    };
     let backend = assemble_embedding_backend(&dirs, &budget);
 
     let guard = budget.foreground_guard();
