@@ -5490,6 +5490,105 @@ mod tests {
         assert!(state.first_run.is_none());
     }
 
+    /// D7.4 acceptance (visual QA): render the real shell view for
+    /// every first-run step offscreen — the tiny-skia backend raster
+    /// into an in-memory pixmap, no window, no GPU, no X server — and
+    /// write one PNG per step when `SORYN_FIRST_RUN_CAPTURE` points
+    /// at a directory. Without the env var the render path still runs
+    /// (one in-memory frame) so CI keeps exercising it; only the
+    /// write is capture-run-only.
+    #[test]
+    fn first_run_renders_each_step_offscreen() {
+        use crate::view::first_run::FIRST_RUN_STEPS;
+
+        let capture_dir = std::env::var("SORYN_FIRST_RUN_CAPTURE").ok();
+
+        for (index, step_def) in FIRST_RUN_STEPS.iter().enumerate() {
+            let mut state = shell();
+            step(&mut state, first_run_snapshot(false));
+            for _ in 0..step_def.index() {
+                step(&mut state, Message::FirstRunNext);
+            }
+
+            let png = first_run_capture_frame(&state);
+            if let Some(dir) = &capture_dir {
+                std::fs::create_dir_all(dir).expect("create capture dir");
+                let path = format!("{dir}/tc-{}-step{}.png", index + 1, index + 1);
+                std::fs::write(&path, &png).expect("write capture PNG");
+            }
+        }
+    }
+
+    /// One offscreen frame of the shell with the first-run overlay
+    /// open: iced's tiny-skia backend drives the same `view` the
+    /// window runs, so the evidence pixels are the real surface.
+    fn first_run_capture_frame(state: &ShellState) -> Vec<u8> {
+        use iced_runtime::user_interface::{Cache, UserInterface};
+
+        // The tiny-skia font system ships iced's icon font only; load
+        // a system sans so the tour's copy renders as text, not tofu.
+        let font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+        if let Ok(bytes) = std::fs::read(font_path) {
+            iced_tiny_skia::graphics::text::font_system()
+                .write()
+                .expect("font system lock")
+                .load_font(std::borrow::Cow::Owned(bytes));
+        }
+
+        let (width, height) = (1440u32, 900u32);
+        let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            iced::Font::default(),
+            iced::Pixels(13.0),
+        ));
+        let mut ui = UserInterface::build(
+            crate::shell::view(state),
+            iced::Size::new(width as f32, height as f32),
+            Cache::default(),
+            &mut renderer,
+        );
+        ui.draw(
+            &mut renderer,
+            &iced::Theme::Dark,
+            &iced_tiny_skia::core::renderer::Style::default(),
+            iced::mouse::Cursor::Unavailable,
+        );
+
+        let mut pixmap = tiny_skia::Pixmap::new(width, height).expect("pixmap");
+        let mut clip_mask = tiny_skia::Mask::new(width, height).expect("clip mask");
+        let viewport = iced_tiny_skia::graphics::Viewport::with_physical_size(
+            iced::Size::new(width, height),
+            1.0,
+        );
+        // The fallback enum's tiny-skia arm is the only renderer we
+        // built — the draw that rasterizes lives on the inner type.
+        // Full-frame damage: the rasterizer only redraws these rects.
+        let damage = &[iced::Rectangle::with_size(iced::Size::new(
+            width as f32,
+            height as f32,
+        ))];
+        let overlay: &[&str] = &[];
+        let mut pixels = pixmap.as_mut();
+        match &mut renderer {
+            iced::Renderer::Secondary(r) => r.draw(
+                &mut pixels,
+                &mut clip_mask,
+                &viewport,
+                damage,
+                iced::Color::BLACK,
+                overlay,
+            ),
+            iced::Renderer::Primary(_) => unreachable!("capture builds the tiny-skia backend only"),
+        }
+
+        // The background is opaque, so premultiplied == straight alpha.
+        let frame = crate::capture::CapturedFrame {
+            width,
+            height,
+            rgba: pixmap.data().to_vec(),
+        };
+        crate::capture::encode_png(&frame).expect("encode capture PNG")
+    }
+
     /// D6.4: the analytics row is the shell's own in-memory state —
     /// its clear press drops every recorded usage event synchronously
     /// (no backend round-trip) and records the outcome.
