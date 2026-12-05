@@ -648,6 +648,16 @@ impl CoreBackend {
                         status: row.status,
                     })
                     .collect(),
+                // 0.4 D6.2: the user's authored capability policies, in
+                // stored order — the order the gate evaluates in.
+                policies: live
+                    .capability_policies()
+                    .iter()
+                    .map(|entry| crate::view::settings::PolicyRowSnapshot {
+                        capability: entry.capability.clone(),
+                        effect: entry.effect.as_str().to_string(),
+                    })
+                    .collect(),
             })
         })
     }
@@ -700,6 +710,104 @@ impl CoreBackend {
                 .map_err(|e| BackendError::Unavailable {
                     reason: format!("quick-action pins could not be saved: {e}"),
                 })
+        })
+    }
+
+    /// 0.4 D6.2: the registry's user policy, rebuilt from the settings
+    /// store's authored entries. Called at assembly (boot) and after
+    /// every policy edit, so the gate and the editor agree without a
+    /// restart. A blank/cap-invalid entry cannot be stored (the CRUD
+    /// validates), so the rebuild itself cannot fail.
+    async fn sync_user_policy(
+        settings: &soryn_core::SettingsStore,
+        registry: &soryn_core::CapabilityRegistry,
+    ) {
+        let live = settings.get().await;
+        let policy = soryn_core::UserPolicy::new(live.capability_policies().to_vec());
+        soryn_core::install_user_policy(registry, Some(policy));
+    }
+
+    fn policy_rows(
+        settings: &soryn_core::Settings,
+    ) -> Vec<crate::view::settings::PolicyRowSnapshot> {
+        settings
+            .capability_policies()
+            .iter()
+            .map(|entry| crate::view::settings::PolicyRowSnapshot {
+                capability: entry.capability.clone(),
+                effect: entry.effect.as_str().to_string(),
+            })
+            .collect()
+    }
+
+    /// 0.4 D6.2: set (upsert) one capability's effect. Validation is
+    /// input-derived, so it is checked on a scratch snapshot before the
+    /// store's update closure (the save_search discipline); a clean
+    /// write re-installs the registry's user policy and answers the
+    /// full list — a clean operation IS the refresh.
+    pub fn set_capability_policy(
+        &self,
+        capability: String,
+        effect: soryn_core::PolicyEffect,
+    ) -> BackendFuture<Vec<crate::view::settings::PolicyRowSnapshot>> {
+        let settings = Arc::clone(&self.settings);
+        let registry = Arc::clone(&self.registry);
+        Box::pin(async move {
+            let mut scratch = settings.get().await;
+            scratch
+                .set_capability_policy(&capability, effect)
+                .map_err(|e| BackendError::CapabilityFailed {
+                    capability: "settings.capability_policies".to_string(),
+                    message: e.to_string(),
+                })?;
+            settings
+                .update(|live| {
+                    live.set_capability_policy(&capability, effect)
+                        .expect("validated above: input-derived check");
+                })
+                .await
+                .map_err(|e| BackendError::Unavailable {
+                    reason: format!("capability policy could not be saved: {e}"),
+                })?;
+            // The gate re-reads the registry policy on every invocation;
+            // re-install so a save and the gate agree immediately.
+            Self::sync_user_policy(&settings, &registry).await;
+            let live = settings.get().await;
+            Ok(Self::policy_rows(&live))
+        })
+    }
+
+    /// 0.4 D6.2: remove a capability policy by name. Idempotent —
+    /// removing an unlisted name answers the unchanged list.
+    pub fn remove_capability_policy(
+        &self,
+        capability: String,
+    ) -> BackendFuture<Vec<crate::view::settings::PolicyRowSnapshot>> {
+        let settings = Arc::clone(&self.settings);
+        let registry = Arc::clone(&self.registry);
+        Box::pin(async move {
+            settings
+                .update(|live| {
+                    live.remove_capability_policy(&capability);
+                })
+                .await
+                .map_err(|e| BackendError::Unavailable {
+                    reason: format!("capability policy could not be saved: {e}"),
+                })?;
+            Self::sync_user_policy(&settings, &registry).await;
+            let live = settings.get().await;
+            Ok(Self::policy_rows(&live))
+        })
+    }
+
+    /// 0.4 D6.2: approve an `ask` policy for this session — the
+    /// approval surface's action after the user accepts the prompt.
+    /// The approval is session state on the registry, never persisted.
+    pub fn approve_capability_ask(&self, capability: String) -> BackendFuture<()> {
+        let registry = Arc::clone(&self.registry);
+        Box::pin(async move {
+            registry.approve_capability_ask(&capability);
+            Ok(())
         })
     }
 
@@ -1227,6 +1335,7 @@ impl CoreBackend {
                 .expect("permission store mutex poisoned");
             let entitlements = registry.current_entitlements();
             let policy = registry.current_policy();
+            let user_policy = registry.current_user_policy();
 
             let steps = plan
                 .steps
@@ -1256,6 +1365,7 @@ impl CoreBackend {
                             &permissions,
                             &entitlements,
                             policy.as_ref(),
+                            user_policy.as_ref(),
                         ),
                     }
                 })
@@ -1301,6 +1411,16 @@ impl CoreBackend {
                 policy_id,
                 rule,
             },
+            CoreError::CapabilityPolicyDenied {
+                capability,
+                pattern,
+            } => BackendError::CapabilityPolicyDenied {
+                capability,
+                pattern,
+            },
+            CoreError::CapabilityPolicyAsk { capability } => {
+                BackendError::CapabilityPolicyAsk { capability }
+            }
             CoreError::CapabilityFailed {
                 capability,
                 message,
@@ -1358,12 +1478,29 @@ fn permission_state_for(
     permissions: &soryn_core::PermissionStore,
     entitlements: &soryn_core::Entitlements,
     policy: Option<&soryn_core::EnforcedPolicy>,
+    user_policy: Option<&soryn_core::UserPolicy>,
 ) -> PermissionState {
     if let Some(enforced) = policy {
         if enforced.denies(&metadata.name, principal).is_some() {
             return PermissionState::DeniedByPolicy {
                 policy_id: enforced.policy_id.clone(),
             };
+        }
+    }
+    if let Some(user) = user_policy {
+        if let Some(matched) = user.decides(&metadata.name) {
+            match matched.effect {
+                soryn_core::PolicyEffect::Deny => {
+                    // The row shows the matched rule — exact name or the
+                    // glob that caught it — so the editor is findable.
+                    return PermissionState::DeniedByUserPolicy {
+                        pattern: matched.capability.clone(),
+                    };
+                }
+                soryn_core::PolicyEffect::Ask => return PermissionState::AsksApproval,
+                // Allow grants nothing: the ordinary gates stay in charge.
+                soryn_core::PolicyEffect::Allow => {}
+            }
         }
     }
     if let Some(scope) = metadata
@@ -1805,6 +1942,7 @@ impl ShellBackend for CoreBackend {
                 .expect("permission store mutex poisoned");
             let entitlements = registry.current_entitlements();
             let policy = registry.current_policy();
+            let user_policy = registry.current_user_policy();
             Ok(catalog
                 .iter()
                 .map(|metadata| PaletteCapabilityState {
@@ -1816,6 +1954,7 @@ impl ShellBackend for CoreBackend {
                         &permissions,
                         &entitlements,
                         policy.as_ref(),
+                        user_policy.as_ref(),
                     ),
                     // D4.5: the row's parameter prompt, straight off the
                     // catalog card's schema — the palette never invents
@@ -1907,6 +2046,25 @@ impl ShellBackend for CoreBackend {
         paused: bool,
     ) -> BackendFuture<Vec<crate::view::settings::FolderSnapshot>> {
         Self::set_folder_paused(self, path, paused)
+    }
+
+    fn set_capability_policy(
+        &self,
+        capability: String,
+        effect: soryn_core::PolicyEffect,
+    ) -> BackendFuture<Vec<crate::view::settings::PolicyRowSnapshot>> {
+        Self::set_capability_policy(self, capability, effect)
+    }
+
+    fn remove_capability_policy(
+        &self,
+        capability: String,
+    ) -> BackendFuture<Vec<crate::view::settings::PolicyRowSnapshot>> {
+        Self::remove_capability_policy(self, capability)
+    }
+
+    fn approve_capability_ask(&self, capability: String) -> BackendFuture<()> {
+        Self::approve_capability_ask(self, capability)
     }
 
     fn automations_list(&self) -> BackendFuture<Vec<Automation>> {
@@ -2431,6 +2589,19 @@ pub fn assemble_shell_with_lab(
     };
     soryn_core::install_policy(&registry, enforced_policy);
 
+    // 0.4 D6.2: the user's own capability policies — the settings
+    // editor's entries — install beside the admin policy at boot, so
+    // the first invocation already honors what the user authored on
+    // this machine. Blocking store read, off the async path, same as
+    // the admin policy evaluation above.
+    {
+        let settings_store =
+            soryn_core::SettingsStore::open().expect("settings store opens for the shell assembly");
+        let live = pollster::block_on(settings_store.get());
+        let user_policy = soryn_core::UserPolicy::new(live.capability_policies().to_vec());
+        soryn_core::install_user_policy(&registry, Some(user_policy));
+    }
+
     // Chat (D5.2): the real Candle generation backend when the `chat`
     // feature is compiled and a chat model directory is configured
     // (`models.chat` in soryn.toml, or its env override — see the D5.4
@@ -2892,6 +3063,134 @@ mod tests {
             }
             other => panic!("expected PolicyDenied, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn user_policy_deny_agrees_between_palette_and_chat() {
+        // 0.4 D6.2 AC: the user's own deny policy blocks invocation
+        // with the typed denial surfaced in the palette
+        // (denied-by-your-policy state, rule quoted) and in the chat
+        // pane (typed CapabilityPolicyDenied) — the same registry gate
+        // order as every other transport.
+        let registry = stage1_registry(corpus_service());
+        soryn_core::install_entitlements(&registry, free_entitlements());
+        soryn_core::install_user_policy(
+            &registry,
+            Some(soryn_core::UserPolicy::new(vec![
+                soryn_core::CapabilityPolicyEntry {
+                    capability: CHAT_CAPABILITY.to_string(),
+                    effect: soryn_core::PolicyEffect::Deny,
+                },
+            ])),
+        );
+        let backend = CoreBackend::new(
+            Arc::clone(&registry),
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+        );
+        backend.grant_shell_scope();
+
+        // Palette: chat renders denied-by-your-policy with the matched
+        // rule; search, untouched by the policy, stays untouched.
+        let states = pollster::block_on(backend.palette_state()).unwrap();
+        let chat = states
+            .iter()
+            .find(|s| s.id == CHAT_CAPABILITY)
+            .expect("chat.respond in the palette snapshot");
+        assert_eq!(
+            chat.state,
+            PermissionState::DeniedByUserPolicy {
+                pattern: CHAT_CAPABILITY.to_string()
+            }
+        );
+        let search = states
+            .iter()
+            .find(|s| s.id == SEARCH_CAPABILITY)
+            .expect("search.query in the palette snapshot");
+        assert_ne!(
+            search.state,
+            PermissionState::DeniedByUserPolicy {
+                pattern: CHAT_CAPABILITY.to_string()
+            }
+        );
+
+        // Chat pane: the same policy denies typed, rule quoted.
+        let error = pollster::block_on(backend.chat("hello".to_string())).unwrap_err();
+        match error {
+            BackendError::CapabilityPolicyDenied {
+                capability,
+                pattern,
+            } => {
+                assert_eq!(capability, CHAT_CAPABILITY);
+                assert_eq!(pattern, CHAT_CAPABILITY);
+            }
+            other => panic!("expected CapabilityPolicyDenied, got {other:?}"),
+        }
+
+        // The plain invoke transport (the palette's action path) is the
+        // same gate — nothing second-guesses the policy.
+        let error = pollster::block_on(backend.invoke_capability(
+            CHAT_CAPABILITY.to_string(),
+            serde_json::json!({ "messages": [] }),
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(error, BackendError::CapabilityPolicyDenied { .. }),
+            "the palette invoke path denies typed too: {error:?}"
+        );
+    }
+
+    #[test]
+    fn user_policy_ask_gates_until_session_approval() {
+        // 0.4 D6.2 AC, the ask half: `ask` blocks typed, the session
+        // approval (never persisted) lets the invocation through, and
+        // the palette label flips to allowed-after-approval semantics.
+        let registry = stage1_registry(corpus_service());
+        soryn_core::install_entitlements(&registry, free_entitlements());
+        soryn_core::install_user_policy(
+            &registry,
+            Some(soryn_core::UserPolicy::new(vec![
+                soryn_core::CapabilityPolicyEntry {
+                    capability: SEARCH_CAPABILITY.to_string(),
+                    effect: soryn_core::PolicyEffect::Ask,
+                },
+            ])),
+        );
+        let backend = CoreBackend::new(
+            Arc::clone(&registry),
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+        );
+        backend.grant_shell_scope();
+
+        // Palette: chat asks.
+        let states = pollster::block_on(backend.palette_state()).unwrap();
+        let search = states
+            .iter()
+            .find(|s| s.id == SEARCH_CAPABILITY)
+            .expect("search.query in the palette snapshot");
+        assert_eq!(search.state, PermissionState::AsksApproval);
+
+        // Invocation refuses until the session approval exists.
+        let error = pollster::block_on(backend.search(SearchRequest {
+            query: "globex".to_string(),
+            ..Default::default()
+        }))
+        .unwrap_err();
+        assert!(
+            matches!(error, BackendError::CapabilityPolicyAsk { .. }),
+            "expected the typed ask denial: {error:?}"
+        );
+
+        // The approval surface's accept: session-scoped, un-persisted.
+        pollster::block_on(backend.approve_capability_ask(SEARCH_CAPABILITY.to_string()))
+            .expect("session approval succeeds");
+        let response = pollster::block_on(backend.search(SearchRequest {
+            query: "globex".to_string(),
+            ..Default::default()
+        }))
+        .expect("approved ask runs");
+        assert_eq!(response.query, "globex");
     }
 
     #[test]

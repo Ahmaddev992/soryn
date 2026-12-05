@@ -35,6 +35,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+use crate::capability_policy::CAPABILITY_POLICIES_CAP;
 use crate::config_path::default_config_path;
 use crate::error::{CoreError, CoreResult};
 
@@ -60,6 +61,7 @@ impl Default for Settings {
             quick_action_pins: Vec::new(),
             search_history: Vec::new(),
             permission_grants: Vec::new(),
+            capability_policies: Vec::new(),
         }
     }
 }
@@ -161,6 +163,15 @@ pub struct Settings {
     /// code without that machine's own prompt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) permission_grants: Vec<crate::permission_prompts::PermissionGrantRecord>,
+    /// Capability policies (0.4 D6.2): the user's per-capability
+    /// allow/deny/ask effects, machine-local in `soryn.toml` like every
+    /// setting here. Enforced at `registry.invoke` — the one gate every
+    /// invocation path shares — and carried by the signed settings
+    /// export like the rest of this section. Capped at
+    /// [`crate::capability_policy::CAPABILITY_POLICIES_CAP`] with a
+    /// typed error on overflow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    capability_policies: Vec<crate::capability_policy::CapabilityPolicyEntry>,
 }
 
 /// One recent search (D5.4): the query as submitted plus the wall-clock
@@ -847,6 +858,72 @@ impl Settings {
             })
     }
 
+    /// The capability policies (0.4 D6.2), in stored order — the order
+    /// the gate evaluates in (first match decides).
+    pub fn capability_policies(&self) -> &[crate::capability_policy::CapabilityPolicyEntry] {
+        &self.capability_policies
+    }
+
+    /// The policy effect that decides `capability`, if any — the same
+    /// first-match-wins lookup `registry.invoke` runs, so the editor's
+    /// display predicts the gate.
+    pub fn capability_policy_effect(
+        &self,
+        capability: &str,
+    ) -> Option<crate::capability_policy::PolicyEffect> {
+        crate::capability_policy::UserPolicy::new(self.capability_policies.clone())
+            .decides(capability)
+            .map(|entry| entry.effect)
+    }
+
+    /// Set (upsert) one capability policy in memory;
+    /// [`SettingsStore::update`] persists it. The name is trimmed and
+    /// validated (exact name or trailing-`*` glob); setting an existing
+    /// name replaces its effect — a change is an edit, not a duplicate.
+    /// The list is capped at
+    /// [`crate::capability_policy::CAPABILITY_POLICIES_CAP`] with a
+    /// typed error on overflow.
+    pub fn set_capability_policy(
+        &mut self,
+        capability: &str,
+        effect: crate::capability_policy::PolicyEffect,
+    ) -> Result<(), SettingsError> {
+        let entry = crate::capability_policy::CapabilityPolicyEntry {
+            capability: capability.trim().to_string(),
+            effect,
+        }
+        .validated()
+        .map_err(|e| SettingsError::InvalidCapabilityPolicy(e.to_string()))?;
+        match self
+            .capability_policies
+            .iter_mut()
+            .find(|existing| existing.capability == entry.capability)
+        {
+            Some(existing) => existing.effect = entry.effect,
+            None => {
+                if self.capability_policies.len() >= CAPABILITY_POLICIES_CAP {
+                    return Err(SettingsError::InvalidCapabilityPolicy(format!(
+                        "capability policy list is full: {CAPABILITY_POLICIES_CAP} entries is the cap"
+                    )));
+                }
+                self.capability_policies.push(entry);
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove a capability policy by name. Returns whether an entry was
+    /// removed — removing an unlisted name is a no-op, not an error
+    /// (removal is idempotent by design, like
+    /// [`Settings::remove_indexed_folder`]).
+    pub fn remove_capability_policy(&mut self, capability: &str) -> bool {
+        let name = capability.trim();
+        let before = self.capability_policies.len();
+        self.capability_policies
+            .retain(|entry| entry.capability != name);
+        self.capability_policies.len() != before
+    }
+
     /// Pure resolution: file values first, `SORYN_TIER` wins when the
     /// env provides it. `env` receives the variable name so tests inject
     /// a lookup instead of touching process state.
@@ -1061,6 +1138,11 @@ pub enum SettingsError {
     /// with no record.
     #[error("invalid permission grant: {0}")]
     InvalidPermissionGrant(String),
+    /// A capability-policy operation was invalid (0.4 D6.2): a blank
+    /// capability name, a full list, or another shape failure the
+    /// user-policy model reports.
+    #[error("invalid capability policy: {0}")]
+    InvalidCapabilityPolicy(String),
 }
 
 #[cfg(test)]
@@ -1870,6 +1952,110 @@ mod tests {
         assert_eq!(
             settings.quick_action_pins().last(),
             Some(&"cap.test7".to_string())
+        );
+    }
+
+    // --- Capability policies (0.4 D6.2) ---
+
+    #[tokio::test]
+    async fn capability_policy_crud_round_trips_through_the_file() {
+        let path = tmp_path("soryn-capability-policies");
+        std::fs::remove_file(&path).ok();
+
+        // CRUD: create (set), read (effect lookup), update (upsert
+        // replaces the effect), delete (remove) — with persistence at
+        // every step, since the store round-trips the whole section.
+        let store = SettingsStore::open_at(&path).expect("fresh store");
+        store
+            .update(|s| {
+                s.set_capability_policy(
+                    "chat.respond",
+                    crate::capability_policy::PolicyEffect::Ask,
+                )
+                .expect("set");
+                s.set_capability_policy("fs.*", crate::capability_policy::PolicyEffect::Deny)
+                    .expect("set");
+            })
+            .await
+            .expect("save");
+
+        // Restart: a fresh store reads the same entries back in order.
+        let reloaded = load_settings_file(&path).expect("re-parse");
+        assert_eq!(
+            reloaded.capability_policy_effect("chat.respond"),
+            Some(crate::capability_policy::PolicyEffect::Ask)
+        );
+        assert_eq!(
+            reloaded.capability_policy_effect("fs.watch"),
+            Some(crate::capability_policy::PolicyEffect::Deny),
+            "the glob covers the family"
+        );
+        assert_eq!(reloaded.capability_policy_effect("search.query"), None);
+
+        // Update: setting an existing name replaces its effect.
+        let mut edited = reloaded;
+        edited
+            .set_capability_policy("chat.respond", crate::capability_policy::PolicyEffect::Deny)
+            .expect("upsert");
+        assert_eq!(edited.capability_policies().len(), 2);
+        assert_eq!(
+            edited.capability_policy_effect("chat.respond"),
+            Some(crate::capability_policy::PolicyEffect::Deny)
+        );
+
+        // Delete: exact-name removal, idempotent on a miss.
+        assert!(edited.remove_capability_policy("chat.respond"));
+        assert!(!edited.remove_capability_policy("chat.respond"));
+        assert_eq!(edited.capability_policy_effect("chat.respond"), None);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn capability_policy_crud_errors_are_typed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = SettingsStore::open_at(&temp.path().join("soryn.toml")).expect("fresh store");
+
+        // Blank name: typed, nothing written. Validation is
+        // input-derived, so it is checked on a scratch snapshot before
+        // the store's update closure — the same discipline
+        // `save_search` uses (the closure is infallible).
+        let mut scratch = store.get().await;
+        let err = scratch
+            .set_capability_policy("   ", crate::capability_policy::PolicyEffect::Allow)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid capability policy"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            store.get().await.capability_policies().is_empty(),
+            "a rejected write leaves the list untouched"
+        );
+
+        // Cap overflow: typed, never a silent drop.
+        store
+            .update(|s| {
+                for index in 0..CAPABILITY_POLICIES_CAP {
+                    s.set_capability_policy(
+                        &format!("cap.test{index}"),
+                        crate::capability_policy::PolicyEffect::Allow,
+                    )
+                    .expect("within cap");
+                }
+            })
+            .await
+            .expect("save");
+        let mut scratch = store.get().await;
+        let err = scratch
+            .set_capability_policy("cap.overflow", crate::capability_policy::PolicyEffect::Deny)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("full"),
+            "the cap denial names the cap: {err}"
+        );
+        assert_eq!(
+            store.get().await.capability_policies().len(),
+            CAPABILITY_POLICIES_CAP
         );
     }
 }

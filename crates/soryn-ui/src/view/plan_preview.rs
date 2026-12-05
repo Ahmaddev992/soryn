@@ -112,6 +112,12 @@ pub fn permission_label(state: &PermissionState) -> Option<String> {
         PermissionState::DeniedByPolicy { policy_id } => {
             Some(format!("denied by policy · {policy_id}"))
         }
+        // 0.4 D6.2: the same wording the palette uses for the same
+        // states — one permission reads the same everywhere.
+        PermissionState::DeniedByUserPolicy { pattern } => {
+            Some(format!("denied by your policy · {pattern}"))
+        }
+        PermissionState::AsksApproval => Some("asks for approval · set in Settings".to_string()),
     }
 }
 

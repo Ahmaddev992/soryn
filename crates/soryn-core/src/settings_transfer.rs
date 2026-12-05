@@ -596,4 +596,99 @@ mod tests {
         assert!(!live.preference("confirm_before_execute", false));
         assert_eq!(live.tier(), crate::settings::Tier::Pro);
     }
+
+    // --- Capability policies ride the signed export (0.4 D6.2) ---
+
+    /// The authored policies live in the `Settings` model, so the signed
+    /// export carries them with the rest of the section — proven here:
+    /// export → verify → the imported settings hold the same entries,
+    /// and an export with none serializes no policies field at all.
+    #[test]
+    fn export_import_round_trips_capability_policies() {
+        let mut settings = populated_settings();
+        settings
+            .set_capability_policy("chat.respond", crate::capability_policy::PolicyEffect::Deny)
+            .expect("set");
+        settings
+            .set_capability_policy("fs.*", crate::capability_policy::PolicyEffect::Ask)
+            .expect("set");
+
+        let bytes = export_settings_bytes(&settings, &test_key(), 1, Vec::new(), Vec::new())
+            .expect("export cannot fail for a valid settings value");
+        let (imported, _, _) =
+            verify_settings_bytes(&bytes).expect("self-signed export must verify");
+        assert_eq!(
+            imported.capability_policy_effect("chat.respond"),
+            Some(crate::capability_policy::PolicyEffect::Deny)
+        );
+        assert_eq!(
+            imported.capability_policy_effect("fs.watch"),
+            Some(crate::capability_policy::PolicyEffect::Ask),
+            "the glob survives the transfer"
+        );
+        // A policy-free export serializes no policies field — the
+        // `default` on the field is the v1 back-compat seam.
+        let bare = export_settings_bytes(
+            &populated_settings(),
+            &test_key(),
+            1,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("export cannot fail for a valid settings value");
+        let raw = String::from_utf8(bare).expect("export is JSON text");
+        assert!(
+            !raw.contains("capability_policies"),
+            "an empty policy list serializes no field: {raw}"
+        );
+    }
+
+    /// A hand-edited policy inside the payload breaks the signature —
+    /// the typed rejection, judged at the bytes level before anything
+    /// is applied.
+    #[test]
+    fn mutated_capability_policy_is_typed_rejection() {
+        let mut settings = populated_settings();
+        settings
+            .set_capability_policy("chat.respond", crate::capability_policy::PolicyEffect::Ask)
+            .expect("set");
+        let bytes = export_settings_bytes(&settings, &test_key(), 1, Vec::new(), Vec::new())
+            .expect("export cannot fail for a valid settings value");
+        // serde_json writes compact — the mutation targets the exact
+        // bytes on the wire: someone flipping ask → deny by hand.
+        let raw = String::from_utf8(bytes).expect("export is JSON text");
+        assert!(
+            raw.contains("\\\"effect\\\":\\\"ask\\\"") || raw.contains("\"effect\":\"ask\""),
+            "test assumes the effect field shape: {raw}"
+        );
+        let mutated = raw.replace("\"ask\"", "\"deny\"");
+        let error = verify_settings_bytes(mutated.as_bytes())
+            .expect_err("a mutated policy must not verify");
+        assert!(
+            error.to_string().contains("failed signature verification"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// The import's apply moves the policies into the live store —
+    /// beside the settings they govern, tier excluded as always.
+    #[tokio::test]
+    async fn apply_import_moves_capability_policies() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = SettingsStore::open_at(&temp.path().join("soryn.toml")).expect("fresh store");
+
+        let mut imported = populated_settings();
+        imported
+            .set_capability_policy("chat.respond", crate::capability_policy::PolicyEffect::Deny)
+            .expect("set");
+        apply_imported_settings(&store, imported)
+            .await
+            .expect("apply");
+
+        let live = store.get().await;
+        assert_eq!(
+            live.capability_policy_effect("chat.respond"),
+            Some(crate::capability_policy::PolicyEffect::Deny)
+        );
+    }
 }

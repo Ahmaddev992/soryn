@@ -271,6 +271,11 @@ pub enum Message {
     /// D6.1: the palette snapshot landed — every capability with its
     /// typed permission state.
     PaletteStateLoaded(Vec<PaletteCapabilityState>),
+    /// 0.4 D6.2: a palette permission-label refresh failed — the
+    /// previously loaded labels stay displayed until the next open,
+    /// and nothing else changes. Inert by design: a missing refresh
+    /// must never be mistaken for fresh state.
+    PaletteStale,
     /// D6.2/D4.4: a derived quick action was pressed (lab-timing
     /// analytics).
     QuickActionPressed(DerivedKind),
@@ -435,6 +440,20 @@ pub enum Message {
     /// D6.3: a grant operation's outcome landed — the fresh grant
     /// rows on success, the typed rejection otherwise.
     PermissionGrantDone(Result<Vec<crate::backend::PermissionGrantRow>, BackendError>),
+    /// 0.4 D6.2: the user typed in the Capabilities section's name
+    /// draft.
+    PolicyDraftChanged(String),
+    /// 0.4 D6.2: an effect press — the draft's or a row's capability
+    /// set (upsert) to this effect.
+    PolicyEffectPressed {
+        capability: String,
+        effect: soryn_core::PolicyEffect,
+    },
+    /// 0.4 D6.2: a policy row's Remove press.
+    PolicyRemovePressed(String),
+    /// 0.4 D6.2: a policy operation's outcome landed — the fresh
+    /// policy list on success, the typed rejection otherwise.
+    PolicyOpDone(Result<Vec<crate::view::settings::PolicyRowSnapshot>, BackendError>),
     /// D3.2: open the automation editor (palette entry / status-bar
     /// press) — blank drafts, or the last session's work in progress.
     AutomationEditorOpened,
@@ -577,7 +596,21 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                 Task::none()
             } else {
                 state.palette.open();
-                text_input::focus::<Message>(PALETTE_INPUT_ID).map(|_| Message::Noop)
+                // 0.4 D6.2: the labels must predict the gate at open
+                // time — a policy authored since boot re-arms it live,
+                // so the permission snapshot re-reads on every open.
+                // A failed refresh keeps the previous labels until the
+                // next open; it never renders a wrong "allowed".
+                let refresh_backend = Arc::clone(&state.backend);
+                let refresh =
+                    Task::perform(refresh_backend.palette_state(), |result| match result {
+                        Ok(entries) => Message::PaletteStateLoaded(entries),
+                        Err(_) => Message::PaletteStale,
+                    });
+                Task::batch([
+                    text_input::focus::<Message>(PALETTE_INPUT_ID).map(|_| Message::Noop),
+                    refresh,
+                ])
             }
         }
         Message::Noop => Task::none(),
@@ -661,6 +694,9 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                 .set_entries(entries.into_iter().map(PaletteEntry::from).collect());
             Task::none()
         }
+        // Inert: the stale labels stay until the next palette open
+        // re-reads the snapshot — a failed refresh clears nothing.
+        Message::PaletteStale => Task::none(),
         Message::QuickActionPressed(kind) => {
             // Inert until the session has usage events — no fake data.
             if state.usage.is_empty() || state.palette.in_flight().is_some() {
@@ -1391,6 +1427,57 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             }
             Err(error) => {
                 state.settings.set_grant_notice(Some(error.to_string()));
+                Task::none()
+            }
+        },
+        // 0.4 D6.2: the Capabilities section's editor — the same draft
+        // and outcome discipline as the Folders section. An effect
+        // press is an upsert through the backend's policy path, so the
+        // gate re-arms without a restart; the fresh list is the
+        // success display, the typed reason the failure's.
+        Message::PolicyDraftChanged(draft) => {
+            state.settings.set_policy_draft(draft);
+            Task::none()
+        }
+        Message::PolicyEffectPressed { capability, effect } => {
+            let capability = capability.trim().to_string();
+            if capability.is_empty() {
+                state.settings.set_policy_notice(Some(
+                    "Enter a capability name (or a trailing-* glob) to set.".to_string(),
+                ));
+                Task::none()
+            } else {
+                let backend = Arc::clone(&state.backend);
+                Task::perform(
+                    backend.set_capability_policy(capability, effect),
+                    Message::PolicyOpDone,
+                )
+            }
+        }
+        Message::PolicyRemovePressed(capability) => {
+            let backend = Arc::clone(&state.backend);
+            Task::perform(
+                backend.remove_capability_policy(capability),
+                Message::PolicyOpDone,
+            )
+        }
+        Message::PolicyOpDone(result) => match result {
+            Ok(policies) => {
+                state.settings.set_policy_notice(None);
+                state.settings.set_policy_draft(String::new());
+                state.settings.policies_updated(policies);
+                // 0.4 D6.2: the edit re-armed the gate live — refresh
+                // the palette's permission labels so they predict it
+                // without a reopen. A failed refresh keeps the previous
+                // labels (PaletteStale), never a rendered "allowed".
+                let refresh_backend = Arc::clone(&state.backend);
+                Task::perform(refresh_backend.palette_state(), |result| match result {
+                    Ok(entries) => Message::PaletteStateLoaded(entries),
+                    Err(_) => Message::PaletteStale,
+                })
+            }
+            Err(error) => {
+                state.settings.set_policy_notice(Some(error.to_string()));
                 Task::none()
             }
         },
@@ -2819,6 +2906,15 @@ fn palette_overlay(state: &ShellState) -> Element<'_, Message> {
             PermissionState::DeniedByPolicy { policy_id } => {
                 (Some(format!("denied by policy · {policy_id}")), ERROR)
             }
+            // 0.4 D6.2: the user's own policy, distinct wording so the
+            // row points at the editor, not the signed admin file.
+            PermissionState::DeniedByUserPolicy { pattern } => {
+                (Some(format!("denied by your policy · {pattern}")), ERROR)
+            }
+            PermissionState::AsksApproval => (
+                Some("asks for approval · set in Settings".to_string()),
+                MUTED,
+            ),
         };
         // Two compact lines per entry: id + inline permission label,
         // then the description. Width-bound buttons, custom styling —
@@ -4440,6 +4536,22 @@ fn settings_section_body<'a>(
                 Vec::new()
             }
         }
+        SettingsSection::Capabilities => {
+            // The rows render below; the text lines carry the notice
+            // and the honest zero-policy state — no policy authored
+            // means the ordinary gates alone govern every capability,
+            // exactly as before this editor existed.
+            match (snapshot.policies.is_empty(), state.settings.policy_notice()) {
+                (true, _) => vec![
+                    "No capability policies set — every capability is governed by its scopes, tier, and any signed admin policy."
+                        .to_string(),
+                    "Effects: allow grants nothing new (ordinary gates still apply) · deny blocks everywhere · ask requires a session approval each run."
+                        .to_string(),
+                ],
+                (false, None) => Vec::new(),
+                (false, Some(notice)) => vec![format!("Policy update rejected: {notice}")],
+            }
+        }
     };
 
     let mut body = column![].spacing(6);
@@ -4504,6 +4616,91 @@ fn settings_section_body<'a>(
                         .padding(6),
                     button(text("Remove").style(|_| text::Style { color: Some(INK) }))
                         .on_press(Message::FolderRemovePressed(folder.path.clone()))
+                        .padding(6),
+                ]
+                .spacing(8),
+            );
+        }
+    }
+
+    // 0.4 D6.2: the Capabilities section's editor — the name draft
+    // with one effect button each, then one row per authored policy
+    // with its effect switches and Remove. Every press is an upsert
+    // through the backend's policy path, so the gate re-arms without
+    // a restart; the fresh list is the success display.
+    if section == SettingsSection::Capabilities {
+        body = body.push(
+            row![
+                text_input(
+                    "Capability name or trailing-* glob…",
+                    state.settings.policy_draft()
+                )
+                .on_input(Message::PolicyDraftChanged)
+                .width(Length::Fill),
+                button(text("Allow").style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::PolicyEffectPressed {
+                        capability: state.settings.policy_draft().to_string(),
+                        effect: soryn_core::PolicyEffect::Allow,
+                    })
+                    .padding(6),
+                button(text("Deny").style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::PolicyEffectPressed {
+                        capability: state.settings.policy_draft().to_string(),
+                        effect: soryn_core::PolicyEffect::Deny,
+                    })
+                    .padding(6),
+                button(text("Ask").style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::PolicyEffectPressed {
+                        capability: state.settings.policy_draft().to_string(),
+                        effect: soryn_core::PolicyEffect::Ask,
+                    })
+                    .padding(6),
+            ]
+            .spacing(8),
+        );
+        for policy in &snapshot.policies {
+            let effect_label = |effect: soryn_core::PolicyEffect| {
+                let marker = if policy.effect == effect.as_str() {
+                    "•"
+                } else {
+                    " "
+                };
+                format!("{marker} {effect:?}")
+            };
+            body = body.push(
+                row![
+                    text(format!("{} · {}", policy.capability, policy.effect))
+                        .size(13)
+                        .style(|_| text::Style { color: Some(MUTED) }),
+                    button(
+                        text(effect_label(soryn_core::PolicyEffect::Allow))
+                            .style(|_| text::Style { color: Some(INK) })
+                    )
+                    .on_press(Message::PolicyEffectPressed {
+                        capability: policy.capability.clone(),
+                        effect: soryn_core::PolicyEffect::Allow,
+                    })
+                    .padding(6),
+                    button(
+                        text(effect_label(soryn_core::PolicyEffect::Deny))
+                            .style(|_| text::Style { color: Some(INK) })
+                    )
+                    .on_press(Message::PolicyEffectPressed {
+                        capability: policy.capability.clone(),
+                        effect: soryn_core::PolicyEffect::Deny,
+                    })
+                    .padding(6),
+                    button(
+                        text(effect_label(soryn_core::PolicyEffect::Ask))
+                            .style(|_| text::Style { color: Some(INK) })
+                    )
+                    .on_press(Message::PolicyEffectPressed {
+                        capability: policy.capability.clone(),
+                        effect: soryn_core::PolicyEffect::Ask,
+                    })
+                    .padding(6),
+                    button(text("Remove").style(|_| text::Style { color: Some(INK) }))
+                        .on_press(Message::PolicyRemovePressed(policy.capability.clone()))
                         .padding(6),
                 ]
                 .spacing(8),
@@ -4643,6 +4840,19 @@ fn settings_section_body<'a>(
             // render above — no deep-link action button; the section
             // IS the surface.
         }
+        SettingsSection::Capabilities => {
+            // Same as Folders: the editor above IS the surface. The
+            // export/import of the policies rides the Backup section's
+            // signed transfer (a deep link away, one button below).
+            actions = actions.push(
+                button(
+                    text("Export/import policies via Backup")
+                        .style(|_| text::Style { color: Some(INK) }),
+                )
+                .on_press(Message::SettingsDeepLink(SettingsSection::Backup))
+                .padding(8),
+            );
+        }
         SettingsSection::Backup => {
             actions = actions.push(
                 button(text("Export settings…").style(|_| text::Style { color: Some(INK) }))
@@ -4764,6 +4974,7 @@ mod tests {
                 folders: Vec::new(),
                 audit: Vec::new(),
                 grants: Vec::new(),
+                policies: Vec::new(),
             })),
         );
         let snapshot = state.settings.snapshot().expect("snapshot loaded");
@@ -4794,6 +5005,7 @@ mod tests {
                 folders: Vec::new(),
                 audit: Vec::new(),
                 grants: Vec::new(),
+                policies: Vec::new(),
             })),
         );
         state
@@ -4919,6 +5131,7 @@ mod tests {
                 folders: Vec::new(),
                 audit: rows.clone(),
                 grants: Vec::new(),
+                policies: Vec::new(),
             })),
         );
         let snapshot = state.settings.snapshot().expect("snapshot loaded");
@@ -5387,6 +5600,7 @@ mod tests {
                 folders: Vec::new(),
                 audit: Vec::new(),
                 grants: Vec::new(),
+                policies: Vec::new(),
             })),
         );
         assert_eq!(

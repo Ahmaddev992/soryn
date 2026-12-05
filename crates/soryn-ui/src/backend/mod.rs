@@ -98,6 +98,15 @@ pub enum PermissionState {
     /// A signed admin policy denies this principal this capability —
     /// binding even when scopes and tier would allow.
     DeniedByPolicy { policy_id: String },
+    /// The user's own capability policy denies this capability (0.4
+    /// D6.2): invoking returns the typed `CapabilityPolicyDenied`.
+    /// Distinct from the admin deny so the label can point at the
+    /// editor instead of the signed file.
+    DeniedByUserPolicy { pattern: String },
+    /// The user's own capability policy asks for approval on this
+    /// capability (0.4 D6.2): invoking returns the typed
+    /// `CapabilityPolicyAsk` until the session approval is granted.
+    AsksApproval,
 }
 
 /// The parameter prompt a palette row renders for a capability card
@@ -285,6 +294,14 @@ pub enum BackendError {
         policy_id: String,
         rule: String,
     },
+    #[error(
+        "denied by your capability policy: '{capability}' matches the '{pattern}' rule set to deny"
+    )]
+    CapabilityPolicyDenied { capability: String, pattern: String },
+    #[error(
+        "'{capability}' asks for approval — approve it for this session or set its policy to allow in Settings → Capability policies"
+    )]
+    CapabilityPolicyAsk { capability: String },
     #[error("capability '{capability}' failed: {message}")]
     CapabilityFailed { capability: String, message: String },
     #[error("capability '{name}' is not registered")]
@@ -640,6 +657,29 @@ pub trait ShellBackend: Send + Sync {
         path: String,
         paused: bool,
     ) -> BackendFuture<Vec<crate::view::settings::FolderSnapshot>>;
+
+    /// 0.4 D6.2 — capability policy editor. Set (upsert) one
+    /// capability's effect; the write persists through the settings
+    /// store and re-installs the registry's user policy in the same
+    /// call, so a save and the gate agree without a restart. Answers
+    /// the full policy list — a clean operation IS the refresh.
+    fn set_capability_policy(
+        &self,
+        capability: String,
+        effect: soryn_core::PolicyEffect,
+    ) -> BackendFuture<Vec<crate::view::settings::PolicyRowSnapshot>>;
+
+    /// Remove a capability policy by name. Idempotent — removing an
+    /// unlisted name answers the unchanged list.
+    fn remove_capability_policy(
+        &self,
+        capability: String,
+    ) -> BackendFuture<Vec<crate::view::settings::PolicyRowSnapshot>>;
+
+    /// Approve an `ask` policy for this session — the approval
+    /// surface's action after the user accepts the prompt. Session-
+    /// scoped by design; a restart re-asks.
+    fn approve_capability_ask(&self, capability: String) -> BackendFuture<()>;
 
     /// D3.2 — the automation editor's persistence surface. Every
     /// stored automation, validated, in name order. A store read
