@@ -579,7 +579,17 @@ pub fn register_transcribe_capability(
     )
     .requiring(scope)
     // D6.2: Pro tier — all AI model backends unlock with Pro.
-    .requiring_tier(Tier::Pro);
+    .requiring_tier(Tier::Pro)
+    // D4.5: the typed parameter contract — the planner composes plans
+    // against it and the palette renders its parameters as prompts.
+    .with_input_schema(json!({
+        "properties": {
+            "samples": {"type": "array", "required": true,
+                         "description": "mono PCM samples as JSON numbers"},
+            "sample_rate": {"type": "number", "required": false,
+                             "description": "sample rate in Hz (default 16000)"}
+        }
+    }));
 
     let capability = RegisteredCapability::new(metadata, move |input: Value| {
         let backend = Arc::clone(&backend);
@@ -625,7 +635,15 @@ pub fn register_vision_embed_capability(
     )
     .requiring(scope)
     // D6.2: Pro tier — all AI model backends unlock with Pro.
-    .requiring_tier(Tier::Pro);
+    .requiring_tier(Tier::Pro)
+    // D4.5: the typed parameter contract — the planner composes plans
+    // against it and the palette renders its parameters as prompts.
+    .with_input_schema(json!({
+        "properties": {
+            "image": {"type": "array", "required": true,
+                         "description": "encoded PNG/JPEG image bytes, one JSON number per byte"}
+        }
+    }));
 
     let capability = RegisteredCapability::new(metadata, move |input: Value| {
         let backend = Arc::clone(&backend);
@@ -819,7 +837,15 @@ pub fn register_vision_ocr_capability(
     )
     .requiring(scope)
     // D6.2: Pro tier — all AI model backends unlock with Pro.
-    .requiring_tier(Tier::Pro);
+    .requiring_tier(Tier::Pro)
+    // D4.5: the typed parameter contract — the planner composes plans
+    // against it and the palette renders its parameters as prompts.
+    .with_input_schema(json!({
+        "properties": {
+            "image": {"type": "array", "required": true,
+                         "description": "encoded PNG/JPEG image bytes, one JSON number per byte"}
+        }
+    }));
 
     let capability = RegisteredCapability::new(metadata, move |input: Value| {
         let backend = Arc::clone(&backend);
@@ -895,7 +921,17 @@ pub fn register_vision_ask_capability(
     )
     .requiring(scope)
     // D6.2: Pro tier — all AI model backends unlock with Pro.
-    .requiring_tier(Tier::Pro);
+    .requiring_tier(Tier::Pro)
+    // D4.5: the typed parameter contract — the planner composes plans
+    // against it and the palette renders its parameters as prompts.
+    .with_input_schema(json!({
+        "properties": {
+            "image": {"type": "array", "required": true,
+                         "description": "encoded PNG/JPEG image bytes, one JSON number per byte"},
+            "question": {"type": "string", "required": true,
+                          "description": "the question to answer about the image"}
+        }
+    }));
 
     let capability = RegisteredCapability::new(metadata, move |input: Value| {
         let ocr = Arc::clone(&ocr);

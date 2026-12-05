@@ -76,6 +76,40 @@ pub enum PermissionState {
     DeniedByPolicy { policy_id: String },
 }
 
+/// The parameter prompt a palette row renders for a capability card
+/// (D4.5): every schema property as `name: type` with a `· required`
+/// marker on required ones. Pure, so the tests pin exactly what the
+/// palette shows. Empty for a schemaless card — the palette never
+/// invents a parameter the catalog does not declare.
+pub fn parameter_prompt(metadata: &soryn_core::CapabilityMetadata) -> String {
+    let Some(properties) = metadata
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+    else {
+        return String::new();
+    };
+    let mut prompt = String::new();
+    for (name, spec) in properties {
+        if !prompt.is_empty() {
+            prompt.push_str(", ");
+        }
+        prompt.push_str(name);
+        if let Some(expected) = spec.get("type").and_then(Value::as_str) {
+            prompt.push_str(": ");
+            prompt.push_str(expected);
+        }
+        let required = spec
+            .get("required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if required {
+            prompt.push_str(" · required");
+        }
+    }
+    prompt
+}
+
 /// One palette row: the capability card plus its typed permission
 /// state, as of the snapshot call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +120,11 @@ pub struct PaletteCapabilityState {
     pub description: String,
     /// The typed permission state (D6.1), computed in gate order.
     pub state: PermissionState,
+    /// D4.5: the capability's typed parameter contract, rendered as the
+    /// row's parameter prompt — `image: array (required), question:
+    /// string (required)`. Empty for a schemaless capability: no
+    /// contract, no prompt, no invented parameters.
+    pub parameters: String,
 }
 
 /// One row of a plan preview (D1.2): what the planned step will invoke,

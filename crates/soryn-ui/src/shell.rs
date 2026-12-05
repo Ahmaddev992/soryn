@@ -2294,7 +2294,18 @@ fn palette_overlay(state: &ShellState) -> Element<'_, Message> {
                     header_row,
                     text(entry.description.clone())
                         .size(11)
-                        .style(|_| { text::Style { color: Some(MUTED) } })
+                        .style(|_| { text::Style { color: Some(MUTED) } }),
+                    // D4.5: the capability's typed parameter prompt —
+                    // only when the card declares a schema (an absent
+                    // contract renders nothing, never a guess).
+                    match entry.parameter_line() {
+                        Some(line) => Element::<Message>::from(
+                            text(line)
+                                .size(11)
+                                .style(|_| text::Style { color: Some(MUTED) }),
+                        ),
+                        None => Element::<Message>::from(column![]),
+                    },
                 ]
                 .spacing(2)
                 .width(Length::Fill),

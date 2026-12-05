@@ -17,6 +17,10 @@ pub struct PaletteEntry {
     pub description: String,
     /// Typed permission state as of the last backend snapshot (D6.1).
     pub state: PermissionState,
+    /// D4.5: the capability's typed parameter contract, rendered as a
+    /// parameter prompt line under the description. Empty when the
+    /// card declares no schema — no prompt, no invented parameters.
+    pub parameters: String,
 }
 
 impl From<PaletteCapabilityState> for PaletteEntry {
@@ -25,6 +29,7 @@ impl From<PaletteCapabilityState> for PaletteEntry {
             id: state.id,
             description: state.description,
             state: state.state,
+            parameters: state.parameters,
         }
     }
 }
@@ -266,6 +271,15 @@ fn subsequence_score(needle: &str, haystack: &str) -> Option<u32> {
     Some(score)
 }
 
+impl PaletteEntry {
+    /// The parameter prompt line this entry renders (D4.5): `None` when
+    /// the card declares no schema — an honest absence, never a guessed
+    /// parameter. Pure, so tests pin the exact wording.
+    pub fn parameter_line(&self) -> Option<String> {
+        (!self.parameters.is_empty()).then(|| format!("params: {}", self.parameters))
+    }
+}
+
 /// The "slowest capability" quick-action line (D6.2): the pipeline's
 /// own first row — rows arrive sorted slowest median cadence first.
 pub fn slowest_line(rows: &[KindTimingRow]) -> Option<String> {
@@ -302,6 +316,7 @@ mod tests {
             id: id.to_string(),
             description: description.to_string(),
             state: PermissionState::Allowed,
+            parameters: String::new(),
         }
     }
 
@@ -532,5 +547,55 @@ mod tests {
     fn quick_action_lines_are_none_on_empty_output() {
         assert!(slowest_line(&[]).is_none());
         assert!(recent_line(&[]).is_none());
+    }
+
+    // ---- D4.5: parameter prompts on palette entries ----
+
+    #[test]
+    fn schema_carrying_entry_renders_a_parameter_line() {
+        let entry = PaletteEntry::from(PaletteCapabilityState {
+            id: "vision.ask".to_string(),
+            description: "ask about an image".to_string(),
+            state: PermissionState::Allowed,
+            parameters: "image: array · required, question: string · required".to_string(),
+        });
+        assert_eq!(
+            entry.parameter_line().as_deref(),
+            Some("params: image: array · required, question: string · required")
+        );
+        // The From conversion keeps the contract on the entry, so the
+        // palette renders what the backend read off the card.
+        assert_eq!(
+            entry.parameters,
+            "image: array · required, question: string · required"
+        );
+    }
+
+    #[test]
+    fn schemaless_entry_renders_no_parameter_line() {
+        let entry = PaletteEntry {
+            id: "lab.rank".to_string(),
+            description: "no declared contract".to_string(),
+            state: PermissionState::Allowed,
+            parameters: String::new(),
+        };
+        // An absent contract is an honest absence: no line, no guess.
+        assert_eq!(entry.parameter_line(), None);
+    }
+
+    #[test]
+    fn palette_entry_from_backend_state_keeps_the_parameter_prompt() {
+        let entry = PaletteEntry::from(PaletteCapabilityState {
+            id: "transcribe.audio".to_string(),
+            description: "transcribe a clip".to_string(),
+            state: PermissionState::TierLocked {
+                required_tier: "pro".to_string(),
+            },
+            parameters: "samples: array · required".to_string(),
+        });
+        assert_eq!(
+            entry.parameter_line().as_deref(),
+            Some("params: samples: array · required")
+        );
     }
 }
