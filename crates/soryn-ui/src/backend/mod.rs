@@ -443,6 +443,24 @@ pub trait ShellBackend: Send + Sync {
     /// returned summary names what moved, for the Backup section's
     /// outcome line.
     fn import_settings(&self, bytes: Vec<u8>) -> BackendFuture<String>;
+
+    /// D2.3 — folder scope management. Each operation goes through the
+    /// `folders.manage` capability (the one gate: scope, policy, tier)
+    /// and answers the full folder list with the indexer's reported
+    /// status, so a clean operation IS the refresh.
+    fn add_folder(&self, path: String)
+        -> BackendFuture<Vec<crate::view::settings::FolderSnapshot>>;
+    /// Remove a folder from the scope and its documents from the index.
+    fn remove_folder(
+        &self,
+        path: String,
+    ) -> BackendFuture<Vec<crate::view::settings::FolderSnapshot>>;
+    /// Pause or resume a folder — kept in the scope, skipped by scans.
+    fn set_folder_paused(
+        &self,
+        path: String,
+        paused: bool,
+    ) -> BackendFuture<Vec<crate::view::settings::FolderSnapshot>>;
 }
 
 /// Parse a capability's JSON output into [`SearchResponse`].

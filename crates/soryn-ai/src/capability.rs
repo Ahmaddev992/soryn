@@ -275,6 +275,33 @@ impl SearchService {
             .remove(&doc_id);
     }
 
+    /// Every indexed document id — the enumeration folder-scope
+    /// removal (D2.3) matches against.
+    pub fn doc_ids(&self) -> Vec<String> {
+        self.index
+            .read()
+            .expect("search index mutex poisoned")
+            .entries()
+            .into_iter()
+            .map(|entry| entry.0)
+            .collect()
+    }
+
+    /// Remove every document whose id is `folder` itself or lives
+    /// under it (`folder`/…). Returns the count removed — folder-scope
+    /// removal (D2.3) keeps the index honest when a folder leaves the
+    /// scope.
+    pub fn remove_documents_under(&self, folder: &str) -> usize {
+        let folder = folder.trim_end_matches('/');
+        let under = format!("{folder}/");
+        let doomed: Vec<String> = self
+            .doc_ids()
+            .into_iter()
+            .filter(|id| id == folder || id.starts_with(&under))
+            .collect();
+        doomed.iter().filter(|id| self.remove_document(id)).count()
+    }
+
     /// Remove a document from every side of the index.
     pub fn remove_document(&self, doc_id: &str) -> bool {
         let removed = self
