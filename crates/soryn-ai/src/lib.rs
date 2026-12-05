@@ -95,10 +95,11 @@ pub use capability::{
     register_transcribe_capability, register_transcribe_file_capability,
     register_vision_ask_capability, register_vision_embed_capability,
     register_vision_ocr_capability, timestamp_label, transcription_backend_from_dirs,
-    vision_embedding_backend_from_dirs, DemoChatBackend, DocMeta, SearchService, SharedChatBackend,
-    CHAT_CAPABILITY, CHAT_MODEL_DIR_ENV, EMBEDDING_MODEL_DIR_ENV, EMBED_TEXT_CAPABILITY,
-    SEARCH_CAPABILITY, TOKEN_CHANNEL_CAPACITY, TRANSCRIBE_CAPABILITY, TRANSCRIBE_FILE_CAPABILITY,
-    VISION_ASK_CAPABILITY, VISION_EMBED_CAPABILITY, VISION_OCR_CAPABILITY,
+    vision_embedding_backend_from_dirs, DemoChatBackend, DocMeta, ModelDirUsage, SearchService,
+    SharedChatBackend, CHAT_CAPABILITY, CHAT_MODEL_DIR_ENV, EMBEDDING_MODEL_DIR_ENV,
+    EMBED_TEXT_CAPABILITY, SEARCH_CAPABILITY, TOKEN_CHANNEL_CAPACITY, TRANSCRIBE_CAPABILITY,
+    TRANSCRIBE_FILE_CAPABILITY, VISION_ASK_CAPABILITY, VISION_EMBED_CAPABILITY,
+    VISION_OCR_CAPABILITY,
 };
 pub use config::{default_config_path, load_config_file, ModelDirs, CONFIG_FILE, CONFIG_PATH_ENV};
 pub use embeddings::{StubEmbeddingBackend, VectorIndex};

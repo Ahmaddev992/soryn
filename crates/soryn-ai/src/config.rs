@@ -100,6 +100,53 @@ impl ModelDirs {
         let file_dirs = load_config_file(&default_config_path())?;
         Ok(Self::resolve(&file_dirs, |key| std::env::var_os(key)))
     }
+
+    /// D6.4: delete the model files this configuration points at, and
+    /// return the bytes removed. The privacy dashboard's model-files
+    /// row is the only caller. Deliberately conservative because the
+    /// directories are user-configured: only regular files directly
+    /// inside each directory are removed — never a subdirectory, never
+    /// a symlink, never the directory itself. A directory that does
+    /// not exist is already-clear (skipped); the same directory
+    /// configured twice (planner defaults to chat's) deletes once.
+    /// Re-acquisition re-downloads the models; nothing else on disk
+    /// is touched.
+    pub fn delete_files(&self) -> AiResult<u64> {
+        let mut removed = 0u64;
+        let dirs: [Option<&PathBuf>; 5] = [
+            self.chat.as_ref(),
+            self.embedding.as_ref(),
+            self.transcribe.as_ref(),
+            self.vision.as_ref(),
+            self.planner.as_ref(),
+        ];
+        for dir in dirs.into_iter().flatten() {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                // Already clear — the honest absent state.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(AiError::Io(format!("{}: {error}", dir.display())));
+                }
+            };
+            for entry in entries {
+                let entry =
+                    entry.map_err(|error| AiError::Io(format!("{}: {error}", dir.display())))?;
+                let is_file = entry
+                    .file_type()
+                    .map(|file_type| file_type.is_file())
+                    .map_err(|error| AiError::Io(format!("{}: {error}", dir.display())))?;
+                if !is_file {
+                    continue;
+                }
+                let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                std::fs::remove_file(entry.path())
+                    .map_err(|error| AiError::Io(format!("{}: {error}", entry.path().display())))?;
+                removed += size;
+            }
+        }
+        Ok(removed)
+    }
 }
 
 /// The config path the loader uses: `SORYN_CONFIG` when set, else the

@@ -356,6 +356,28 @@ impl NoteStore {
             .collect()
     }
 
+    /// D6.4: remove every note, unindex its document, and persist the
+    /// now-empty store. Returns the notes removed — the privacy
+    /// dashboard surfaces the count so a clear is never silent. The
+    /// search service is the same instance the notes were indexed
+    /// into, so the index empties in the same call.
+    ///
+    /// The in-memory clear always happens; a persist failure is the
+    /// returned error, because a stale file would resurrect the notes
+    /// at the next boot — the caller must render that as a failed
+    /// clear, never paper over it.
+    pub fn clear_all(&self, service: &SearchService) -> AiResult<usize> {
+        let mut notes = self.notes.write().expect("notes mutex poisoned");
+        let cleared = notes.len();
+        for note in notes.values() {
+            service.remove_document(&note.doc_id());
+        }
+        notes.clear();
+        drop(notes);
+        self.save()?;
+        Ok(cleared)
+    }
+
     /// Retarget every file anchor pointing at `old` to `new`, re-index
     /// the moved notes (their anchor text changed), and persist. The
     /// ingest loop calls this on a rename event, before the batch's

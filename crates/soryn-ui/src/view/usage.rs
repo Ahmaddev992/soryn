@@ -57,6 +57,13 @@ impl UsageLog {
         self.events.len()
     }
 
+    /// D6.4: the privacy dashboard's analytics row — drop every
+    /// recorded event. Session-local state, so the clear is
+    /// synchronous and total; nothing persists to resurrect it.
+    pub fn clear(&mut self) {
+        self.events.clear();
+    }
+
     /// The `lab.usage_timings` request body over the recorded events:
     /// the event list as the pipeline expects it, the clock injected —
     /// the caller passes `now_ms` at request time. Pure.

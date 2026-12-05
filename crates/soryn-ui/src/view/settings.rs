@@ -54,11 +54,15 @@ pub enum SettingsSection {
     /// allow/deny/ask editor, with the export/import riding the
     /// Backup section's signed transfer.
     Capabilities,
+    /// Privacy dashboard (D6.4) — the one panel answering "what does
+    /// SORYN know and where": every persistence surface with its live
+    /// count and a one-click clear that deletes the underlying data.
+    Privacy,
 }
 
 impl SettingsSection {
     /// Every section, in display/index order.
-    pub const ALL: [SettingsSection; 10] = [
+    pub const ALL: [SettingsSection; 11] = [
         SettingsSection::TierUpgrade,
         SettingsSection::Catalog,
         SettingsSection::Presets,
@@ -69,6 +73,7 @@ impl SettingsSection {
         SettingsSection::Backup,
         SettingsSection::AutomationAudit,
         SettingsSection::PermissionGrants,
+        SettingsSection::Privacy,
     ];
 
     /// The section's index label as the view renders it (`1.` … `10.`).
@@ -93,6 +98,7 @@ impl SettingsSection {
             SettingsSection::AutomationAudit => "Automation audit",
             SettingsSection::PermissionGrants => "Permissions",
             SettingsSection::Capabilities => "Capability policies",
+            SettingsSection::Privacy => "Privacy dashboard",
         }
     }
 
@@ -111,6 +117,7 @@ impl SettingsSection {
             SettingsSection::AutomationAudit => "SORYN_CONFIG moves the whole soryn.toml and the machine-local audit log beside it (the trail lives in automations/audit.jsonl)",
             SettingsSection::PermissionGrants => "SORYN_CONFIG moves the whole soryn.toml (the grant list lives in its [settings] section); grants never ride the signed export",
             SettingsSection::Capabilities => "SORYN_CONFIG moves the whole soryn.toml (the policy list lives in its [settings] section); policy export/import rides the Backup section's signed transfer",
+            SettingsSection::Privacy => "SORYN_CONFIG moves the whole soryn.toml (settings, history, folders); the index, notes, and audit log live beside it in the machine-local data directory; model directories come from soryn.toml [models] or the SORYN_*_MODEL_DIR variables",
         }
     }
 
@@ -142,6 +149,9 @@ impl SettingsSection {
             }
             SettingsSection::Capabilities => {
                 "capability policy editor: allow, deny, or ask per capability, carried by the signed backup"
+            }
+            SettingsSection::Privacy => {
+                "one panel over every persistence surface: what is stored, where, and a working clear for each"
             }
         }
     }
@@ -243,6 +253,42 @@ pub struct FolderSnapshot {
     pub status: String,
 }
 
+/// One persistence surface as the privacy dashboard renders it (D6.4).
+/// The count is the backend's live read — the row never invents a
+/// number — and `location` names where the data lives on disk, the
+/// panel's "where" answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyRowSnapshot {
+    /// The surface's stable id (`index`, `notes`, `history`,
+    /// `analytics`, `audit`, `models`) — the clear action's routing key.
+    pub surface: String,
+    /// Human label (`Indexed documents`, `Knowledge notes`, …).
+    pub label: String,
+    /// Where the data lives, as the backend resolved it (a path, or a
+    /// name for in-memory state).
+    pub location: String,
+    /// The live count or size summary the backend read (`12`, `3.2 MB`,
+    /// `none`).
+    pub usage: String,
+}
+
+/// The privacy dashboard's last clear outcome (D6.4): the surface that
+/// was cleared and what the backend reported deleting. Rendered beside
+/// the rows — a clear is never silent, and a failure shows its typed
+/// reason.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PrivacyClearState {
+    /// Nothing attempted yet (or the section was reopened).
+    #[default]
+    Idle,
+    /// The clear succeeded; the message names the surface and the
+    /// deleted amount (`cleared 12 documents`).
+    Cleared(String),
+    /// The clear failed; the typed reason is rendered and nothing was
+    /// deleted.
+    Failed(String),
+}
+
 /// The signed transfer's last outcome (D9.2). Each state maps to a
 /// visible line in the Backup section; nothing here applies bytes —
 /// verification and application live in soryn-core and the bridge.
@@ -293,6 +339,10 @@ pub struct SettingsView {
     /// The Capabilities section's last operation outcome line: a typed
     /// failure reason, or None after a clean op.
     policy_notice: Option<String>,
+    /// The Privacy section's last clear outcome (D6.4). Lives in the
+    /// view, not the snapshot — it is the outcome of a press this
+    /// session, not backend state.
+    privacy_clear: PrivacyClearState,
 }
 
 impl SettingsView {
@@ -449,6 +499,16 @@ impl SettingsView {
             snapshot.policies = policies;
         }
     }
+    /// The Privacy section's last clear outcome (D6.4).
+    pub fn privacy_clear(&self) -> &PrivacyClearState {
+        &self.privacy_clear
+    }
+
+    /// Record a privacy-clear outcome (D6.4): the cleared amount on
+    /// success, the typed reason on failure.
+    pub fn privacy_clear_finished(&mut self, state: PrivacyClearState) {
+        self.privacy_clear = state;
+    }
 }
 
 #[cfg(test)]
@@ -458,7 +518,7 @@ mod tests {
     #[test]
     fn index_lists_every_section_in_order() {
         let sections = SettingsSection::ALL;
-        assert_eq!(sections.len(), 10);
+        assert_eq!(sections.len(), 11);
         assert_eq!(sections[0], SettingsSection::TierUpgrade);
         assert_eq!(sections[4], SettingsSection::Folders);
         // 0.4 D6.2: the capability-policy editor sits between the
@@ -468,6 +528,7 @@ mod tests {
         assert_eq!(sections[7], SettingsSection::Backup);
         assert_eq!(sections[8], SettingsSection::AutomationAudit);
         assert_eq!(sections[9], SettingsSection::PermissionGrants);
+        assert_eq!(sections[10], SettingsSection::Privacy);
         // Index numbers are 1-based and complete.
         for (position, section) in sections.iter().enumerate() {
             assert_eq!(section.index_number(), position + 1);
@@ -618,5 +679,25 @@ mod tests {
             "settings export failed signature verification".to_string(),
         ));
         assert!(matches!(view.transfer(), TransferState::ImportRejected(_)));
+    }
+
+    /// D6.4: the privacy clear outcome round-trips — Idle before any
+    /// press, the deleted amount after a clean clear, the typed reason
+    /// after a failure.
+    #[test]
+    fn privacy_clear_state_round_trips() {
+        let mut view = SettingsView::new();
+        assert_eq!(view.privacy_clear(), &PrivacyClearState::Idle);
+        view.privacy_clear_finished(PrivacyClearState::Cleared(
+            "cleared 12 documents".to_string(),
+        ));
+        assert!(matches!(
+            view.privacy_clear(),
+            PrivacyClearState::Cleared(_)
+        ));
+        view.privacy_clear_finished(PrivacyClearState::Failed(
+            "audit log could not be deleted: permission denied".to_string(),
+        ));
+        assert!(matches!(view.privacy_clear(), PrivacyClearState::Failed(_)));
     }
 }
