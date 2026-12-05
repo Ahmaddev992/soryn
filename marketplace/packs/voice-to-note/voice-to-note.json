@@ -1,0 +1,8 @@
+{
+  "format_version": 1,
+  "name": "voice-to-note",
+  "trigger": {
+    "type": "manual"
+  },
+  "capabilities": ["ai"]
+}

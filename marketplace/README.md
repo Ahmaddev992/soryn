@@ -1,22 +1,31 @@
 # First-party packs
 
 The starter set the marketplace launches with (owner decision,
-2026-12-04: seed before launch). Three packs, one per plugin surface,
+2026-12-04: seed before launch). Nine packs across the three surfaces,
 each small enough to read in one sitting and honest about what it can
 do on the capabilities that actually exist:
 
-| Pack            | Host        | Script        | What it demonstrates                    |
-| --------------- | ----------- | ------------- | --------------------------------------- |
-| `briefing`      | automation  | LuaJIT        | Registry invocation through the automation bridge: `search.query` + `chat.respond` (Pro-gated, degrades on free tier) |
-| `usage-pulse`   | automation  | LuaJIT        | The lab pipeline (`lab.usage_analytics`) with no grants of its own |
-| `invoice-tally` | plugin host | Rhai          | The `app.v1.fs` facade read path under a manifest-declared grant |
+| Pack             | Host        | Script | What it demonstrates                    |
+| ---------------- | ----------- | ------ | --------------------------------------- |
+| `briefing`       | automation  | LuaJIT | Registry invocation through the automation bridge: `search.query` + `chat.respond` (Pro-gated, degrades on free tier) |
+| `usage-pulse`    | automation  | LuaJIT | The lab pipeline (`lab.usage_analytics`) with no grants of its own |
+| `inbox-sift`     | automation  | LuaJIT | The first file-event automation (D3.3): suggests where a new download belongs, from your own index — suggestions only, nothing moves |
+| `ocr-note`       | automation  | LuaJIT | The vision OCR capability as an automation (D3.3): attached image → lines in reading order (Pro-gated, degrades typed) |
+| `voice-to-note`  | automation  | LuaJIT | The transcript→note flow (D3.3): local Whisper transcription, then the local model tidies the transcript (Pro-gated digest) |
+| `usage-watch`    | automation  | LuaJIT | A scheduled automation (D3.3): nightly totals plus rolling z-score anomaly scan over the day's activity |
+| `attention-rank` | automation  | LuaJIT | A two-capability composition (D3.3): `lab.usage_timings` measurements feed the recency-weighted `lab.rank` |
+| `invoice-tally`  | plugin host | Rhai   | The `app.v1.fs` facade read path under a manifest-declared grant |
+| `scene-dusk`     | scene       | preset | Validated preset data through the shared preset loader |
 
-A fourth pack from the seeding proposal — scene-style presets for the
-wgpu renderer — is **deliberately absent**: the renderer has no preset
-surface to extend (`soryn-ui/src/scene` carries the aurora field and
-its motion policy; there is no preset loading anywhere). A pack
-pretending otherwise would be stub filler. It belongs in a later stage,
-after the renderer grows a preset surface to author against.
+The five D3.3 automation bundles each carry a versioned D3.1 manifest
+(`<name>.json`) beside the script, so the pack installs into the
+automation store as a first-class automation — the same manifest +
+script pair a session saves, signed through the same pipeline.
+
+The fourth pack from the seeding proposal — scene-style presets for
+the wgpu renderer — shipped in 0.3 as `scene-dusk`, once the renderer
+grew the preset surface to author against (`soryn-ui/src/scene/preset`,
+backed by the shared `soryn-scene-preset` loader).
 
 ## Pipeline (how these reach the catalog)
 
