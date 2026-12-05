@@ -46,6 +46,20 @@ native-dialog = "0.7"
 # CapabilityStream poll loop) — iced re-exports `futures`, but the
 # explicit dependency keeps the version pinned here.
 futures = "0.3"
+# D4.2: the capture layer encodes/decodes the PNG transport the
+# `vision.extract_text` capability takes (and the QA evidence writes
+# PNGs with the same crate).
+png = "0.18"
+
+# D4.2: the Windows capture backend — GDI region screenshots. The
+# dependency is target-gated: non-Windows builds compile the typed
+# unavailability path and never link any of it.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [features]
 # D1.1: pull the local-LLM planner into the shell build (implies
@@ -54,9 +68,6 @@ futures = "0.3"
 planner = ["soryn-ai/planner"]
 
 [dev-dependencies]
-# D4.1 QA: the golden-render evidence test writes before/after PNGs at
-# equal viewport when SORYN_QA_EVIDENCE_DIR is set.
-png = "0.18"
 # Stage-5 acceptance: the dev publisher key is loaded from its hex
 # fixture to build the trust store.
 hex = "0.4"

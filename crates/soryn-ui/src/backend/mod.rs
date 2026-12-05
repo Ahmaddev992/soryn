@@ -370,6 +370,30 @@ pub trait ShellBackend: Send + Sync {
         image_path: Option<String>,
     ) -> BackendFuture<String>;
 
+    /// D4.2: capture a screen region (the keyboard-first entry is
+    /// `x,y,w,h`; empty means the whole screen) and hand back the
+    /// flow's PNG-encoded image. Platform-gated — the typed
+    /// unavailability is the non-Windows answer, never a fake frame.
+    fn capture_screen(
+        &self,
+        region_entry: String,
+    ) -> BackendFuture<crate::view::ocr::CapturedImage>;
+
+    /// D4.2: OCR one in-memory image over the `vision.extract_text`
+    /// capability — the same registry gate every capability takes.
+    /// Returns the text lines in reading order (or the typed failure).
+    fn ocr_extract(&self, image_png: Arc<Vec<u8>>) -> BackendFuture<Vec<String>>;
+
+    /// D4.2: put an OCR result into the stage-2 index as a searchable
+    /// document ("index result"). Returns the doc id it is searchable
+    /// under.
+    fn index_ocr_result(&self, text: String) -> BackendFuture<String>;
+
+    /// D4.2: persist an OCR result as a markdown note that joins the
+    /// index ("save as note") — the user's explicit save action, the
+    /// only path that writes anything. Returns the note path.
+    fn save_ocr_note(&self, text: String, source: String) -> BackendFuture<String>;
+
     /// D1.4: streaming chat over the D1.3 transport — a stream of
     /// typed events (token chunks, then the terminal `Final` carrying
     /// the same composed `ChatResponse` the one-shot path returns).
@@ -675,6 +699,24 @@ pub fn parse_vision_answer(
         citations,
         image_text_chars,
     })
+}
+
+/// D4.2: the `vision.extract_text` output — text lines in reading
+/// order. A payload without `lines` is a typed parse failure, never an
+/// empty success (an empty extraction reports itself).
+pub fn parse_ocr_lines(value: Value) -> Result<Vec<String>, BackendError> {
+    let lines = value
+        .get("lines")
+        .and_then(Value::as_array)
+        .ok_or_else(|| BackendError::CapabilityFailed {
+            capability: soryn_ai::VISION_OCR_CAPABILITY.to_string(),
+            message: "output missing 'lines'".to_string(),
+        })?;
+    Ok(lines
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect())
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ use crate::view::automation_editor::{
 };
 use crate::view::catalog::{CatalogPanel, InstallState};
 use crate::view::chat::ChatSession;
+use crate::view::ocr::{IndexOutcome, OcrSession, SaveOutcome as OcrSaveOutcome};
 use crate::view::palette::{
     recent_line, slowest_line, CommandPalette, PaletteAction, PaletteEntry, PaletteOutcome,
 };
@@ -122,6 +123,16 @@ pub struct ShellState {
     vision: VisionSession,
     /// D4.1: whether the vision overlay is open.
     vision_open: bool,
+    /// D4.2: the OCR capture flow — capture (or load), recognize, edit,
+    /// index, save. Projection in `ocr_overlay`.
+    ocr: OcrSession,
+    /// D4.2: whether the OCR overlay is open.
+    ocr_open: bool,
+    /// D4.2: the editable text panel's buffer. The text_editor widget
+    /// owns its edit state; this is the projection it reads, synced to
+    /// the view-model's draft on every action (the script pane's
+    /// pattern).
+    ocr_text_content: iced::widget::text_editor::Content,
 }
 
 impl ShellState {
@@ -173,6 +184,9 @@ impl ShellState {
             automation_script_content: iced::widget::text_editor::Content::new(),
             vision: VisionSession::new(),
             vision_open: false,
+            ocr: OcrSession::new(),
+            ocr_open: false,
+            ocr_text_content: iced::widget::text_editor::Content::new(),
         }
     }
 
@@ -444,6 +458,35 @@ pub enum Message {
     /// D4.1: the save's outcome landed (the indexed note path, or the
     /// typed failure).
     VisionSaveDone(Result<String, BackendError>),
+    /// D4.2: toggle the OCR surface (badge press or Ctrl+Shift+O).
+    OcrOverlayToggled,
+    /// D4.2: the region entry changed (`x,y,w,h`; empty = whole
+    /// screen).
+    OcrRegionChanged(String),
+    /// D4.2: capture — the region entry (or the whole screen when
+    /// empty) becomes the flow's image.
+    OcrCapturePressed,
+    /// D4.2: the capture landed (or its typed failure did).
+    OcrCaptureDone(Result<crate::view::ocr::CapturedImage, BackendError>),
+    /// D4.2: the OS image picker returned (`None` is the user
+    /// cancelling — no state change). The fallback path where the
+    /// platform capture backend is absent.
+    OcrImagePicked(Option<PathBuf>),
+    /// D4.2: run OCR on the captured image — the lines (or typed
+    /// failure) land.
+    OcrRunPressed,
+    OcrLinesLanded(Result<Vec<String>, BackendError>),
+    /// D4.2: the text panel's edit action (the text_editor's action
+    /// stream). The buffer performs it, then the view-model's draft
+    /// syncs from the buffer.
+    OcrTextEdited(iced::widget::text_editor::Action),
+    /// D4.2: index the panel's text — a searchable document lands.
+    OcrIndexPressed,
+    OcrIndexDone(Result<String, BackendError>),
+    /// D4.2: save the panel's text as a note — the user's explicit
+    /// persist action, the only path that writes anything.
+    OcrSavePressed,
+    OcrSaveDone(Result<String, BackendError>),
 }
 
 /// The update loop: pure state transitions plus at most one Task spawn.
@@ -486,6 +529,8 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                 state.settings.close();
             } else if state.vision_open {
                 state.vision_open = false;
+            } else if state.ocr_open {
+                state.ocr_open = false;
             }
             Task::none()
         }
@@ -1479,6 +1524,121 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             });
             Task::none()
         }
+        // D4.2: the OCR capture flow. The capture (or image load) is
+        // memory-only; the capability drives recognition; index and
+        // save are the explicit persistence actions on the editable
+        // draft.
+        Message::OcrOverlayToggled => {
+            state.ocr_open = !state.ocr_open;
+            if state.ocr_open && state.ocr.text() != ocr_text_from_buffer(&state.ocr_text_content) {
+                // Reopening shows the session's current draft (the
+                // panel follows the view-model, never the reverse).
+                state.ocr_text_content =
+                    iced::widget::text_editor::Content::with_text(state.ocr.text());
+            }
+            Task::none()
+        }
+        Message::OcrRegionChanged(entry) => {
+            state.ocr.region_changed(entry);
+            Task::none()
+        }
+        Message::OcrCapturePressed => {
+            let entry = state.ocr.region_entry().to_string();
+            // A malformed entry reports typed now — the capture never
+            // runs on a region that could not be parsed.
+            if let Some(Err(reason)) = state.ocr.region() {
+                state.ocr.capture_failed(reason);
+                return Task::none();
+            }
+            let backend = Arc::clone(&state.backend);
+            Task::perform(backend.capture_screen(entry), Message::OcrCaptureDone)
+        }
+        Message::OcrCaptureDone(result) => match result {
+            Ok(image) => {
+                state.ocr.capture_ready(image);
+                state.ocr_text_content = iced::widget::text_editor::Content::new();
+                Task::none()
+            }
+            Err(error) => {
+                state.ocr.capture_failed(error.to_string());
+                Task::none()
+            }
+        },
+        Message::OcrImagePicked(picked) => match picked {
+            Some(path) => match crate::capture::load_image_file(&path) {
+                Ok(frame) => match crate::view::ocr::CapturedImage::from_frame(&frame, None) {
+                    Ok(image) => {
+                        state.ocr.capture_ready(image);
+                        state.ocr_text_content = iced::widget::text_editor::Content::new();
+                        Task::none()
+                    }
+                    Err(reason) => {
+                        state.ocr.capture_failed(reason);
+                        Task::none()
+                    }
+                },
+                Err(error) => {
+                    state.ocr.capture_failed(error.to_string());
+                    Task::none()
+                }
+            },
+            // Cancelled: no state change, nothing judged.
+            None => Task::none(),
+        },
+        Message::OcrRunPressed => match state.ocr.run() {
+            Some(png) => {
+                let backend = Arc::clone(&state.backend);
+                Task::perform(backend.ocr_extract(png), Message::OcrLinesLanded)
+            }
+            // Nothing captured (or already running): no-op, the
+            // surface never fakes a run.
+            None => Task::none(),
+        },
+        Message::OcrLinesLanded(result) => {
+            // The view-model speaks in plain strings; the backend
+            // error's Display is the typed reason the pane shows.
+            state
+                .ocr
+                .lines_landed(result.map_err(|error| error.to_string()));
+            state.ocr_text_content =
+                iced::widget::text_editor::Content::with_text(state.ocr.text());
+            Task::none()
+        }
+        Message::OcrTextEdited(action) => {
+            state.ocr_text_content.perform(action);
+            state
+                .ocr
+                .text_changed(ocr_text_from_buffer(&state.ocr_text_content));
+            Task::none()
+        }
+        Message::OcrIndexPressed => match state.ocr.index() {
+            Some(text) => {
+                let backend = Arc::clone(&state.backend);
+                Task::perform(backend.index_ocr_result(text), Message::OcrIndexDone)
+            }
+            None => Task::none(),
+        },
+        Message::OcrIndexDone(result) => {
+            state.ocr.index_finished(match result {
+                Ok(doc_id) => IndexOutcome::Indexed(doc_id),
+                Err(error) => IndexOutcome::Failed(error.to_string()),
+            });
+            Task::none()
+        }
+        Message::OcrSavePressed => match state.ocr.save() {
+            Some((text, source)) => {
+                let backend = Arc::clone(&state.backend);
+                Task::perform(backend.save_ocr_note(text, source), Message::OcrSaveDone)
+            }
+            None => Task::none(),
+        },
+        Message::OcrSaveDone(result) => {
+            state.ocr.save_finished(match result {
+                Ok(path) => OcrSaveOutcome::Saved(path),
+                Err(error) => OcrSaveOutcome::Failed(error.to_string()),
+            });
+            Task::none()
+        }
         // Stage 9 (D9.2): the export press — the backend produces the
         // signed bytes, then a save dialog picks the destination.
         Message::SettingsExportRequested => {
@@ -1585,6 +1745,14 @@ fn script_from_buffer(content: &iced::widget::text_editor::Content) -> String {
     } else {
         text.trim_end_matches(['\n', '\r']).to_string()
     }
+}
+
+/// The OCR panel's projection out of the text_editor buffer — the same
+/// normalization the script pane applies (an empty document reads as
+/// `"\n"`; typed lines carry a trailing `"\n"`). The draft never
+/// inherits widget conventions.
+fn ocr_text_from_buffer(content: &iced::widget::text_editor::Content) -> String {
+    script_from_buffer(content)
 }
 
 fn submit_search(state: &mut ShellState) -> Task<Message> {
@@ -1709,6 +1877,9 @@ fn map_key_to_message(key: keyboard::Key, modifiers: keyboard::Modifiers) -> Opt
                 // D4.1: the vision surface is keyboard-openable —
                 // Ctrl+Shift+V, a combo no text field consumes.
                 "v" | "V" if modifiers.shift() => Some(Message::VisionOverlayToggled),
+                // D4.2: the OCR surface is keyboard-openable —
+                // Ctrl+Shift+O, a combo no text field consumes.
+                "o" | "O" if modifiers.shift() => Some(Message::OcrOverlayToggled),
                 _ => None,
             };
         }
@@ -1765,6 +1936,11 @@ pub fn view(state: &ShellState) -> Element<'_, Message> {
         // D4.1: the ask-about-image overlay — Escape closes, drops and
         // picks load the image, Save is the only persistence path.
         let overlay: Element<Message> = vision_overlay(state);
+        stack![base, overlay].into()
+    } else if state.ocr_open {
+        // D4.2: the OCR capture overlay — Escape closes, the region
+        // entry (or a picked image) captures, index/save persist.
+        let overlay: Element<Message> = ocr_overlay(state);
         stack![base, overlay].into()
     } else {
         base
@@ -1828,6 +2004,17 @@ fn status_bar(state: &ShellState) -> Element<'_, Message> {
                 .style(|_| text::Style { color: Some(MUTED) }),
         )
         .on_press(Message::VisionOverlayToggled)
+        .padding(6),
+    );
+    // D4.2: the OCR badge — a press opens the capture flow (region
+    // entry or a picked image; read; edit; index or save).
+    bar = bar.push(
+        button(
+            text("OCR")
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        )
+        .on_press(Message::OcrOverlayToggled)
         .padding(6),
     );
     // D7.4: the Plugins badge — a press opens the catalog panel and,
@@ -2806,6 +2993,200 @@ fn vision_overlay(state: &ShellState) -> Element<'_, Message> {
                     .size(13)
                     .style(|_| text::Style { color: Some(ERROR) }),
             );
+        }
+        None => {}
+    }
+
+    body = body.push(
+        text("Escape to close")
+            .size(11)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    container(container(body).padding(16).style(|_| container::Style {
+        background: Some(Background::Color(SURFACE_RAISED)),
+        border: Border {
+            radius: 10.0.into(),
+            width: 1.0,
+            color: ACCENT,
+        },
+        ..container::Style::default()
+    }))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// The OCR capture overlay (D4.2): region entry (or a picked image) →
+/// `vision.extract_text` → editable text panel → index/save. Every
+/// step is keyboard-reachable: the region field takes Enter as
+/// capture, the panel is a real text editor, and the actions are the
+/// two buttons in order.
+fn ocr_overlay(state: &ShellState) -> Element<'_, Message> {
+    let session = &state.ocr;
+    let mut body = column![].spacing(10).max_width(640);
+
+    body = body.push(
+        text("Read text from the screen")
+            .size(24)
+            .style(|_| text::Style {
+                color: Some(ACCENT),
+            }),
+    );
+    body = body.push(
+        text(
+            "The captured pixels stay on this machine — never written to disk, never sent \
+             anywhere. Indexing or saving below is the only persistence path.",
+        )
+        .size(12)
+        .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    // The captured image, or the two ways to bring one: the region
+    // entry (keyboard-first) and the image picker (the fallback path
+    // where the platform capture backend is absent).
+    match session.captured() {
+        Some(image) => {
+            body = body.push(
+                text(format!("Image: {}", image.label))
+                    .size(13)
+                    .style(|_| text::Style { color: Some(INK) }),
+            );
+        }
+        None => {
+            body = body.push(
+                text("Enter a screen region as x,y,w,h (empty = whole screen):")
+                    .size(13)
+                    .style(|_| text::Style { color: Some(INK) }),
+            );
+            body = body.push(
+                text_input("x,y,w,h — Enter captures", session.region_entry())
+                    .on_input(Message::OcrRegionChanged)
+                    .on_submit(Message::OcrCapturePressed)
+                    .size(14)
+                    .width(Length::Fill),
+            );
+            body = body.push(
+                button(text("Load image…").style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::OcrImagePicked(
+                        // The OS picker runs synchronously here (the
+                        // vision surface's pattern); `None` is the
+                        // user cancelling — no state change.
+                        native_dialog::FileDialog::new()
+                            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "tiff"])
+                            .show_open_single_file()
+                            .unwrap_or(None),
+                    ))
+                    .padding(8),
+            );
+        }
+    }
+    if let Some(error) = session.capture_error() {
+        body = body.push(
+            text(error)
+                .size(12)
+                .style(|_| text::Style { color: Some(ERROR) }),
+        );
+    }
+
+    // The read action (guarded by the session — an ineligible press is
+    // a no-op).
+    let run_label = if session.in_flight() {
+        "Reading…"
+    } else {
+        "Read text"
+    };
+    let run = button(text(run_label).style(|_| text::Style { color: Some(INK) })).padding(8);
+    body = body.push(if session.captured().is_some() && !session.in_flight() {
+        run.on_press(Message::OcrRunPressed)
+    } else {
+        run
+    });
+
+    // The typed recognition failure, or the editable panel with its
+    // two persistence actions.
+    match session.recognition() {
+        Some(Err(failure)) => {
+            body = body.push(
+                text(failure)
+                    .size(13)
+                    .style(|_| text::Style { color: Some(ERROR) }),
+            );
+        }
+        Some(Ok(_)) => {
+            body = body.push(
+                text("Recognized text (editable — fix what the model misread):")
+                    .size(13)
+                    .style(|_| text::Style { color: Some(INK) }),
+            );
+            body = body.push(
+                text_editor(&state.ocr_text_content)
+                    .on_action(Message::OcrTextEdited)
+                    .height(Length::FillPortion(2))
+                    .padding(8)
+                    .style(|_theme, _status| text_editor::Style {
+                        background: Background::Color(Color::from_rgb(0.05, 0.06, 0.09)),
+                        border: Border::default(),
+                        icon: Color::TRANSPARENT,
+                        placeholder: MUTED,
+                        value: INK,
+                        selection: Color::from_rgba(0.45, 0.62, 0.98, 0.35),
+                    }),
+            );
+            // The two actions, each honest about its outcome.
+            match session.index_outcome() {
+                Some(IndexOutcome::Indexed(doc_id)) => {
+                    body = body.push(
+                        text(format!("Indexed: {doc_id} (searchable)"))
+                            .size(12)
+                            .style(|_| text::Style {
+                                color: Some(ACCENT),
+                            }),
+                    );
+                }
+                Some(IndexOutcome::Failed(error)) => {
+                    body = body.push(
+                        text(error)
+                            .size(12)
+                            .style(|_| text::Style { color: Some(ERROR) }),
+                    );
+                }
+                None => {
+                    body = body.push(
+                        button(text("Index result").style(|_| text::Style { color: Some(INK) }))
+                            .on_press(Message::OcrIndexPressed)
+                            .padding(8),
+                    );
+                }
+            }
+            match session.save_outcome() {
+                Some(OcrSaveOutcome::Saved(path)) => {
+                    body = body.push(text(format!("Saved: {path} (searchable)")).size(12).style(
+                        |_| text::Style {
+                            color: Some(ACCENT),
+                        },
+                    ));
+                }
+                Some(OcrSaveOutcome::Failed(error)) => {
+                    body = body.push(
+                        text(error)
+                            .size(12)
+                            .style(|_| text::Style { color: Some(ERROR) }),
+                    );
+                }
+                None => {
+                    body = body.push(
+                        button(text("Save as note").style(|_| text::Style { color: Some(INK) }))
+                            .on_press(Message::OcrSavePressed)
+                            .padding(8),
+                    );
+                }
+            }
         }
         None => {}
     }
@@ -4375,5 +4756,129 @@ mod tests {
         );
         let _ = task;
         assert_eq!(state.search.query(), "search.query");
+    }
+
+    /// D4.2: the OCR surface is keyboard-openable — Ctrl+Shift+O from
+    /// the main shell, no pointer required (the AC 3 keyboard-only
+    /// chain starts here; the rest of the flow's keys are the region
+    /// field's Enter, the text panel, and the action buttons).
+    #[test]
+    fn ctrl_shift_o_opens_the_ocr_surface() {
+        let with_ctrl_shift = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+        let ctrl_only = keyboard::Modifiers::CTRL;
+
+        assert!(
+            matches!(
+                map_key_to_message(keyboard::Key::Character("o".into()), with_ctrl_shift),
+                Some(Message::OcrOverlayToggled)
+            ),
+            "Ctrl+Shift+O opens the OCR surface"
+        );
+        // Shift reports the character uppercase — same binding.
+        assert!(
+            matches!(
+                map_key_to_message(keyboard::Key::Character("O".into()), with_ctrl_shift),
+                Some(Message::OcrOverlayToggled)
+            ),
+            "Ctrl+Shift+O opens the OCR surface (uppercase spelling)"
+        );
+        // Without shift it is a plain Ctrl+O — no binding, so nothing
+        // a text field does is shadowed.
+        assert!(
+            map_key_to_message(keyboard::Key::Character("o".into()), ctrl_only).is_none(),
+            "plain Ctrl+O stays unbound"
+        );
+    }
+
+    /// D4.2 AC 3 (keyboard-only flow, state level): open with the
+    /// binding, type a malformed region, press Enter — the capture
+    /// fails typed and the error is what the overlay renders. The
+    /// pane's own buttons are the remaining presses.
+    #[test]
+    fn the_ocr_flow_is_keyboard_driven_and_fails_typed() {
+        let mut state = shell();
+        // Ctrl+Shift+O (the binding the map produced) opens the
+        // overlay; the drafts start empty.
+        step(&mut state, Message::OcrOverlayToggled);
+        assert!(state.ocr_open, "the overlay is open");
+        assert!(state.ocr.captured().is_none());
+        assert!(state.ocr.text().is_empty());
+
+        // A malformed region entry, then Enter: typed failure, no
+        // capture task spawned.
+        step(&mut state, Message::OcrRegionChanged("10,20".to_string()));
+        step(&mut state, Message::OcrCapturePressed);
+        assert!(
+            state.ocr.capture_error().is_some(),
+            "the malformed region reports typed"
+        );
+        assert!(state.ocr.captured().is_none(), "nothing captured");
+
+        // Read with nothing captured: a no-op, no fake run.
+        step(&mut state, Message::OcrRunPressed);
+        assert!(state.ocr.recognition().is_none());
+
+        // Escape closes; reopening keeps the draft (the region entry).
+        step(&mut state, Message::CloseOverlay);
+        assert!(!state.ocr_open, "Escape closes the overlay");
+        step(&mut state, Message::OcrOverlayToggled);
+        assert!(state.ocr_open, "reopened");
+        assert_eq!(
+            state.ocr.region_entry(),
+            "10,20",
+            "the draft survives close/reopen"
+        );
+        step(&mut state, Message::CloseOverlay);
+        assert!(!state.ocr_open);
+    }
+
+    /// D4.2: the recognized text lands in the editable buffer, edits
+    /// flow back into the draft, and the actions follow the edited
+    /// draft (the state-level half of the panel contract; the backend
+    /// half lives in tests/ocr_flow.rs).
+    #[test]
+    fn recognized_text_lands_editable_and_the_actions_follow() {
+        let mut state = shell();
+        // The backend landed lines (the task's terminal message): the
+        // buffer shows them, joined in reading order.
+        step(
+            &mut state,
+            Message::OcrLinesLanded(Ok(vec![
+                "Invoice 0012".to_string(),
+                "Total due: 1500 USD".to_string(),
+            ])),
+        );
+        assert_eq!(
+            ocr_text_from_buffer(&state.ocr_text_content),
+            "Invoice 0012\nTotal due: 1500 USD",
+            "the buffer carries the recognized text"
+        );
+
+        // The user fixes a misread digit — the edit action performs on
+        // the buffer and the draft follows.
+        step(
+            &mut state,
+            Message::OcrTextEdited(iced::widget::text_editor::Action::Edit(
+                iced::widget::text_editor::Edit::Insert('0'),
+            )),
+        );
+        // (The exact edit shape matters less than the round trip: the
+        // action performed, the projection synced, the draft moved.)
+        assert_eq!(
+            state.ocr.text(),
+            ocr_text_from_buffer(&state.ocr_text_content),
+            "the draft tracks the buffer"
+        );
+
+        // The actions route to the backend with the edited draft —
+        // index produces a task (the backend call), and the outcome
+        // lands back on the session.
+        let task = update(&mut state, Message::OcrIndexPressed);
+        let _ = task; // the backend call — discarded in the state test
+        step(&mut state, Message::OcrIndexDone(Ok("ocr://1".to_string())));
+        assert_eq!(
+            state.ocr.index_outcome(),
+            Some(&IndexOutcome::Indexed("ocr://1".to_string()))
+        );
     }
 }

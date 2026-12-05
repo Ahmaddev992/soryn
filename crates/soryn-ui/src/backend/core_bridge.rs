@@ -18,10 +18,10 @@ use soryn_core::streaming::StreamEvent;
 use soryn_core::{CoreError, Intent, Planner, Principal};
 
 use super::{
-    parameter_prompt, parse_chat_response, parse_search_response, parse_vision_answer,
-    BackendError, BackendFuture, ChatResponse, PaletteCapabilityState, PermissionState,
-    PlanPreviewSnapshot, PlanPreviewStep, PluginCatalogSnapshot, PluginInstallOutcome,
-    SearchRequest, SearchResponse, ShellBackend, TierStateSnapshot,
+    parameter_prompt, parse_chat_response, parse_ocr_lines, parse_search_response,
+    parse_vision_answer, BackendError, BackendFuture, ChatResponse, PaletteCapabilityState,
+    PermissionState, PlanPreviewSnapshot, PlanPreviewStep, PluginCatalogSnapshot,
+    PluginInstallOutcome, SearchRequest, SearchResponse, ShellBackend, TierStateSnapshot,
 };
 
 use crate::scene::model::AuroraScene;
@@ -765,6 +765,13 @@ impl CoreBackend {
             self.principal.clone(),
             soryn_core::Scope::new(soryn_ai::VISION_ASK_CAPABILITY),
         );
+        // D4.2: the OCR surface drives text extraction through the
+        // capability (the one gate) — same grant convention.
+        soryn_core::grant_scope(
+            &self.registry,
+            self.principal.clone(),
+            soryn_core::Scope::new(soryn_ai::VISION_OCR_CAPABILITY),
+        );
     }
 
     /// Submit an intent whose payload carries the plan's capability
@@ -1114,6 +1121,119 @@ impl ShellBackend for CoreBackend {
             })?;
             let display = note_path.display().to_string();
             search.add_document(&display, &format!("{question}\n{answer}"));
+            Ok(display)
+        })
+    }
+
+    fn capture_screen(
+        &self,
+        region_entry: String,
+    ) -> BackendFuture<crate::view::ocr::CapturedImage> {
+        Box::pin(async move {
+            // Empty entry = whole screen: the capture layer resolves
+            // the platform's virtual-screen bounds. Anything else is
+            // the user's explicit `x,y,w,h`.
+            let entry = region_entry.trim().to_string();
+            let region = if entry.is_empty() {
+                crate::capture::virtual_screen_region().map_err(|error| {
+                    BackendError::Unavailable {
+                        reason: format!(
+                            "{error} — or enter a region as `x,y,w,h` and load an image where \
+                             the platform backend is absent"
+                        ),
+                    }
+                })?
+            } else {
+                crate::capture::Region::parse(&entry).map_err(|error| {
+                    BackendError::Unavailable {
+                        reason: error.to_string(),
+                    }
+                })?
+            };
+            let frame = crate::capture::capture_region(&region).map_err(|error| {
+                BackendError::Unavailable {
+                    reason: error.to_string(),
+                }
+            })?;
+            crate::view::ocr::CapturedImage::from_frame(&frame, Some(region))
+                .map_err(|reason| BackendError::Unavailable { reason })
+        })
+    }
+
+    fn ocr_extract(&self, image_png: Arc<Vec<u8>>) -> BackendFuture<Vec<String>> {
+        // The image rides as a byte array in the capability input, the
+        // same shape the other vision capabilities take — and it stays
+        // in-process: `registry.invoke` hands it to the local
+        // capability, no transport involved.
+        let input = json!({
+            "image": image_png.iter().map(|b| *b as u64).collect::<Vec<u64>>(),
+        });
+        let invocation = self.invoke_typed(soryn_ai::VISION_OCR_CAPABILITY, input);
+        Box::pin(async move { parse_ocr_lines(invocation.await?) })
+    }
+
+    fn index_ocr_result(&self, text: String) -> BackendFuture<String> {
+        let search = self.search.clone();
+        Box::pin(async move {
+            let search = search.ok_or_else(|| BackendError::Unavailable {
+                reason: "no search index attached: the result cannot be indexed here".to_string(),
+            })?;
+            if text.trim().is_empty() {
+                return Err(BackendError::CapabilityFailed {
+                    capability: soryn_ai::VISION_OCR_CAPABILITY.to_string(),
+                    message: "no text to index".to_string(),
+                });
+            }
+            // An OCR result is not a file on disk — the doc id says so
+            // honestly (`ocr://`), the text itself is what is indexed.
+            // `add_document` lands it in the same service every search
+            // reads; the debounce window applies to the watch pipeline,
+            // and a direct add is visible on the next query.
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or_default();
+            let doc_id = format!("ocr://{stamp}");
+            search.add_document(&doc_id, &text);
+            Ok(doc_id)
+        })
+    }
+
+    fn save_ocr_note(&self, text: String, source: String) -> BackendFuture<String> {
+        let search = self.search.clone();
+        Box::pin(async move {
+            let search = search.ok_or_else(|| BackendError::Unavailable {
+                reason: "no search index attached: the note cannot be saved here".to_string(),
+            })?;
+            if text.trim().is_empty() {
+                return Err(BackendError::CapabilityFailed {
+                    capability: soryn_ai::VISION_OCR_CAPABILITY.to_string(),
+                    message: "no text to save".to_string(),
+                });
+            }
+            // The note lands under the index's data directory (the
+            // same place the vision notes live) so it survives and
+            // re-indexes with the corpus; a save failure fails typed,
+            // never a silent half-write.
+            let notes_dir = soryn_ai::SearchService::default_data_dir().join("notes");
+            std::fs::create_dir_all(&notes_dir).map_err(|error| {
+                BackendError::CapabilityFailed {
+                    capability: soryn_ai::VISION_OCR_CAPABILITY.to_string(),
+                    message: format!("creating notes directory failed: {error}"),
+                }
+            })?;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or_default();
+            let note_path = notes_dir.join(format!("ocr-{stamp}.md"));
+            let note = crate::view::ocr::ocr_note_markdown(&text, &source);
+            std::fs::write(&note_path, note).map_err(|error| BackendError::CapabilityFailed {
+                capability: soryn_ai::VISION_OCR_CAPABILITY.to_string(),
+                message: format!("writing the note failed: {error}"),
+            })?;
+            let display = note_path.display().to_string();
+            search.add_document(&display, &text);
             Ok(display)
         })
     }
