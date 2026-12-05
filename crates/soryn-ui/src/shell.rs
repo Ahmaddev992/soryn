@@ -319,6 +319,17 @@ pub enum Message {
     SettingsImportFilePicked(Option<PathBuf>),
     /// Stage 9 (D9.2): the import's verify+apply outcome landed.
     SettingsImportDone(Result<String, BackendError>),
+    /// D2.3: the user typed in the Folders section's path draft.
+    FolderDraftChanged(String),
+    /// D2.3: the Folders section's Add press (draft path).
+    FolderAddPressed,
+    /// D2.3: a folder row's Remove press.
+    FolderRemovePressed(String),
+    /// D2.3: a folder row's Pause/Resume press (path, next paused state).
+    FolderPausePressed(String, bool),
+    /// D2.3: a folder operation's outcome landed — the fresh folder
+    /// list on success, the typed rejection otherwise.
+    FolderOpDone(Result<Vec<crate::view::settings::FolderSnapshot>, BackendError>),
 }
 
 /// Which stage-2 lab summary the quick action renders (D6.2).
@@ -984,6 +995,50 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        // D2.3: the Folders section's draft and operations. Every
+        // operation goes through the backend's folders.manage path and
+        // lands as a FolderOpDone — success is the fresh list (the
+        // notice clears, the add draft resets), failure is the typed
+        // reason as the section's notice.
+        Message::FolderDraftChanged(draft) => {
+            state.settings.set_folder_draft(draft);
+            Task::none()
+        }
+        Message::FolderAddPressed => {
+            let path = state.settings.folder_draft().trim().to_string();
+            if path.is_empty() {
+                state
+                    .settings
+                    .set_folder_notice(Some("Enter a folder path to add.".to_string()));
+                Task::none()
+            } else {
+                let backend = Arc::clone(&state.backend);
+                Task::perform(backend.add_folder(path), Message::FolderOpDone)
+            }
+        }
+        Message::FolderRemovePressed(path) => {
+            let backend = Arc::clone(&state.backend);
+            Task::perform(backend.remove_folder(path), Message::FolderOpDone)
+        }
+        Message::FolderPausePressed(path, paused) => {
+            let backend = Arc::clone(&state.backend);
+            Task::perform(
+                backend.set_folder_paused(path, paused),
+                Message::FolderOpDone,
+            )
+        }
+        Message::FolderOpDone(result) => match result {
+            Ok(folders) => {
+                state.settings.set_folder_notice(None);
+                state.settings.set_folder_draft(String::new());
+                state.settings.folders_updated(folders);
+                Task::none()
+            }
+            Err(error) => {
+                state.settings.set_folder_notice(Some(error.to_string()));
+                Task::none()
+            }
+        },
         // Stage 9 (D9.2): the export press — the backend produces the
         // signed bytes, then a save dialog picks the destination.
         Message::SettingsExportRequested => {
@@ -2279,6 +2334,18 @@ fn settings_section_body<'a>(
                 }
             )]
         }
+        SettingsSection::Folders => {
+            // The rows render interactively below (draft input,
+            // per-folder controls); the text lines carry the notice
+            // and the honest empty state.
+            match (snapshot.folders.is_empty(), state.settings.folder_notice()) {
+                (true, _) => vec![
+                    "No folders indexed yet — add one below to give search its scope.".to_string(),
+                ],
+                (false, None) => Vec::new(),
+                (false, Some(notice)) => vec![format!("Folder update rejected: {notice}")],
+            }
+        }
         SettingsSection::LabEndpoint => {
             vec![if snapshot.lab_endpoint_configured {
                 "A lab endpoint is configured — the analytics pipelines register behind it."
@@ -2311,6 +2378,50 @@ fn settings_section_body<'a>(
                 .size(13)
                 .style(|_| text::Style { color: Some(MUTED) }),
         );
+    }
+
+    // D2.3: the Folders section's interactive controls — the path
+    // draft with its Add press, then one row per indexed folder with
+    // the indexer-reported status and its Pause/Remove presses. Every
+    // value rendered comes from the backend snapshot or the draft; a
+    // paused row says so beside its status.
+    if section == SettingsSection::Folders {
+        body = body.push(
+            row![
+                text_input("Directory to index…", state.settings.folder_draft())
+                    .on_input(Message::FolderDraftChanged)
+                    .on_submit(Message::FolderAddPressed)
+                    .width(Length::Fill),
+                button(text("Add folder").style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::FolderAddPressed)
+                    .padding(8),
+            ]
+            .spacing(8),
+        );
+        for folder in &snapshot.folders {
+            let pause_label = if folder.paused { "Resume" } else { "Pause" };
+            let paused_suffix = if folder.paused { " · paused" } else { "" };
+            body = body.push(
+                row![
+                    text(format!(
+                        "{} · {}{}",
+                        folder.path, folder.status, paused_suffix
+                    ))
+                    .size(13)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+                    button(text(pause_label).style(|_| text::Style { color: Some(INK) }))
+                        .on_press(Message::FolderPausePressed(
+                            folder.path.clone(),
+                            !folder.paused,
+                        ))
+                        .padding(6),
+                    button(text("Remove").style(|_| text::Style { color: Some(INK) }))
+                        .on_press(Message::FolderRemovePressed(folder.path.clone()))
+                        .padding(6),
+                ]
+                .spacing(8),
+            );
+        }
     }
 
     // The actions that resolve the section's deep link — the same
@@ -2355,6 +2466,11 @@ fn settings_section_body<'a>(
         SettingsSection::LabEndpoint => {
             // Configuration only — the endpoint is read at assembly;
             // the docs line is the runbook, there is no live swap.
+        }
+        SettingsSection::Folders => {
+            // The interactive controls (draft input, per-folder rows)
+            // render above — no deep-link action button; the section
+            // IS the surface.
         }
         SettingsSection::Backup => {
             actions = actions.push(
@@ -2465,6 +2581,7 @@ mod tests {
                 catalog_url: Some("https://catalog.example.test/catalog.json".to_string()),
                 usage_recording: false,
                 lab_endpoint_configured: false,
+                folders: Vec::new(),
             })),
         );
         let snapshot = state.settings.snapshot().expect("snapshot loaded");
@@ -2472,6 +2589,75 @@ mod tests {
         assert!(snapshot.checkout_configured);
         // The gate synced with the snapshot — recording is off.
         assert!(!state.usage_recording);
+    }
+
+    /// D2.3: a folder operation's outcome updates the settings state —
+    /// success patches the snapshot's folder list, clears the notice
+    /// and the add draft; failure records the typed reason as the
+    /// notice and leaves the draft for the user to fix.
+    #[test]
+    fn folder_op_outcomes_update_the_settings_state() {
+        let mut state = shell();
+        // The boot snapshot is present (it always is once settings
+        // open); the op results patch it.
+        step(
+            &mut state,
+            Message::SettingsSnapshotLoaded(Ok(SettingsSnapshot {
+                theme: None,
+                checkout_configured: false,
+                catalog_url: None,
+                usage_recording: true,
+                lab_endpoint_configured: false,
+                folders: Vec::new(),
+            })),
+        );
+        state
+            .settings
+            .set_folder_draft("/home/user/scans".to_string());
+        state
+            .settings
+            .set_folder_notice(Some("stale failure".to_string()));
+
+        let folders = vec![crate::view::settings::FolderSnapshot {
+            path: "/home/user/scans".to_string(),
+            paused: false,
+            status: "indexed".to_string(),
+        }];
+        step(&mut state, Message::FolderOpDone(Ok(folders.clone())));
+        let snapshot = state.settings.snapshot().expect("snapshot present");
+        assert_eq!(snapshot.folders, folders);
+        assert!(state.settings.folder_notice().is_none());
+        assert_eq!(state.settings.folder_draft(), "");
+
+        // A failure keeps the draft and surfaces the reason.
+        state
+            .settings
+            .set_folder_draft("/home/user/notes".to_string());
+        step(
+            &mut state,
+            Message::FolderOpDone(Err(BackendError::CapabilityFailed {
+                capability: soryn_ai::FOLDERS_CAPABILITY.to_string(),
+                message: "indexed folder '/nope' is not in the indexed-folder list".to_string(),
+            })),
+        );
+        assert_eq!(state.settings.folder_draft(), "/home/user/notes");
+        assert!(state
+            .settings
+            .folder_notice()
+            .expect("failure notice")
+            .contains("not in the indexed-folder list"));
+    }
+
+    /// D2.3: the Folders section is reachable in the settings index —
+    /// selection is a pure view-state move.
+    #[test]
+    fn folders_section_is_selectable() {
+        let mut state = shell();
+        step(
+            &mut state,
+            Message::SettingsSectionSelected(SettingsSection::Folders),
+        );
+        assert_eq!(state.settings.active_section(), SettingsSection::Folders);
     }
 
     /// The analytics-privacy stop: pressing it flips the gate

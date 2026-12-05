@@ -35,6 +35,7 @@ pub mod error;
 /// Runtime device-fallback composite for chat (always compiled; the
 /// kill test and the shell's resilience path exercise it).
 pub mod fallback;
+pub mod folders;
 pub mod hybrid;
 /// On-disk index persistence (D2.1): versioned, atomically written
 /// snapshots of the search index in the machine-local data directory.
@@ -78,6 +79,7 @@ pub use config::{default_config_path, load_config_file, ModelDirs, CONFIG_FILE, 
 pub use embeddings::{StubEmbeddingBackend, VectorIndex};
 pub use error::{AiError, AiResult};
 pub use fallback::FallbackChat;
+pub use folders::{index_folder, register_folders_capability, FolderScan, FOLDERS_CAPABILITY};
 pub use hybrid::{Fusion, HybridOutcome, HybridSearch, ScoredHit, Scorer};
 pub use persist::{
     delete_snapshot, load_snapshot, snapshot_path, write_snapshot_atomic, IndexLoad, IndexSnapshot,

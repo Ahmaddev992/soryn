@@ -59,16 +59,22 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
     );
     // One assembly: the registry (with scene.preset.apply registered) and
     // the live scene state — the scripted loop below pumps the SAME scene
-    // the capability would apply presets to (the D4.2 wiring).
+    // the capability would apply presets to (the D4.2 wiring). The
+    // assembly's settings store is the instance folders.manage (D2.3) is
+    // registered against; the backend shares it via with_settings.
     let assembly = core_bridge::assemble_shell(
         search_service,
+        Arc::new(
+            soryn_core::SettingsStore::open().expect("soryn.toml [settings] section must parse"),
+        ),
         AuroraScene::new(particles, 42, MotionPolicy::Animated),
     );
-    let registry = assembly.registry;
-    let mut backend = CoreBackend::new(
+    let registry = Arc::clone(&assembly.registry);
+    let mut backend = CoreBackend::with_settings(
         Arc::clone(&registry),
         Arc::clone(&assembly.planner),
         soryn_core::Principal::new("soryn.shell"),
+        Arc::clone(&assembly.settings),
     );
     backend.with_scene_state(Arc::clone(&assembly.scene));
     backend.grant_shell_scope();
@@ -267,12 +273,15 @@ mod tests {
         // configured — same catalog either way). Stage-3 (D1): the fs
         // event capabilities behind their unavailable stub (no fs source
         // configured — same catalog either way). Since D5.2 chat is the
-        // real Candle capability (degraded typed here — no model).
-        // Stage-4 (D4.2): scene.preset.apply joins the same catalog.
+        // Since D5.2 chat is the real Candle capability (degraded typed
+        // here — no model). Stage-4 (D4.2): scene.preset.apply joins
+        // the same catalog. D2.3: folders.manage joins it too — the
+        // settings surface's folder-scope capability.
         assert_eq!(
             summary.catalog,
             vec![
                 "chat.respond",
+                soryn_ai::FOLDERS_CAPABILITY,
                 soryn_fsevents::EVENTS_CAPABILITY,
                 soryn_fsevents::WATCH_START_CAPABILITY,
                 soryn_fsevents::WATCH_STOP_CAPABILITY,

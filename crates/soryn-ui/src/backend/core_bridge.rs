@@ -219,6 +219,15 @@ impl CoreBackend {
                 usage_recording: live.usage_recording(),
                 lab_endpoint_configured: std::env::var_os(soryn_lab::capability::LAB_ENDPOINT_ENV)
                     .is_some_and(|v| !v.is_empty()),
+                folders: live
+                    .indexed_folders()
+                    .iter()
+                    .map(|folder| crate::view::settings::FolderSnapshot {
+                        path: folder.path.clone(),
+                        paused: folder.paused,
+                        status: folder.status.key().to_string(),
+                    })
+                    .collect(),
             })
         })
     }
@@ -240,6 +249,76 @@ impl CoreBackend {
                     reason: format!("usage-recording setting could not be saved: {e}"),
                 })
         })
+    }
+
+    /// D2.3: drive `folders.manage` through the registry — the one
+    /// gate — and map the answer to the settings surface's folder
+    /// snapshots. Every operation answers the full list, so a clean op
+    /// IS the refresh; a typed failure carries the capability's reason.
+    fn folders_manage_invoke(
+        registry: Arc<soryn_core::CapabilityRegistry>,
+        principal: Principal,
+        input: Value,
+    ) -> BackendFuture<Vec<crate::view::settings::FolderSnapshot>> {
+        Box::pin(async move {
+            let out = registry
+                .invoke(soryn_ai::FOLDERS_CAPABILITY, &principal, input)
+                .await
+                .map_err(Self::map_core_error)?;
+            let folders = out["folders"]
+                .as_array()
+                .ok_or_else(|| BackendError::CapabilityFailed {
+                    capability: soryn_ai::FOLDERS_CAPABILITY.to_string(),
+                    message: "folders.manage returned no folder list".to_string(),
+                })?
+                .iter()
+                .map(|folder| crate::view::settings::FolderSnapshot {
+                    path: folder["path"].as_str().unwrap_or_default().to_string(),
+                    paused: folder["paused"].as_bool().unwrap_or(false),
+                    status: folder["status"].as_str().unwrap_or("indexing").to_string(),
+                })
+                .collect();
+            Ok(folders)
+        })
+    }
+
+    /// D2.3: add an indexed folder — persists in the settings store and
+    /// indexes synchronously (the returned status is the scan's).
+    pub fn add_folder(
+        &self,
+        path: String,
+    ) -> BackendFuture<Vec<crate::view::settings::FolderSnapshot>> {
+        Self::folders_manage_invoke(
+            Arc::clone(&self.registry),
+            self.principal.clone(),
+            json!({ "operation": "add", "path": path }),
+        )
+    }
+
+    /// D2.3: remove an indexed folder and its documents from the index.
+    pub fn remove_folder(
+        &self,
+        path: String,
+    ) -> BackendFuture<Vec<crate::view::settings::FolderSnapshot>> {
+        Self::folders_manage_invoke(
+            Arc::clone(&self.registry),
+            self.principal.clone(),
+            json!({ "operation": "remove", "path": path }),
+        )
+    }
+
+    /// D2.3: pause or resume an indexed folder (kept, skipped by scans).
+    pub fn set_folder_paused(
+        &self,
+        path: String,
+        paused: bool,
+    ) -> BackendFuture<Vec<crate::view::settings::FolderSnapshot>> {
+        let operation = if paused { "pause" } else { "resume" };
+        Self::folders_manage_invoke(
+            Arc::clone(&self.registry),
+            self.principal.clone(),
+            json!({ "operation": operation, "path": path }),
+        )
     }
 
     /// Stage 9 (D9.2): signed export bytes for the settings backup
@@ -319,6 +398,14 @@ impl CoreBackend {
             &self.registry,
             self.principal.clone(),
             soryn_core::Scope::new(crate::backend::scene_bridge::SCENE_PRESET_APPLY_CAPABILITY),
+        );
+        // D2.3: the settings surface drives folder scope through the
+        // capability (the one gate) — the shell principal needs its
+        // scope beside the other built-ins.
+        soryn_core::grant_scope(
+            &self.registry,
+            self.principal.clone(),
+            soryn_core::Scope::new(soryn_ai::FOLDERS_CAPABILITY),
         );
     }
 
@@ -707,6 +794,28 @@ impl ShellBackend for CoreBackend {
         self.import_settings(bytes)
     }
 
+    fn add_folder(
+        &self,
+        path: String,
+    ) -> BackendFuture<Vec<crate::view::settings::FolderSnapshot>> {
+        Self::add_folder(self, path)
+    }
+
+    fn remove_folder(
+        &self,
+        path: String,
+    ) -> BackendFuture<Vec<crate::view::settings::FolderSnapshot>> {
+        Self::remove_folder(self, path)
+    }
+
+    fn set_folder_paused(
+        &self,
+        path: String,
+        paused: bool,
+    ) -> BackendFuture<Vec<crate::view::settings::FolderSnapshot>> {
+        Self::set_folder_paused(self, path, paused)
+    }
+
     fn tier_state(&self) -> BackendFuture<TierStateSnapshot> {
         // Both reads are cheap shared-state snapshots: the registry's
         // entitlement handle (installed once at assembly, D6.2) and the
@@ -964,6 +1073,11 @@ pub struct ShellAssembly {
     /// and configuration allow, the deterministic fallback otherwise.
     /// Callers hand it to `CoreBackend::new` beside the registry.
     pub planner: Arc<dyn soryn_core::Planner>,
+    /// The settings store the assembly opened — the SAME instance the
+    /// `folders.manage` capability was registered against (D2.3), so a
+    /// folder add through the capability is visible to the backend's
+    /// settings snapshot with no second in-memory copy to drift.
+    pub settings: Arc<soryn_core::SettingsStore>,
 }
 
 /// Stage-1 registry: the owning crates' capabilities assembled for the
@@ -971,10 +1085,26 @@ pub struct ShellAssembly {
 /// soryn-ai — the stage-0 UI stub is gone); the kernel capabilities are
 /// registered by soryn-native. `chat.respond` remains a stage-0 stub,
 /// flagged: the real chat is model-gated, out of scope for stage 1.
+/// Registry-only — callers that also need the settings store (main) use
+/// [`stage1_assembly`].
 pub fn stage1_registry(
     search_service: Arc<soryn_ai::SearchService>,
 ) -> Arc<soryn_core::CapabilityRegistry> {
-    assemble_shell(search_service, AuroraScene::default_scene()).registry
+    stage1_assembly(search_service).registry
+}
+
+/// Stage-1 assembly: the registry plus the settings store it opened —
+/// the shell's composition root builds the backend over both, so the
+/// folders capability and the settings surface share one store (D2.3).
+pub fn stage1_assembly(search_service: Arc<soryn_ai::SearchService>) -> ShellAssembly {
+    let settings = Arc::new(
+        soryn_core::SettingsStore::open().expect("soryn.toml [settings] section must parse"),
+    );
+    assemble_shell(
+        search_service,
+        Arc::clone(&settings),
+        AuroraScene::default_scene(),
+    )
 }
 
 /// The shell's planner (D1.1): the local-LLM planner when the build has
@@ -1008,12 +1138,20 @@ pub fn shell_planner_from_config() -> Arc<dyn soryn_core::Planner> {
 
 /// Assemble the shell over a specific scene model — the headless session
 /// builds the scene its frame loop will pump; tests build their own.
+/// The settings store is passed in (not opened here) so the composition
+/// root hands the SAME instance to `CoreBackend::with_settings` — the
+/// folders capability (D2.3) and the settings surface share one store.
 pub fn assemble_shell(
     search_service: Arc<soryn_ai::SearchService>,
+    settings: Arc<soryn_core::SettingsStore>,
     scene: AuroraScene,
 ) -> ShellAssembly {
     let scene_state = Arc::new(ScenePresetState::new(scene));
     let registry = Arc::new(soryn_core::CapabilityRegistry::new());
+    // A handle for the folder-scope registration at the end of the
+    // assembly — `search_service` moves into the search capability
+    // registration first.
+    let folder_service = Arc::clone(&search_service);
     let shell = soryn_core::Scope::new(SHELL_SCOPE);
 
     // Owning-crate registrations (stage-1 locked decision): the UI bridge
@@ -1147,10 +1285,23 @@ pub fn assemble_shell(
     )
     .expect("chat.respond must register");
 
+    // D2.3: the folder-scope capability — add/remove/pause indexed
+    // folders with the indexer-reported status — registered against
+    // the assembly's settings store, the same instance the backend
+    // renders from.
+    soryn_ai::register_folders_capability(
+        &registry,
+        folder_service,
+        Arc::clone(&settings),
+        soryn_core::Scope::new(soryn_ai::FOLDERS_CAPABILITY),
+    )
+    .expect("folders.manage must register");
+
     ShellAssembly {
         registry,
         scene: scene_state,
         planner: shell_planner_from_dirs(&model_dirs),
+        settings,
     }
 }
 
@@ -1833,5 +1984,135 @@ mod tests {
         let _ = pollster::block_on(dest_backend.import_settings(bytes)).unwrap();
         let live = dest_backend.settings.get().await;
         assert_eq!(live.theme(), Some("calm"));
+    }
+
+    // ---- D2.3: folder scope management ----
+
+    /// A folders-capability backend over an isolated settings file.
+    /// The registry carries ONLY `folders.manage` — the restart test
+    /// reopens the same file as a second store instance.
+    fn folders_backend(store: soryn_core::SettingsStore) -> CoreBackend {
+        let settings = Arc::new(store);
+        let registry = Arc::new(CapabilityRegistry::new());
+        let service = Arc::new(soryn_ai::SearchService::new());
+        soryn_ai::register_folders_capability(
+            &registry,
+            Arc::clone(&service),
+            Arc::clone(&settings),
+            Scope::new(soryn_ai::FOLDERS_CAPABILITY),
+        )
+        .expect("folders.manage must register");
+        let backend = CoreBackend::with_settings(
+            registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            settings,
+        );
+        backend.grant_shell_scope();
+        backend
+    }
+
+    /// D2.3 acceptance: folder CRUD through the backend's capability
+    /// path persists across a restart (the same file reopened as a
+    /// second store sees the list), and the settings snapshot renders
+    /// the same list the ops returned.
+    #[tokio::test]
+    async fn folder_scope_crud_persists_across_restart() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let settings_path = temp.path().join("soryn.toml");
+        let store = soryn_core::SettingsStore::open_at(&settings_path).expect("fresh store");
+        let backend = folders_backend(store);
+
+        let corpus_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            corpus_dir.path().join("memo.txt"),
+            "Quarterly memo about onboarding budgets",
+        )
+        .expect("write fixture");
+        let path = corpus_dir.path().to_string_lossy().to_string();
+
+        let folders = pollster::block_on(backend.add_folder(path.clone())).unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].status, "indexed");
+
+        let paused = pollster::block_on(backend.set_folder_paused(path.clone(), true)).unwrap();
+        assert!(paused[0].paused);
+
+        // The settings snapshot — what the Folders section renders —
+        // carries the same list the operations returned.
+        let snapshot = pollster::block_on(backend.settings_snapshot()).unwrap();
+        assert_eq!(snapshot.folders.len(), 1);
+        assert!(snapshot.folders[0].paused);
+        assert_eq!(snapshot.folders[0].status, "indexed");
+
+        // Restart: the same file reopened as a second store sees the
+        // folder with its pause flag — persistence, not session state.
+        let reopened = soryn_core::SettingsStore::open_at(&settings_path).expect("reopened store");
+        let live = reopened.get().await;
+        assert_eq!(live.indexed_folders().len(), 1);
+        assert_eq!(live.indexed_folders()[0].path, path);
+        assert!(live.indexed_folders()[0].paused);
+
+        // Remove: the list empties and the removal persists too.
+        let after = pollster::block_on(backend.remove_folder(path)).unwrap();
+        assert!(after.is_empty());
+        let reopened = soryn_core::SettingsStore::open_at(&settings_path).expect("reopened store");
+        assert!(reopened.get().await.indexed_folders().is_empty());
+    }
+
+    /// D2.3 acceptance: a folder the indexer cannot read lands with
+    /// the indexer's own Error status, not a phantom success. (Skipped
+    /// under root — root reads through permissions.)
+    #[tokio::test]
+    async fn folder_add_reports_indexer_error_status() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = tempfile::tempdir().expect("tempdir");
+            std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+            if std::fs::read_dir(locked.path()).is_ok() {
+                eprintln!("skipped: running as root, permission denial cannot be simulated");
+                return;
+            }
+            let temp = tempfile::tempdir().expect("tempdir");
+            let backend = folders_backend(
+                soryn_core::SettingsStore::open_at(&temp.path().join("soryn.toml"))
+                    .expect("fresh store"),
+            );
+
+            let folders =
+                pollster::block_on(backend.add_folder(locked.path().to_string_lossy().to_string()))
+                    .unwrap();
+            assert_eq!(folders[0].status, "error");
+
+            std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o755))
+                .expect("chmod back");
+        }
+    }
+
+    /// A missing path is a typed rejection, never a ghost record.
+    #[tokio::test]
+    async fn folder_add_missing_path_is_typed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let backend = folders_backend(
+            soryn_core::SettingsStore::open_at(&temp.path().join("soryn.toml"))
+                .expect("fresh store"),
+        );
+        let error =
+            pollster::block_on(backend.add_folder("/definitely/not/here".to_string())).unwrap_err();
+        match error {
+            BackendError::CapabilityFailed {
+                capability,
+                message,
+            } => {
+                assert_eq!(capability, soryn_ai::FOLDERS_CAPABILITY);
+                assert!(
+                    message.contains("not a readable directory on this machine"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected CapabilityFailed, got {other:?}"),
+        }
     }
 }
