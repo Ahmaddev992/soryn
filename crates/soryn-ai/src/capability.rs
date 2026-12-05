@@ -4112,7 +4112,6 @@ mod tests {
             "no transcript artifacts after cancellation"
         );
         let _ = std::fs::remove_dir_all(&dir);
-        (chunks, final_output.expect("terminal Final event"))
     }
 
     // D2.4 fixtures -------------------------------------------------------
