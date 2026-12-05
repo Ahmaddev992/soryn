@@ -1710,11 +1710,11 @@ mod tests {
         })
     }
 
-    /// D1.4 acceptance (property test over random note/anchor graphs):
-    /// the backlink index matches the NoteStore state exactly — for
-    /// every target, the store's `backlinks_for_*` answers exactly the
-    /// notes whose anchor targets it, ascending by id, and a
-    /// `BacklinkIndex` built over `list()` answers the same ids.
+    // D1.4 acceptance (property test over random note/anchor graphs):
+    // the backlink index matches the NoteStore state exactly — for
+    // every target, the store's `backlinks_for_*` answers exactly the
+    // notes whose anchor targets it, ascending by id, and a
+    // `BacklinkIndex` built over `list()` answers the same ids.
     proptest! {
         #[test]
         fn prop_backlink_index_matches_the_store_exactly(
