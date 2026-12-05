@@ -111,13 +111,13 @@ jobs:
       # are saved under a fixed name and uploaded, so every CI run
       # leaves the acceptance-corpus numbers 0.5 inherits.
       - name: D7.3 index hot-path benches
-        run: cargo bench -p soryn-ai --bench index_hot_paths -- --save-baselines d7-3
+        run: cargo bench -p soryn-ai --bench index_hot_paths -- --save-baseline d7-3
 
       - name: D7.3 planner latency bench
         run: cargo bench -p soryn-ai --bench planner_latency --features planner
 
       - name: D7.3 streaming throughput bench
-        run: cargo bench -p soryn-core --bench streaming_throughput -- --save-baselines d7-3
+        run: cargo bench -p soryn-core --bench streaming_throughput -- --save-baseline d7-3
 
       # D7.3: the latency side of the budget, enforced as a typed
       # failure on CI hardware (the benches above record, this asserts).
