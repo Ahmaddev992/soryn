@@ -308,10 +308,13 @@ mod tests {
         Arc::new(SearchService::new())
     }
 
-    /// A process-unique temp settings file (the soryn-core test
-    /// convention — no tempfile dependency).
-    fn temp_store() -> (std::path::PathBuf, Arc<SettingsStore>) {
-        let dir = std::env::temp_dir().join(format!("soryn-folders-{}", std::process::id()));
+    /// A test-unique temp settings file (the soryn-core test
+    /// convention — no tempfile dependency). The name must differ per
+    /// test: the suite runs in parallel, and a shared file turns the
+    /// tests' stores into one shared mutable state.
+    fn temp_store(name: &str) -> (std::path::PathBuf, Arc<SettingsStore>) {
+        let dir =
+            std::env::temp_dir().join(format!("soryn-folders-store-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("soryn.toml");
         std::fs::remove_file(&path).ok();
@@ -323,6 +326,9 @@ mod tests {
     /// convention — no tempfile dependency).
     fn temp_corpus(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("soryn-folders-{name}-{}", std::process::id()));
+        // Recreate: fixtures from a previous run of this test must not
+        // leak into this run's scan (the dir name is reused).
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).expect("mkdir");
         dir
     }
@@ -357,7 +363,7 @@ mod tests {
         // Not a text-extractable type — counted as skipped, not indexed.
         std::fs::write(corpus_dir.join("diagram.png"), "bytes").expect("write fixture");
 
-        let (_dir, store) = temp_store();
+        let (_dir, store) = temp_store("add");
         let service = corpus();
         let registry = registry_with(service.clone(), store.clone());
         let principal = principal_with(&registry);
@@ -384,7 +390,7 @@ mod tests {
 
     #[tokio::test]
     async fn add_rejects_missing_paths_typed_without_creating_a_record() {
-        let (_dir, store) = temp_store();
+        let (_dir, store) = temp_store("missing");
         let service = corpus();
         let registry = registry_with(service.clone(), store.clone());
         let principal = principal_with(&registry);
@@ -434,7 +440,7 @@ mod tests {
             }
         }
 
-        let (_dir, store) = temp_store();
+        let (_dir, store) = temp_store("error");
         let service = corpus();
         let registry = registry_with(service.clone(), store.clone());
         let principal = principal_with(&registry);
@@ -470,7 +476,7 @@ mod tests {
         )
         .expect("write fixture");
 
-        let (_dir, store) = temp_store();
+        let (_dir, store) = temp_store("remove");
         let service = corpus();
         let registry = registry_with(service.clone(), store.clone());
         let principal = principal_with(&registry);
@@ -510,7 +516,7 @@ mod tests {
     #[tokio::test]
     async fn pause_and_resume_persist_and_list_reports_them() {
         let corpus_dir = temp_corpus("pause");
-        let (_dir, store) = temp_store();
+        let (_dir, store) = temp_store("pause");
         let service = corpus();
         let registry = registry_with(service.clone(), store.clone());
         let principal = principal_with(&registry);
@@ -553,7 +559,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_operation_and_missing_path_fail_typed() {
-        let (_dir, store) = temp_store();
+        let (_dir, store) = temp_store("typed");
         let service = corpus();
         let registry = registry_with(service.clone(), store.clone());
         let principal = principal_with(&registry);
@@ -573,7 +579,7 @@ mod tests {
     /// at the registry before the handler runs.
     #[tokio::test]
     async fn invocation_without_the_scope_is_denied() {
-        let (_dir, store) = temp_store();
+        let (_dir, store) = temp_store("scope");
         let service = corpus();
         let registry = registry_with(service.clone(), store.clone());
         let outsider = soryn_core::Principal::new("test.outsider");
