@@ -44,6 +44,19 @@ use crate::pipeline::audio::{CLIP_SAMPLES, TARGET_SAMPLE_RATE};
 /// Registry name the shell drives.
 pub const SEARCH_CAPABILITY: &str = "search.query";
 
+/// Registry names for the index-maintenance capabilities (D2.4). The
+/// health read is one-shot; the reindex streams progress over the D1.3
+/// transport. Each registers under its own scope so policy can deny
+/// them per-capability (the D1.5 rule).
+pub const INDEX_HEALTH_CAPABILITY: &str = "index.health";
+pub const INDEX_REINDEX_CAPABILITY: &str = "index.reindex";
+
+/// How many recent indexing errors the health surface keeps. Bounded so
+/// a failing pipeline cannot grow the shell without limit; oldest drop
+/// first. The ring is the error source the health panel renders — the
+/// indexer's own record, never a re-derivation.
+pub const INDEX_ERROR_RING_CAPACITY: usize = 50;
+
 /// Scoped filters for a `search.query` call (D7.2). Every field optional;
 /// `None` filters are unscoped. Filters narrow the result set AFTER
 /// scoring — they never change a hit's score, only whether it is shown.
@@ -173,6 +186,193 @@ pub struct DocMeta {
     pub tags: Vec<String>,
 }
 
+/// One indexing error, as the health surface renders it (D2.4). The
+/// indexer records what failed and why; nothing here guesses a remedy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexError {
+    /// What was being indexed when the error happened (a path, a doc
+    /// id, a pipeline name).
+    pub source: String,
+    /// The typed reason, verbatim.
+    pub message: String,
+    /// Unix seconds when the error was recorded.
+    pub at_unix: i64,
+}
+
+/// The index's health counters (D2.4) — the indexer's own record, not
+/// a re-derivation from the corpus. The health capability serializes
+/// this exactly; the state-dump test compares it against the Bm25
+/// index's own `len()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexHealth {
+    /// Currently indexed documents. Maintained by the write paths —
+    /// never recomputed on read, so a read cannot lie about a write.
+    pub document_count: u64,
+    /// Ingested-but-not-yet-embedded documents (the budgeted D2.5 work
+    /// still owed). Lower than `document_count` while embedding lags.
+    pub pending_count: u64,
+    /// Unix seconds of the last completed index write, `None` on a
+    /// never-touched index (the honest fresh-install state).
+    pub last_update_unix: Option<i64>,
+    /// Recent indexing errors, oldest first, bounded by
+    /// [`INDEX_ERROR_RING_CAPACITY`].
+    pub errors: Vec<IndexError>,
+}
+
+/// One reindex progress event, as the streaming capability emits it
+/// and the shell's panel renders it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReindexProgress {
+    /// Documents processed so far.
+    pub processed: u64,
+    /// The plan's total (known once the corpus is enumerated; `None`
+    /// only in the degenerate `Total(0)` case where the plan is empty).
+    pub total: u64,
+    /// Whether this run ended in cancellation. Present on the
+    /// terminal event only.
+    pub cancelled: bool,
+}
+
+/// The reindex engine's state (D2.4). One run at a time: a start while
+/// one is running is refused typed (`already_running`) rather than
+/// queued — a second overlapping rebuild has no honest meaning.
+#[derive(Debug, Clone)]
+pub enum ReindexState {
+    /// No run in progress.
+    Idle,
+    /// A run is in progress: planned `total` docs, `processed` done so
+    /// far, and the stop flag's handle. Read by the health surface and
+    /// the streaming capability's progress chunks.
+    Running {
+        plan_total: u64,
+        processed: u64,
+        /// Shared with the worker closure; the cancel path flips it
+        /// and the loop exits at the next document boundary.
+        stop: crate::backend::StopFlag,
+    },
+    /// The last run ended. `cancelled` distinguishes a user stop from
+    /// completion; `documents` is the count of documents indexed by
+    /// that run (the panel's result line).
+    Finished { cancelled: bool, documents: u64 },
+}
+
+impl ReindexState {
+    /// Whether a run is in progress.
+    pub fn is_running(&self) -> bool {
+        matches!(self, ReindexState::Running { .. })
+    }
+
+    /// This run's progress, when one is running.
+    pub fn progress(&self) -> Option<ReindexProgress> {
+        match self {
+            ReindexState::Running {
+                plan_total,
+                processed,
+                ..
+            } => Some(ReindexProgress {
+                processed: *processed,
+                total: *plan_total,
+                cancelled: false,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Two states compare equal on everything but the `Running` arm's
+    /// `StopFlag` handle (an identity, not a value): two runs are the
+    /// same state when their plan totals and processed counts agree.
+    fn same_arm(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                ReindexState::Running {
+                    plan_total: a,
+                    processed: b,
+                    ..
+                },
+                ReindexState::Running {
+                    plan_total: c,
+                    processed: d,
+                    ..
+                },
+            ) => a == c && b == d,
+            (ReindexState::Idle, ReindexState::Idle) => true,
+            (
+                ReindexState::Finished {
+                    cancelled: a,
+                    documents: b,
+                },
+                ReindexState::Finished {
+                    cancelled: c,
+                    documents: d,
+                },
+            ) => a == c && b == d,
+            _ => false,
+        }
+    }
+}
+
+impl PartialEq for ReindexState {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_arm(other)
+    }
+}
+
+/// How a reindex run ended (D2.4) — the outcome the capability's Final
+/// event carries and the panel's result line renders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReindexOutcome {
+    /// True when the run was cancelled before completion.
+    pub cancelled: bool,
+    /// Documents the run actually built (the full plan on completion;
+    /// the prefix on cancellation).
+    pub documents: u64,
+    /// The plan's total size when the run started.
+    pub planned_total: u64,
+}
+
+/// Drop guard for a reindex run: if the driving future is dropped
+/// mid-run (the D1.3 structural-cancellation path — a consumer walking
+/// away from the stream), the reservation must not leak in `Running`
+/// forever. The guard lands a `Finished { cancelled: true }` record on
+/// drop, unless the run's own exit paths defused it first. The live
+/// index is untouched either way — the build copy dies with the
+/// future.
+struct ReindexRunGuard<'a> {
+    service: &'a SearchService,
+    defused: std::sync::atomic::AtomicBool,
+}
+
+impl ReindexRunGuard<'_> {
+    fn defuse(&self) {
+        self.defused
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for ReindexRunGuard<'_> {
+    fn drop(&mut self) {
+        if self.defused.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        // An abnormal exit (dropped future, panic unwind): the build
+        // copy is discarded with the future's locals, so the only
+        // consistent terminal record is "cancelled". Only flip a state
+        // still stuck in Running — a normal exit already landed
+        // Finished, and the plan-failure path already reset to Idle.
+        let mut state = self
+            .service
+            .reindex
+            .write()
+            .expect("reindex state mutex poisoned");
+        if state.is_running() {
+            *state = ReindexState::Finished {
+                cancelled: true,
+                documents: 0,
+            };
+        }
+    }
+}
+
 /// The search state behind the capability: the lexical index the corpus
 /// is added to, shared by `Arc` across the registry handler.
 ///
@@ -193,6 +393,15 @@ pub struct SearchService {
     /// them — embedding is a later, budgeted step (D2.5).
     vectors: RwLock<HashMap<String, Vec<f32>>>,
     default_limit: usize,
+    /// D2.4 health counters — the indexer's own record, read by
+    /// [`SearchService::health`]. The write paths maintain them beside
+    /// the index so the health surface can never drift from what the
+    /// indexer actually did.
+    health: RwLock<IndexHealth>,
+    /// D2.4 the reindex engine (one at a time; [`ReindexState::Idle`]
+    /// between runs). `search` never consults it — queries run against
+    /// the live index throughout a reindex.
+    reindex: RwLock<ReindexState>,
 }
 
 impl Default for SearchService {
@@ -209,6 +418,8 @@ impl SearchService {
             meta_index: RwLock::new(crate::query::MetaIndex::default()),
             vectors: RwLock::new(HashMap::new()),
             default_limit: 10,
+            health: RwLock::new(IndexHealth::default()),
+            reindex: RwLock::new(ReindexState::Idle),
         }
     }
 
@@ -291,13 +502,249 @@ impl SearchService {
     /// build step, factored out for tests.
     fn from_loaded(state: crate::persist::IndexState) -> Self {
         let meta_index = crate::query::MetaIndex::build(&state.meta);
+        // The restored corpus counts as health state too: the snapshot
+        // WAS the last completed write, so its document count is what
+        // the indexer's own record honestly holds. The write timestamp
+        // is unknown from a restore (the snapshot carries no wall
+        // clock) — `None` is the honest value, not a guess. Pending is
+        // derived the same way every other path maintains it: a doc
+        // with a stored vector is embedded; one without is owed.
+        let document_count = state.index.len() as u64;
+        // Every stored vector belongs to an indexed doc (store_vector
+        // validates), so the owed embeddings are the docs without one.
+        let pending_count = document_count.saturating_sub(state.vectors.len() as u64);
+        let health = IndexHealth {
+            document_count,
+            pending_count,
+            last_update_unix: None,
+            errors: Vec::new(),
+        };
         Self {
             index: RwLock::new(state.index),
             meta: RwLock::new(state.meta),
             meta_index: RwLock::new(meta_index),
             vectors: RwLock::new(state.vectors),
             default_limit: 10,
+            health: RwLock::new(health),
+            reindex: RwLock::new(ReindexState::Idle),
         }
+    }
+
+    // ------------------------------------------------------------------
+    // D2.4: index health and the reindex engine. The counters below are
+    // maintained by the write paths themselves (never recomputed on
+    // read), so the health surface cannot drift from what the index
+    // actually holds — AC 1's structural guarantee.
+    // ------------------------------------------------------------------
+
+    /// The health snapshot: document count, pending queue depth, last
+    /// update, and the bounded error ring — the indexer's own record.
+    pub fn health(&self) -> IndexHealth {
+        self.health
+            .read()
+            .expect("index health mutex poisoned")
+            .clone()
+    }
+
+    /// Record one indexing error on the bounded ring (D2.4). Ingestion
+    /// paths call this when a source fails; the health panel renders
+    /// the ring verbatim. Oldest entries drop first at capacity.
+    pub fn record_index_error(&self, source: &str, message: &str, at_unix: i64) {
+        let mut health = self.health.write().expect("index health mutex poisoned");
+        health.errors.push(IndexError {
+            source: source.to_string(),
+            message: message.to_string(),
+            at_unix,
+        });
+        if health.errors.len() > INDEX_ERROR_RING_CAPACITY {
+            health.errors.remove(0);
+        }
+    }
+
+    /// The reindex engine's state (D2.4): idle, running with progress,
+    /// or the last run's finished outcome.
+    pub fn reindex_state(&self) -> ReindexState {
+        self.reindex
+            .read()
+            .expect("reindex state mutex poisoned")
+            .clone()
+    }
+
+    /// Request cancellation of the running reindex (D2.4). The loop
+    /// checks the flag at every document boundary; the build copy is
+    /// discarded and the live index is untouched. Idempotent; a no-op
+    /// when nothing is running.
+    pub fn reindex_cancel(&self) {
+        let state = self.reindex.read().expect("reindex state mutex poisoned");
+        if let ReindexState::Running { stop, .. } = &*state {
+            stop.stop();
+        }
+    }
+
+    /// Land the run's terminal record. Private: only the reindex
+    /// engine finishes a run.
+    fn reindex_finish(&self, cancelled: bool, documents: u64) {
+        let mut state = self.reindex.write().expect("reindex state mutex poisoned");
+        *state = ReindexState::Finished {
+            cancelled,
+            documents,
+        };
+    }
+
+    /// Run a full reindex (D2.4 AC 2).
+    ///
+    /// The `plan` closure enumerates the corpus ONCE and resolves to
+    /// the complete document set the full index must hold — `(doc_id,
+    /// text, meta)` triples. A plan failure is typed, releases the
+    /// reservation, and touches nothing else.
+    ///
+    /// The run then builds a FRESH index aside, streaming one progress
+    /// event per document through `on_progress` as it lands in the
+    /// build copy. The live index stays queryable and untouched the
+    /// whole time. When every document is built, the new index, meta,
+    /// and vectors swap in under one write lock — no reader observes an
+    /// intermediate state.
+    ///
+    /// Cancellation (via [`SearchService::reindex_cancel`], or the
+    /// consumer simply dropping the driving future — the D1.3
+    /// structural-cancellation rule) exits at the next document
+    /// boundary and DISCARDS the build copy. The live index is exactly
+    /// what it was before the run: consistent by construction, which
+    /// is AC 2's contract. The [`ReindexRunGuard`] lands the terminal
+    /// record on every exit path, including a dropped future — the
+    /// reservation never leaks in `Running`.
+    pub async fn reindex_all<P, Fut, O>(
+        &self,
+        plan: P,
+        mut on_progress: O,
+    ) -> AiResult<ReindexOutcome>
+    where
+        P: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = AiResult<Vec<(String, String, DocMeta)>>>,
+        O: FnMut(ReindexProgress),
+    {
+        // Reserve FIRST: the running check and the reservation are one
+        // write-locked step, so two concurrent starts race here and
+        // exactly one wins — the loser is refused typed before its
+        // plan even runs.
+        let stop = crate::backend::StopFlag::new();
+        {
+            let mut state = self.reindex.write().expect("reindex state mutex poisoned");
+            if state.is_running() {
+                return Err(AiError::InvalidInput(
+                    "a reindex is already running — cancel it before starting another".to_owned(),
+                ));
+            }
+            *state = ReindexState::Running {
+                plan_total: 0,
+                processed: 0,
+                stop: stop.clone(),
+            };
+        }
+        let guard = ReindexRunGuard {
+            service: self,
+            defused: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        // Enumerate the corpus. A failure releases the reservation and
+        // touches nothing else.
+        let planned = match plan().await {
+            Ok(planned) => planned,
+            Err(err) => {
+                let mut state = self.reindex.write().expect("reindex state mutex poisoned");
+                // Back to Idle: no run happened, and the guard no-ops
+                // on a non-Running state.
+                *state = ReindexState::Idle;
+                guard.defuse();
+                return Err(err);
+            }
+        };
+        let plan_total = planned.len() as u64;
+        {
+            let mut state = self.reindex.write().expect("reindex state mutex poisoned");
+            if let ReindexState::Running {
+                plan_total: slot, ..
+            } = &mut *state
+            {
+                *slot = plan_total;
+            }
+        }
+
+        // Build the replacement aside. One yielding boundary per
+        // document: the stop flag is checked here, so cancellation
+        // lands between documents, never mid-document.
+        let (k1, b) = self
+            .index
+            .read()
+            .expect("search index mutex poisoned")
+            .params();
+        let mut built_index = Bm25Index::with_params(k1, b);
+        let mut built_meta: HashMap<String, DocMeta> = HashMap::new();
+        let mut processed: u64 = 0;
+        let mut cancelled = false;
+        for (doc_id, text, doc_meta) in planned {
+            if stop.is_stopped() {
+                cancelled = true;
+                break;
+            }
+            built_index.add_document(&doc_id, &text);
+            built_meta.insert(doc_id, doc_meta);
+            processed += 1;
+            // Progress reflects the build copy — the run's real state.
+            // The yield lets the consumer's poll run between docs
+            // (chunks reach the shell as they are produced).
+            on_progress(ReindexProgress {
+                processed,
+                total: plan_total,
+                cancelled: false,
+            });
+            tokio::task::yield_now().await;
+        }
+
+        if cancelled {
+            // Discard the build copy; the live index was never
+            // touched. The Finished record says so, with the count
+            // actually built (for the panel's result line).
+            self.reindex_finish(true, processed);
+            guard.defuse();
+            return Ok(ReindexOutcome {
+                cancelled,
+                documents: processed,
+                planned_total: plan_total,
+            });
+        }
+
+        // Atomic swap: index, meta, vectors, and the health counters
+        // move together under the write locks. Vectors clear — the
+        // re-indexed corpus has no valid embeddings yet (the D2.5
+        // budgeted pass re-embeds; the stale vectors must never
+        // survive).
+        {
+            let mut index = self.index.write().expect("search index mutex poisoned");
+            let mut meta = self.meta.write().expect("search meta mutex poisoned");
+            let mut vectors = self.vectors.write().expect("search vectors mutex poisoned");
+            *index = built_index;
+            *meta = built_meta;
+            vectors.clear();
+        }
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        {
+            let mut health = self.health.write().expect("index health mutex poisoned");
+            health.document_count = processed;
+            health.pending_count = processed; // nothing embedded yet after a rebuild
+            health.last_update_unix = Some(now_unix);
+        }
+
+        self.reindex_finish(false, processed);
+        guard.defuse();
+        Ok(ReindexOutcome {
+            cancelled: false,
+            documents: processed,
+            planned_total: plan_total,
+        })
     }
 
     /// The last load/save outcome, for the health surface (D2.4): the
@@ -316,7 +763,8 @@ impl SearchService {
 
     /// Store an embedding vector for an already-indexed doc. Unknown
     /// doc ids are rejected typed — a vector without a document is a
-    /// bug, not data.
+    /// bug, not data. D2.4: a stored vector clears the doc's embedding
+    /// debt — the pending queue drops by one.
     pub fn store_vector(&self, doc_id: &str, vector: Vec<f32>) -> AiResult<()> {
         if !self
             .index
@@ -328,10 +776,17 @@ impl SearchService {
                 "cannot store a vector for unindexed doc `{doc_id}`"
             )));
         }
-        self.vectors
+        let had_vector = self
+            .vectors
             .write()
             .expect("search vectors mutex poisoned")
-            .insert(doc_id.to_owned(), vector);
+            .insert(doc_id.to_owned(), vector)
+            .is_some();
+        if !had_vector {
+            // First embedding for this doc: the pending debt clears.
+            let mut health = self.health.write().expect("index health mutex poisoned");
+            health.pending_count = health.pending_count.saturating_sub(1);
+        }
         Ok(())
     }
 
@@ -390,8 +845,17 @@ impl SearchService {
     /// Index one document with metadata (D7.2 date filters). A re-index
     /// replaces both text and metadata exactly, and drops any stored
     /// vector for the doc — the new text invalidates the old embedding.
+    /// D2.4: the health counters are maintained beside the index. A new
+    /// doc id counts the document and the now-owed embedding; a
+    /// replacement that had a vector owes a fresh one (the old embedding
+    /// was just invalidated); a replacement without one changes nothing.
     pub fn add_document_with_meta(&self, doc_id: impl Into<String>, text: &str, meta: DocMeta) {
         let doc_id = doc_id.into();
+        let is_new = !self
+            .index
+            .read()
+            .expect("search index mutex poisoned")
+            .contains(&doc_id);
         self.index
             .write()
             .expect("search index mutex poisoned")
@@ -417,10 +881,27 @@ impl SearchService {
             .write()
             .expect("search meta mutex poisoned")
             .insert(doc_id.clone(), meta);
-        self.vectors
+        let had_vector = self
+            .vectors
             .write()
             .expect("search vectors mutex poisoned")
-            .remove(&doc_id);
+            .remove(&doc_id)
+            .is_some();
+        let mut health = self.health.write().expect("index health mutex poisoned");
+        if is_new {
+            health.document_count += 1;
+        }
+        // The doc owes an embedding when it is new, or when its previous
+        // embedding was just invalidated by the replacement.
+        if is_new || had_vector {
+            health.pending_count += 1;
+        }
+        health.last_update_unix = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+        );
     }
 
     /// Every indexed document id — the enumeration folder-scope
@@ -458,7 +939,10 @@ impl SearchService {
         doomed.iter().filter(|id| self.remove_document(id)).count()
     }
 
-    /// Remove a document from every side of the index.
+    /// Remove a document from every side of the index. D2.4: the
+    /// health counters follow the removal — a removed doc was either
+    /// counted (and possibly pending an embedding) or absent, and the
+    /// counters reflect exactly which.
     pub fn remove_document(&self, doc_id: &str) -> bool {
         let removed = self
             .index
@@ -473,10 +957,27 @@ impl SearchService {
             .write()
             .expect("search meta index mutex poisoned")
             .remove(doc_id);
-        self.vectors
+        let had_vector = self
+            .vectors
             .write()
             .expect("search vectors mutex poisoned")
-            .remove(doc_id);
+            .remove(doc_id)
+            .is_some();
+        if removed {
+            let mut health = self.health.write().expect("index health mutex poisoned");
+            health.document_count = health.document_count.saturating_sub(1);
+            // The doc leaves the pending queue when it goes — unless it
+            // had already been embedded (the debt was cleared).
+            if !had_vector {
+                health.pending_count = health.pending_count.saturating_sub(1);
+            }
+            health.last_update_unix = Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
+            );
+        }
         removed
     }
 
@@ -1562,11 +2063,168 @@ pub fn register_vision_ask_capability(
     pollster::block_on(registry.register(capability))
 }
 
-pub const CHAT_CAPABILITY: &str = "chat.respond";
+/// Register `index.health` (D2.4) — the one-shot read of the index
+/// health surface: document count, pending queue, last update, recent
+/// errors, and the reindex engine's state. The JSON mirrors
+/// [`IndexHealth`] field for field; the panel renders exactly what the
+/// indexer's own counters hold (AC 1's contract, tested against a
+/// state dump in both directions).
+///
+/// Own scope (the D1.5 rule): policy can deny health reads
+/// per-capability. Not tier-locked — a free install's index state is
+/// the user's own data, not a Pro feature.
+pub fn register_index_health_capability(
+    registry: &Arc<CapabilityRegistry>,
+    service: Arc<SearchService>,
+    scope: Scope,
+) -> Result<(), CoreError> {
+    let metadata = CapabilityMetadata::new(
+        INDEX_HEALTH_CAPABILITY,
+        "0.1.0",
+        "Index health: document count, pending queue, last update, recent errors (read-only)",
+    )
+    .requiring(scope);
+
+    let capability = RegisteredCapability::new(metadata, move |_input: Value| {
+        let service = Arc::clone(&service);
+        async move {
+            let health = service.health();
+            let reindex = service.reindex_state();
+            let errors: Vec<Value> = health
+                .errors
+                .iter()
+                .map(|error| {
+                    json!({
+                        "source": error.source,
+                        "message": error.message,
+                        "at_unix": error.at_unix,
+                    })
+                })
+                .collect();
+            let (reindex_status, reindex_progress) = match &reindex {
+                ReindexState::Idle => ("idle", json!(null)),
+                ReindexState::Running {
+                    plan_total,
+                    processed,
+                    ..
+                } => (
+                    "running",
+                    json!({ "processed": processed, "total": plan_total }),
+                ),
+                ReindexState::Finished {
+                    cancelled,
+                    documents,
+                } => (
+                    if *cancelled { "cancelled" } else { "completed" },
+                    json!({ "documents": documents }),
+                ),
+            };
+            Ok(json!({
+                "document_count": health.document_count,
+                "pending_count": health.pending_count,
+                "last_update_unix": health.last_update_unix,
+                "errors": errors,
+                "reindex": {
+                    "status": reindex_status,
+                    "progress": reindex_progress,
+                },
+            }))
+        }
+    });
+
+    pollster::block_on(registry.register(capability))
+}
+
+/// Register `index.reindex` (D2.4) — the streaming full reindex. The
+/// `plan` closure enumerates the corpus (the real ingestion plan will
+/// walk the indexed folders; tests pass a fixture plan); the
+/// capability's stream handler drives [`SearchService::reindex_all`]
+/// and emits one `Chunk` per document, the `Final` carrying the run's
+/// outcome. Cancellation is the D1.3 structural rule: the consumer
+/// drops the stream, the driving future dies at the next document
+/// boundary, the build copy is discarded, and the live index is
+/// untouched.
+///
+/// Requires its own scope (the D1.5 rule). Not tier-locked: the
+/// reindex is the index's own maintenance, available on every tier.
+pub fn register_index_reindex_capability<P, Fut>(
+    registry: &Arc<CapabilityRegistry>,
+    service: Arc<SearchService>,
+    scope: Scope,
+    plan: P,
+) -> Result<(), CoreError>
+where
+    P: Fn() -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = AiResult<Vec<(String, String, DocMeta)>>> + Send + 'static,
+{
+    let metadata = CapabilityMetadata::new(
+        INDEX_REINDEX_CAPABILITY,
+        "0.1.0",
+        "Full index rebuild with per-document progress; cancellation leaves the live index untouched",
+    )
+    .requiring(scope);
+
+    // The registry's handlers are `Fn` (callable per invocation), so
+    // the service and the plan factory clone into each handler.
+    let service_for_oneshot = Arc::clone(&service);
+    let plan_for_oneshot = plan.clone();
+    let capability = RegisteredCapability::new_streaming(
+        metadata,
+        // One-shot aggregation fallback: run the reindex to
+        // completion, return the outcome. The streaming transport is
+        // the path the shell drives.
+        move |_input: Value| {
+            let service = Arc::clone(&service_for_oneshot);
+            let plan = plan_for_oneshot.clone();
+            async move {
+                let outcome = service
+                    .reindex_all(&plan, |_progress| {})
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "cancelled": outcome.cancelled,
+                    "documents": outcome.documents,
+                    "planned_total": outcome.planned_total,
+                }))
+            }
+        },
+        // Streaming path: one Chunk per document's progress, the Final
+        // carrying the outcome. The progress callback `try_send`s
+        // instead of awaiting — the plan enumeration is returned to the
+        // engine as one future, and the callback runs inside the
+        // engine's synchronous build loop where there is no await
+        // point to park on. Backpressure is not needed here (one small
+        // JSON chunk per document, transport capacity 64), and a full
+        // transport drops the chunk rather than the run.
+        move |_input: Value, sender: mpsc::Sender<StreamEvent>| {
+            let service = Arc::clone(&service);
+            let plan = plan.clone();
+            async move {
+                let outcome = service
+                    .reindex_all(&plan, |progress| {
+                        let _ = sender.try_send(StreamEvent::chunk(json!({
+                            "processed": progress.processed,
+                            "total": progress.total,
+                        })));
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "cancelled": outcome.cancelled,
+                    "documents": outcome.documents,
+                    "planned_total": outcome.planned_total,
+                }))
+            }
+        },
+    );
+
+    pollster::block_on(registry.register(capability))
+}
 
 /// Model-directory env var for chat — the override for the config
 /// file's `models.chat` (`chat` feature + a user-supplied
 /// Qwen2/Llama-class directory).
+pub const CHAT_CAPABILITY: &str = "chat.respond";
 pub const CHAT_MODEL_DIR_ENV: &str = "SORYN_CHAT_MODEL_DIR";
 
 /// Model-directory env var for the local-LLM planner (D1.1) — the
@@ -3454,5 +4112,490 @@ mod tests {
             "no transcript artifacts after cancellation"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // D2.4 fixtures -------------------------------------------------------
+
+    /// A three-document fixture plan — the acceptance corpus the reindex
+    /// tests run against. Mirrors what a real D2.3 folder-walk plan
+    /// returns: `(doc_id, text, meta)` triples.
+    fn fixture_plan_docs() -> Vec<(String, String, DocMeta)> {
+        vec![
+            (
+                "~/docs/alpha.txt".to_string(),
+                "alpha document about invoices".to_string(),
+                DocMeta::default(),
+            ),
+            (
+                "~/docs/beta.txt".to_string(),
+                "beta document about receipts".to_string(),
+                DocMeta::default(),
+            ),
+            (
+                "~/docs/gamma.txt".to_string(),
+                "gamma document about invoices and receipts".to_string(),
+                DocMeta::default(),
+            ),
+        ]
+    }
+
+    /// A service seeded with a DIFFERENT corpus than the fixture plan's —
+    /// so a completed reindex visibly replaces the corpus and a cancelled
+    /// one visibly leaves it untouched.
+    fn seeded_service() -> SearchService {
+        let service = SearchService::new();
+        service.add_document_with_meta(
+            "~/old/stale.txt",
+            "stale pre-reindex document",
+            DocMeta::default(),
+        );
+        service
+    }
+
+    /// A reindex plan future: resolves to the fixture docs (cloned per
+    /// call), matching the `Fn() -> Future` shape `reindex_all` takes.
+    fn fixture_plan() -> std::future::Ready<AiResult<Vec<(String, String, DocMeta)>>> {
+        std::future::ready(Ok(fixture_plan_docs()))
+    }
+
+    /// Collect the streamed events of one reindex invocation.
+    async fn drain_reindex_stream(
+        registry: &Arc<CapabilityRegistry>,
+        user: &Principal,
+    ) -> (Vec<Value>, Value) {
+        let mut stream = registry
+            .invoke_streaming(INDEX_REINDEX_CAPABILITY, user, json!({}))
+            .await
+            .expect("streaming reindex starts");
+        let mut chunks = Vec::new();
+        let mut final_output = None;
+        while let Some(event) = stream.recv().await {
+            match event {
+                StreamEvent::Chunk { data } => chunks.push(data),
+                StreamEvent::Final { output } => final_output = Some(output),
+                StreamEvent::Failed { message } => panic!("stream failed: {message}"),
+            }
+        }
+        (chunks, final_output.expect("terminal Final event"))
+    }
+
+    // AC 1 — the health panel's numbers match the indexer's own
+    // counters, in BOTH directions: every counter mutation is visible,
+    // and the capability's JSON equals a state dump of the real index.
+    #[tokio::test]
+    async fn health_counters_track_every_write_path() {
+        let service = SearchService::new();
+
+        // Fresh install: zero everywhere, no timestamp guessed.
+        let health = service.health();
+        assert_eq!(health.document_count, 0);
+        assert_eq!(health.pending_count, 0);
+        assert_eq!(health.last_update_unix, None);
+        assert!(health.errors.is_empty());
+
+        // One ingest: counted and owed.
+        service.add_document_with_meta("~/a", "alpha text", DocMeta::default());
+        let health = service.health();
+        assert_eq!(health.document_count, 1);
+        assert_eq!(health.pending_count, 1, "a new doc owes an embedding");
+        assert!(health.last_update_unix.is_some());
+
+        // Embedding it clears the debt.
+        service
+            .store_vector("~/a", vec![1.0, 0.0])
+            .expect("store vector");
+        assert_eq!(service.health().pending_count, 0);
+
+        // A second ingest raises both again.
+        service.add_document_with_meta("~/b", "beta text", DocMeta::default());
+        let health = service.health();
+        assert_eq!(health.document_count, 2);
+        assert_eq!(health.pending_count, 1, "only ~/b is owed now");
+
+        // Replacing ~/a with new text invalidates its old vector — the
+        // debt returns for that doc.
+        service.add_document_with_meta("~/a", "alpha text v2", DocMeta::default());
+        let health = service.health();
+        assert_eq!(health.document_count, 2, "a replacement is not a new doc");
+        assert_eq!(health.pending_count, 2, "both docs now owe embeddings");
+
+        // A removal clears the doc and its debt (~/b was never
+        // embedded).
+        assert!(service.remove_document("~/b"));
+        let health = service.health();
+        assert_eq!(health.document_count, 1);
+        assert_eq!(health.pending_count, 1);
+
+        // The structural AC: the counter equals the index's own len —
+        // the state dump. Any drift between the two is a bug this test
+        // exists to catch.
+        assert_eq!(
+            service.health().document_count as usize,
+            service.index.read().expect("index lock").len(),
+            "health count must equal the indexer's own counter"
+        );
+    }
+
+    /// AC 1's capability-side contract: `index.health`'s JSON mirrors
+    /// the service's health snapshot field for field, and the document
+    /// count equals the index's own `len()`.
+    #[tokio::test]
+    async fn index_health_capability_reports_the_indexers_own_counters() {
+        let service = Arc::new(seeded_service());
+        service.add_document_with_meta("~/c", "gamma text", DocMeta::default());
+        service.record_index_error(
+            "~/missing.pdf",
+            "read failed: permission denied",
+            1700000000,
+        );
+
+        let registry = Arc::new(CapabilityRegistry::new());
+        register_index_health_capability(&registry, Arc::clone(&service), Scope::new(TEST_SCOPE))
+            .expect("health capability registers");
+        let user = Principal::new("test.shell");
+        soryn_core::grant_scope(&registry, user.clone(), Scope::new(TEST_SCOPE));
+
+        let out = registry
+            .invoke(INDEX_HEALTH_CAPABILITY, &user, json!({}))
+            .await
+            .expect("health read succeeds");
+        let health = service.health();
+
+        // Field-for-field mirror of the indexer's own record. Two docs:
+        // the seeded stale doc + the added one.
+        assert_eq!(
+            out["document_count"],
+            json!(health.document_count),
+            "panel count = indexer count"
+        );
+        assert_eq!(out["document_count"], json!(2));
+        assert_eq!(
+            out["pending_count"],
+            json!(health.pending_count),
+            "panel pending = indexer pending"
+        );
+        assert_eq!(out["last_update_unix"], json!(health.last_update_unix));
+        assert_eq!(out["errors"].as_array().map(Vec::len), Some(1));
+        assert_eq!(out["errors"][0]["source"], json!("~/missing.pdf"));
+        assert_eq!(
+            out["errors"][0]["message"],
+            json!("read failed: permission denied")
+        );
+        assert_eq!(out["reindex"]["status"], json!("idle"));
+
+        // And the state dump, the structural half of AC 1: what the
+        // panel reports is what the Bm25 index itself holds.
+        assert_eq!(
+            out["document_count"].as_u64(),
+            Some(service.index.read().expect("index lock").len() as u64)
+        );
+    }
+
+    /// The error ring is bounded: past capacity, the oldest entries
+    /// drop, the ring never grows unbounded.
+    #[test]
+    fn index_error_ring_is_bounded() {
+        let service = SearchService::new();
+        for i in 0..(INDEX_ERROR_RING_CAPACITY + 10) {
+            service.record_index_error(&format!("doc-{i}"), "boom", i as i64);
+        }
+        let errors = service.health().errors;
+        assert_eq!(errors.len(), INDEX_ERROR_RING_CAPACITY);
+        // The OLDEST dropped: the ring starts at doc-10.
+        assert_eq!(errors[0].source, format!("doc-10"));
+        assert_eq!(
+            errors[errors.len() - 1].source,
+            format!("doc-{}", INDEX_ERROR_RING_CAPACITY + 9)
+        );
+    }
+
+    /// AC 2, completion half: the reindex completes over the fixture
+    /// plan, streams one progress chunk per document, replaces the
+    /// corpus exactly, and the health counters land on the new state.
+    #[tokio::test]
+    async fn reindex_completes_with_progress_events() {
+        let service = Arc::new(seeded_service());
+        let progress: Arc<Mutex<Vec<ReindexProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&progress);
+
+        let outcome = service
+            .reindex_all(fixture_plan, move |p| {
+                sink.lock().expect("progress lock").push(p)
+            })
+            .await
+            .expect("reindex completes");
+
+        // The outcome is the full plan, not cancelled.
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.planned_total, 3);
+        assert_eq!(outcome.documents, 3);
+
+        // Progress streamed per document: 1/3, 2/3, 3/3.
+        let events = progress.lock().expect("progress lock").clone();
+        let totals: Vec<(u64, u64)> = events.iter().map(|e| (e.processed, e.total)).collect();
+        assert_eq!(totals, vec![(1, 3), (2, 3), (3, 3)]);
+
+        // The corpus was replaced: the stale doc is gone, the fixture
+        // docs are in, and queries hit the new corpus.
+        assert_eq!(service.len(), 3);
+        assert!(service.query("stale", 10).is_empty(), "old corpus gone");
+        assert!(!service.query("invoices", 10).is_empty());
+
+        // Health landed on the new state: the count matches the index's
+        // own counter (AC 1 holds through a reindex), the pending queue
+        // is the full rebuilt corpus (embeddings were cleared as stale),
+        // and the last-update stamp is set.
+        let health = service.health();
+        assert_eq!(health.document_count, 3);
+        assert_eq!(
+            health.document_count as usize,
+            service.index.read().expect("index lock").len()
+        );
+        assert_eq!(health.pending_count, 3);
+        assert!(health.last_update_unix.is_some());
+
+        // The engine's terminal record: finished, not cancelled.
+        assert!(matches!(
+            service.reindex_state(),
+            ReindexState::Finished {
+                cancelled: false,
+                documents: 3
+            }
+        ));
+    }
+
+    /// AC 2, cancellation half: a cancel between documents leaves the
+    /// LIVE index exactly as it was — the build copy is discarded, the
+    /// stale corpus stays queryable, and the Finished record says
+    /// cancelled with the count actually built.
+    #[tokio::test]
+    async fn cancelling_mid_reindex_leaves_the_index_consistent() {
+        let service = Arc::new(seeded_service());
+        // Snapshot the pre-run state, byte for byte.
+        let pre_run_len = service.len();
+        let pre_run_hits = service.query("stale", 10).to_vec();
+
+        let progress: Arc<Mutex<Vec<ReindexProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&progress);
+
+        // Cancel after the FIRST document lands in the build copy.
+        // Cancel at the first document boundary: the progress callback
+        // fires after each document lands in the build copy, so the
+        // stop is requested between documents — the engine's contract.
+        let service_for_cancel = Arc::clone(&service);
+        let outcome = service
+            .reindex_all(fixture_plan, move |p| {
+                let mut events = sink.lock().expect("progress lock");
+                events.push(p);
+                if events.len() == 1 {
+                    service_for_cancel.reindex_cancel();
+                }
+            })
+            .await
+            .expect("the run ends cancelled, not failed");
+
+        assert!(outcome.cancelled, "the run reports its cancellation");
+        assert_eq!(outcome.documents, 1, "the prefix actually built");
+        assert_eq!(outcome.planned_total, 3);
+
+        // The live index was never touched: identical length, identical
+        // query answers — the pre-run corpus, exactly.
+        assert_eq!(service.len(), pre_run_len);
+        assert_eq!(service.query("stale", 10).to_vec(), pre_run_hits);
+        assert!(
+            service.query("invoices", 10).is_empty(),
+            "the cancelled run's build copy never leaked into the live index"
+        );
+
+        // The terminal record says cancelled with the built count.
+        assert!(matches!(
+            service.reindex_state(),
+            ReindexState::Finished {
+                cancelled: true,
+                documents: 1
+            }
+        ));
+
+        // And the health counters still match the index's own state —
+        // a cancelled rebuild moved nothing the panel could misread.
+        let health = service.health();
+        assert_eq!(
+            health.document_count as usize,
+            service.index.read().expect("index lock").len()
+        );
+    }
+
+    /// Dropping the driving future mid-run is the same structural
+    /// cancellation as an explicit cancel (the D1.3 rule). The plan
+    /// parks forever here, so the abort lands mid-run — before any
+    /// document is built. The guard's drop then lands the terminal
+    /// record (the reservation must not leak in `Running`), and the
+    /// live index is exactly the pre-run corpus.
+    #[tokio::test]
+    async fn dropping_the_run_future_leaves_the_live_index_intact() {
+        let service = Arc::new(seeded_service());
+        let pre_run_hits = service.query("stale", 10).to_vec();
+
+        // Park INSIDE the plan future: the reservation is taken, then
+        // the plan never resolves — the abort lands mid-run, inside
+        // the plan enumeration, with the guard alive.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_for_plan = Arc::clone(&started);
+        let handle = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move {
+                service
+                    .reindex_all(
+                        // Signal the test that the reservation is
+                        // taken, then never resolve: the abort lands
+                        // mid-run, with the guard alive.
+                        || {
+                            let started = Arc::clone(&started_for_plan);
+                            async move {
+                                started.notify_one();
+                                std::future::pending::<AiResult<Vec<(String, String, DocMeta)>>>()
+                                    .await
+                            }
+                        },
+                        |_p| {},
+                    )
+                    .await
+            }
+        });
+        // The reservation is definitely taken; abort and wait for the
+        // cancellation to finish dropping (JoinHandle::await on an
+        // aborted task waits for the drop to complete).
+        started.notified().await;
+        handle.abort();
+        let _ = handle.await;
+
+        // The live index: exactly the pre-run corpus.
+        assert_eq!(service.query("stale", 10).to_vec(), pre_run_hits);
+        assert!(service.query("invoices", 10).is_empty());
+        assert_eq!(service.len(), 1);
+
+        // The guard landed the terminal record: the reservation is not
+        // stuck in Running — a later reindex can start.
+        assert!(matches!(
+            service.reindex_state(),
+            ReindexState::Finished {
+                cancelled: true,
+                documents: 0
+            }
+        ));
+        assert!(!service.reindex_state().is_running());
+    }
+
+    /// A second start while one runs is refused typed.
+    #[tokio::test]
+    async fn concurrent_reindex_starts_are_refused_typed() {
+        let service = Arc::new(seeded_service());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_for_plan = Arc::clone(&gate);
+
+        let first = {
+            let gate = Arc::clone(&gate);
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                service
+                    .reindex_all(
+                        move || {
+                            let gate = Arc::clone(&gate);
+                            async move {
+                                gate.notify_waiters();
+                                // Hold the run open until the second start tried.
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                Ok(fixture_plan_docs())
+                            }
+                        },
+                        |_p| {},
+                    )
+                    .await
+            })
+        };
+
+        // Wait until the first run is inside its plan, then try to start
+        // a second one on the SAME service.
+        gate_for_plan.notified().await;
+        let second = service
+            .reindex_all(fixture_plan, |_p| {})
+            .await
+            .expect_err("second start refused");
+        assert!(
+            second.to_string().contains("already running"),
+            "typed refusal, got: {second}"
+        );
+
+        // The first run completes cleanly.
+        let outcome = first.await.expect("join").expect("first run ok");
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.documents, 3);
+    }
+
+    /// The reindex capability, driven through the D1.3 streaming
+    /// transport: one Chunk per document, the Final carrying the
+    /// outcome — the shape the shell's panel renders.
+    #[tokio::test]
+    async fn reindex_capability_streams_progress_and_final() {
+        let service = Arc::new(seeded_service());
+        let registry = Arc::new(CapabilityRegistry::new());
+        register_index_reindex_capability(
+            &registry,
+            Arc::clone(&service),
+            Scope::new(TEST_SCOPE),
+            fixture_plan,
+        )
+        .expect("reindex capability registers");
+        let user = Principal::new("test.shell");
+        soryn_core::grant_scope(&registry, user.clone(), Scope::new(TEST_SCOPE));
+
+        let (chunks, final_output) = drain_reindex_stream(&registry, &user).await;
+
+        // One chunk per document: 1/3, 2/3, 3/3.
+        let progress: Vec<(u64, u64)> = chunks
+            .iter()
+            .map(|c| {
+                (
+                    c["processed"].as_u64().expect("processed"),
+                    c["total"].as_u64().expect("total"),
+                )
+            })
+            .collect();
+        assert_eq!(progress, vec![(1, 3), (2, 3), (3, 3)]);
+
+        // The Final carries the run's outcome.
+        assert_eq!(final_output["cancelled"], json!(false));
+        assert_eq!(final_output["documents"], json!(3));
+        assert_eq!(final_output["planned_total"], json!(3));
+
+        // And the corpus actually rebuilt through the capability path.
+        assert_eq!(service.len(), 3);
+        assert!(service.query("stale", 10).is_empty());
+    }
+
+    /// A reindex capability refusal surfaces through the same gate the
+    /// other capabilities pass: no scope, no invocation.
+    #[tokio::test]
+    async fn reindex_denied_without_scope() {
+        let service = Arc::new(seeded_service());
+        let registry = Arc::new(CapabilityRegistry::new());
+        register_index_reindex_capability(
+            &registry,
+            Arc::clone(&service),
+            Scope::new(TEST_SCOPE),
+            fixture_plan,
+        )
+        .expect("reindex capability registers");
+        let nobody = Principal::new("test.unprivileged");
+
+        let err = registry
+            .invoke(INDEX_REINDEX_CAPABILITY, &nobody, json!({}))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CoreError::PermissionDenied { capability, .. }
+                if capability == INDEX_REINDEX_CAPABILITY
+        ));
     }
 }

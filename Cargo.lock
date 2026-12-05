@@ -5724,7 +5724,7 @@ dependencies = [
 
 [[package]]
 name = "soryn-ai"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -5751,7 +5751,7 @@ dependencies = [
 
 [[package]]
 name = "soryn-automation"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "mlua",
  "serde",
@@ -5766,7 +5766,7 @@ dependencies = [
 
 [[package]]
 name = "soryn-broker"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "prost",
  "soryn-core",
@@ -5782,7 +5782,7 @@ dependencies = [
 
 [[package]]
 name = "soryn-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "criterion",
  "ed25519-dalek",
@@ -5802,14 +5802,14 @@ dependencies = [
 
 [[package]]
 name = "soryn-egress"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "soryn-fsevents"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "pollster",
  "serde",
@@ -5823,7 +5823,7 @@ dependencies = [
 
 [[package]]
 name = "soryn-ipc"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "hmac",
  "hyper-util",
@@ -5841,7 +5841,7 @@ dependencies = [
 
 [[package]]
 name = "soryn-lab"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "hyper-util",
  "pollster",
@@ -5860,7 +5860,7 @@ dependencies = [
 
 [[package]]
 name = "soryn-native"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "pollster",
@@ -5873,7 +5873,7 @@ dependencies = [
 
 [[package]]
 name = "soryn-plugins"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -5899,7 +5899,7 @@ dependencies = [
 
 [[package]]
 name = "soryn-scene-preset"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5909,7 +5909,7 @@ dependencies = [
 
 [[package]]
 name = "soryn-ui"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "futures",
