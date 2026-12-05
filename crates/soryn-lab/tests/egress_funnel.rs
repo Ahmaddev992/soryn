@@ -9,7 +9,6 @@
 //! without a socket dial at all; the refusal legs prove the audit can
 //! fail.
 
-
 use std::time::Duration;
 
 use soryn_egress::{DialDecision, EgressGuard, EgressVerdict};
