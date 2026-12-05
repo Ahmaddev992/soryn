@@ -77,6 +77,18 @@ jobs:
       - uses: actions/checkout@v4
       - run: python3 ci/docs_link_check.py
 
+  # D7.2: the workspace version check as its own gate. Asserts the
+  # release metadata stays coherent: the workspace version is the release
+  # version and is what build-windows.yml's first-match read picks up,
+  # every crate inherits or matches it, and CHANGELOG.md has a section
+  # for it. Cheap (no Rust build), so it runs on every PR.
+  version-check:
+    name: workspace version check (D7.2)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 ci/version_check.py
+
   measurement:
     name: stage-5 measurement benches
     runs-on: ubuntu-latest
