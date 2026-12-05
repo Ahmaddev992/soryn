@@ -18,10 +18,10 @@ use soryn_core::streaming::StreamEvent;
 use soryn_core::{CoreError, Intent, Planner, Principal};
 
 use super::{
-    parse_chat_response, parse_search_response, parse_vision_answer, BackendError, BackendFuture,
-    ChatResponse, PaletteCapabilityState, PermissionState, PlanPreviewSnapshot, PlanPreviewStep,
-    PluginCatalogSnapshot, PluginInstallOutcome, SearchRequest, SearchResponse, ShellBackend,
-    TierStateSnapshot,
+    parameter_prompt, parse_chat_response, parse_search_response, parse_vision_answer,
+    BackendError, BackendFuture, ChatResponse, PaletteCapabilityState, PermissionState,
+    PlanPreviewSnapshot, PlanPreviewStep, PluginCatalogSnapshot, PluginInstallOutcome,
+    SearchRequest, SearchResponse, ShellBackend, TierStateSnapshot,
 };
 
 use crate::scene::model::AuroraScene;
@@ -1147,6 +1147,10 @@ impl ShellBackend for CoreBackend {
                         &entitlements,
                         policy.as_ref(),
                     ),
+                    // D4.5: the row's parameter prompt, straight off the
+                    // catalog card's schema — the palette never invents
+                    // a parameter the card does not declare.
+                    parameters: parameter_prompt(metadata),
                 })
                 .collect())
         })
@@ -2188,6 +2192,87 @@ mod tests {
         )
         .unwrap();
         assert_eq!(open, json!({"ok": true}));
+    }
+
+    /// D4.5: the palette snapshot carries the parameter prompt of every
+    /// schema-carrying capability — read off the REAL registered cards
+    /// (vision.ask / vision.extract_text / transcribe.audio), never
+    /// invented — and empty for a schemaless capability.
+    #[test]
+    fn palette_snapshot_carries_parameter_prompts_for_schema_capabilities() {
+        // stage1_registry is the shell's real assembly: the four
+        // model-backed capabilities register with their D4.5 schemas.
+        let registry = stage1_registry(corpus_service());
+        let backend = CoreBackend::new(
+            Arc::clone(&registry),
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+        );
+        let states = pollster::block_on(backend.palette_state()).unwrap();
+        let parameters_of = |name: &str| {
+            states
+                .iter()
+                .find(|s| s.id == name)
+                .unwrap_or_else(|| panic!("{name} missing from the palette snapshot"))
+                .parameters
+                .clone()
+        };
+
+        // vision.ask: image bytes (array, required) + question (string,
+        // required) — the exact contract the card declares.
+        let vision = parameters_of("vision.ask");
+        assert!(vision.contains("image: array · required"), "{vision}");
+        assert!(vision.contains("question: string · required"), "{vision}");
+
+        // The OCR sibling carries its image contract.
+        let ocr = parameters_of("vision.extract_text");
+        assert!(ocr.contains("image: array · required"), "{ocr}");
+
+        // Transcribe: required samples, optional sample rate.
+        let transcribe = parameters_of("transcribe.audio");
+        assert!(
+            transcribe.contains("samples: array · required"),
+            "{transcribe}"
+        );
+        assert!(transcribe.contains("sample_rate: number"), "{transcribe}");
+        assert!(
+            !transcribe.contains("sample_rate: number · required"),
+            "{transcribe}"
+        );
+
+        // A schemaless capability (no declared contract) renders no
+        // prompt — the palette never invents a parameter.
+        pollster::block_on(registry.register(RegisteredCapability::new(
+            soryn_core::CapabilityMetadata::new("test.nocontract", "0.1.0", "schemaless"),
+            |input: Value| async move { Ok(input) },
+        )))
+        .unwrap();
+        let states = pollster::block_on(backend.palette_state()).unwrap();
+        let schemaless = states
+            .iter()
+            .find(|s| s.id == "test.nocontract")
+            .expect("schemaless capability in the snapshot");
+        assert_eq!(schemaless.parameters, "");
+    }
+
+    /// D4.5 unit: the pure prompt builder — names, types, and the
+    /// required marker, in schema order; empty without a schema.
+    #[test]
+    fn parameter_prompt_renders_names_types_and_requiredness() {
+        let card =
+            soryn_core::CapabilityMetadata::new("x.y", "0.1.0", "card").with_input_schema(json!({
+                "properties": {
+                    "image": {"type": "array", "required": true},
+                    "sample_rate": {"type": "number", "required": false}
+                }
+            }));
+        assert_eq!(
+            super::parameter_prompt(&card),
+            "image: array · required, sample_rate: number"
+        );
+        // No properties → no prompt.
+        let schemaless = soryn_core::CapabilityMetadata::new("x.z", "0.1.0", "card");
+        assert_eq!(super::parameter_prompt(&schemaless), "");
     }
 
     #[test]

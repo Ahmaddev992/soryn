@@ -86,6 +86,15 @@ impl CapabilityMetadata {
         self
     }
 
+    /// Builder-style input-schema attachment (D4.5): the typed parameter
+    /// contract plan validation checks and the palette renders as
+    /// parameter prompts. A card without a schema stays schemaless —
+    /// validation is permissive about inputs it has no contract for.
+    pub fn with_input_schema(mut self, schema: Value) -> Self {
+        self.input_schema = schema;
+        self
+    }
+
     /// Whether the capability was built with a streaming handler. The
     /// planner and the palette read this off the catalog card.
     pub fn supports_streaming(&self) -> bool {

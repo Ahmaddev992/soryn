@@ -89,16 +89,55 @@ pub struct ModelStep {
     pub input: serde_json::Value,
 }
 
+/// One catalog line's parameter hint (D4.5): for a schema-carrying
+/// capability, the typed contract the model must satisfy — every
+/// property as `name (type, required?)`. Pure so the egress test can
+/// assert the hint carries no endpoint.
+fn parameter_hint(metadata: &CapabilityMetadata) -> String {
+    let Some(properties) = metadata
+        .input_schema
+        .get("properties")
+        .and_then(|p| p.as_object())
+    else {
+        return String::new();
+    };
+    if properties.is_empty() {
+        return String::new();
+    }
+    let mut hint = String::from("   Parameters: ");
+    for (index, (name, spec)) in properties.iter().enumerate() {
+        if index > 0 {
+            hint.push_str(", ");
+        }
+        hint.push_str(name);
+        if let Some(expected) = spec.get("type").and_then(|t| t.as_str()) {
+            hint.push_str(": ");
+            hint.push_str(expected);
+        }
+        let required = spec
+            .get("required")
+            .and_then(|r| r.as_bool())
+            .unwrap_or(false);
+        if required {
+            hint.push_str(" (required)");
+        }
+    }
+    hint
+}
+
 /// The numbered catalog prompt. One line per capability — the model's
-/// only source of legal capability names.
+/// only source of legal capability names. Schema-carrying capabilities
+/// (D4.5) carry their typed parameter contract inline, so the model
+/// composes inputs that plan validation will accept.
 fn prompt_for(intent: &Intent, catalog: &[CapabilityMetadata]) -> String {
     let mut catalog_lines = String::new();
     for (index, capability) in catalog.iter().enumerate() {
         catalog_lines.push_str(&format!(
-            "{}. {} — {}\n",
+            "{}. {} — {}{}\n",
             index + 1,
             capability.name,
-            capability.description
+            capability.description,
+            parameter_hint(capability)
         ));
     }
     format!(
@@ -399,6 +438,62 @@ mod tests {
         assert!(prompt.contains("organize my downloads"));
         // The schema instruction is present so small models stay on-shape.
         assert!(prompt.contains("\"steps\""));
+    }
+
+    // ---- D4.5: parameter hints for schema-carrying capabilities ----
+
+    fn schema_card(name: &str, schema: serde_json::Value) -> CapabilityMetadata {
+        CapabilityMetadata::new(name, "0.1.0", "schema-carrying test card")
+            .requiring(Scope::new("test"))
+            .with_input_schema(schema)
+    }
+
+    #[test]
+    fn prompt_carries_the_parameter_contract_of_schema_capabilities() {
+        let vision = schema_card(
+            "vision.ask",
+            serde_json::json!({
+                "properties": {
+                    "image": {"type": "array", "required": true},
+                    "question": {"type": "string", "required": true}
+                }
+            }),
+        );
+        let prompt = prompt_for(&Intent::new("what is on this image"), &[vision]);
+        // The contract is inline on the capability's own line: names,
+        // types, and requiredness — the model can compose a conformant
+        // input without guessing.
+        assert!(prompt.contains("image: array (required)"), "{prompt}");
+        assert!(prompt.contains("question: string (required)"), "{prompt}");
+    }
+
+    #[test]
+    fn prompt_shows_optional_parameters_as_not_required() {
+        let transcribe = schema_card(
+            "transcribe.audio",
+            serde_json::json!({
+                "properties": {
+                    "samples": {"type": "array", "required": true},
+                    "sample_rate": {"type": "number", "required": false}
+                }
+            }),
+        );
+        let prompt = prompt_for(&Intent::new("transcribe a clip"), &[transcribe]);
+        assert!(prompt.contains("samples: array (required)"), "{prompt}");
+        // Optional: no "(required)" marker — absence stays legal.
+        assert!(prompt.contains("sample_rate: number"), "{prompt}");
+        assert!(
+            !prompt.contains("sample_rate: number (required)"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn schemaless_capabilities_carry_no_parameter_hint() {
+        let plain = CapabilityMetadata::new("lab.rank", "0.1.0", "no declared contract")
+            .requiring(Scope::new("test"));
+        let prompt = prompt_for(&Intent::new("rank my files"), &[plain]);
+        assert!(!prompt.contains("Parameters:"), "{prompt}");
     }
 
     // ---- parsing ----
@@ -709,6 +804,104 @@ mod tests {
             .expect("fallback resolves the resolvable part");
         let names: Vec<_> = plan.steps.iter().map(|s| s.capability.clone()).collect();
         assert_eq!(names, vec!["search.query"]);
+    }
+
+    // ---- D4.5 integration: the planner composes multimodal steps that
+    // schema-aware validation accepts — against the REAL registered
+    // catalog cards, not fixtures. ----
+
+    /// The multimodal catalog exactly as shell assembly registers it:
+    /// the four model-backed capabilities behind their unavailable
+    /// stubs (degradation is the design; the cards are identical with
+    /// or without a model configured).
+    async fn multimodal_catalog() -> Vec<CapabilityMetadata> {
+        use crate::backend::UnavailableBackend;
+        use crate::capability::{
+            register_transcribe_capability, register_vision_ask_capability,
+            register_vision_ocr_capability,
+        };
+        use soryn_core::{CapabilityRegistry, Scope as CoreScope};
+
+        let registry = Arc::new(CapabilityRegistry::new());
+        let unavailable = || {
+            UnavailableBackend::new(
+                "test-onnx",
+                "none",
+                "test backend",
+                "test stub: no model configured",
+            )
+        };
+        register_transcribe_capability(&registry, Arc::new(unavailable()), CoreScope::new("test"))
+            .expect("transcribe.audio registers");
+        register_vision_ocr_capability(&registry, Arc::new(unavailable()), CoreScope::new("test"))
+            .expect("vision.extract_text registers");
+        register_vision_ask_capability(
+            &registry,
+            Arc::new(unavailable()),
+            Arc::new(unavailable()),
+            Arc::new(crate::SearchService::new()),
+            CoreScope::new("test"),
+        )
+        .expect("vision.ask registers");
+        registry.list().await
+    }
+
+    /// AC 1, planner half: a model-planned vision.ask step (image bytes
+    /// + question) composed over the real registered catalog passes
+    /// schema-aware validation — the planner's output is plannable all
+    /// the way to execution.
+    #[tokio::test]
+    async fn planner_composes_a_valid_vision_ask_plan_over_the_real_catalog() {
+        let catalog = multimodal_catalog().await;
+        let planner = scripted_planner(&[(
+            "vision.ask",
+            serde_json::json!({
+                "image": [137, 80, 78, 71],
+                "question": "what is the total due?"
+            }),
+        )]);
+        let plan = planner
+            .plan(
+                &Intent::new("what is the total due on this screenshot"),
+                &catalog,
+            )
+            .expect("a conformant multimodal plan validates");
+        assert_eq!(plan.steps[0].capability, "vision.ask");
+        assert_eq!(plan.steps[0].input["question"], "what is the total due?");
+    }
+
+    /// AC 1, boundary: the same pipeline rejects a multimodal step that
+    /// misses a required parameter — the model's guess is caught at
+    /// plan time by the schema the card declares, and the run degrades
+    /// to the fallback instead of failing at invoke time.
+    #[tokio::test]
+    async fn planner_degrades_when_a_multimodal_step_misses_its_required_parameter() {
+        let catalog = multimodal_catalog().await;
+        // No question parameter: the vision.ask schema marks it required.
+        let planner = scripted_planner(&[(
+            "vision.ask",
+            serde_json::json!({ "image": [137, 80, 78, 71] }),
+        )]);
+        // Degrade path: the fallback plans from the intent text, which
+        // does not contain "vision.ask" as a token → UnknownIntent —
+        // typed, never a silently-accepted invalid plan.
+        let err = planner
+            .plan(&Intent::new("what is on this image"), &catalog)
+            .expect_err("an invalid multimodal plan must not pass");
+        assert_eq!(err, soryn_core::CoreError::UnknownIntent);
+    }
+
+    /// The prompt the planner sends shows the multimodal parameter
+    /// contract of the real cards — the model never has to guess what
+    /// `vision.ask` takes.
+    #[tokio::test]
+    async fn the_real_multimodal_cards_show_their_parameters_in_the_prompt() {
+        let catalog = multimodal_catalog().await;
+        let prompt = prompt_for(&Intent::new("what is on this image"), &catalog);
+        assert!(prompt.contains("image: array (required)"), "{prompt}");
+        assert!(prompt.contains("question: string (required)"), "{prompt}");
+        // The OCR sibling carries its image contract too.
+        assert!(prompt.contains("vision.extract_text"), "{prompt}");
     }
 
     // ---- egress audit (AC 3) ----
