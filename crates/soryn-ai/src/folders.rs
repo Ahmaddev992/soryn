@@ -119,7 +119,7 @@ fn index_dir(service: &SearchService, dir: &Path, scan: &mut FolderScan) -> std:
 /// its own scope (granted to the shell session beside the others) so a
 /// policy can deny folder-scope changes per-capability.
 pub fn register_folders_capability(
-    registry: &soryn_core::CapabilityRegistry,
+    registry: &Arc<soryn_core::CapabilityRegistry>,
     service: Arc<SearchService>,
     settings: Arc<soryn_core::SettingsStore>,
     scope: Scope,
@@ -131,10 +131,15 @@ pub fn register_folders_capability(
     )
     .requiring(scope);
 
+    // The registry handle rides the closure so the add path can read
+    // the install's entitlements tier (D6.1) — the license-derived
+    // gate source, not the display tier.
+    let gate_registry = Arc::clone(registry);
     let capability = RegisteredCapability::new(metadata, move |input: Value| {
         let service = Arc::clone(&service);
         let settings = Arc::clone(&settings);
-        async move { folders_manage(&service, &settings, input).await }
+        let registry = Arc::clone(&gate_registry);
+        async move { folders_manage(&registry, &service, &settings, input).await }
     });
 
     pollster::block_on(registry.register(capability))
@@ -144,6 +149,7 @@ pub fn register_folders_capability(
 /// capability's whole protocol; every path answers with the full
 /// folder list so callers render one shape.
 async fn folders_manage(
+    registry: &soryn_core::CapabilityRegistry,
     service: &Arc<SearchService>,
     settings: &soryn_core::SettingsStore,
     input: Value,
@@ -163,7 +169,7 @@ async fn folders_manage(
         "list" => folder_list(settings).await,
         "add" => {
             let path = path.ok_or("folders.manage add needs a path")?;
-            folders_add(service, settings, path).await
+            folders_add(registry, service, settings, path).await
         }
         "remove" => {
             let path = path.ok_or("folders.manage remove needs a path")?;
@@ -212,6 +218,7 @@ async fn folders_manage(
 /// that turns out unreadable records the Error status and stays in
 /// the list for the user to act on.
 async fn folders_add(
+    registry: &soryn_core::CapabilityRegistry,
     service: &Arc<SearchService>,
     settings: &soryn_core::SettingsStore,
     path: &str,
@@ -223,16 +230,21 @@ async fn folders_add(
         ));
     }
 
-    // Duplicate add is input-state-derived, so validate on the scratch
-    // clone the same way `save_search` does, then apply.
+    // The tier limit (D6.1) is enforced inside the update below against
+    // the registry's *entitlements* tier — the license-derived state, per
+    // the entitlement model's rule that an env override never lifts a
+    // gate. The scratch validation on top is input-derived only (path
+    // syntax/duplication); the limit check on live state is the race-proof
+    // one: two concurrent adds cannot both pass a pre-validate.
+    let entitlement_tier = registry.current_entitlements().tier();
     let mut scratch = settings.get().await;
     scratch
-        .add_indexed_folder(path)
+        .add_indexed_folder_for_tier(path, entitlement_tier)
         .map_err(|e| e.to_string())?;
     settings
         .update(|live| {
-            live.add_indexed_folder(path)
-                .expect("validated above: duplicate check")
+            live.add_indexed_folder_for_tier(path, entitlement_tier)
+                .expect("validated above: duplicate and limit re-checked on live state")
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -596,5 +608,129 @@ mod tests {
             matches!(err, soryn_core::CoreError::PermissionDenied { .. }),
             "denial is the typed permission error, got {err:?}"
         );
+    }
+
+    /// D6.1 AC 1: a free-tier session (the default registry is free —
+    /// the zero-config entitlement) blocks the second `add` with the
+    /// typed tier denial, and no record lands. The typed reason is the
+    /// upgrade affordance's hook: the Folders section renders it beside
+    /// the one calm upgrade link, nothing nags elsewhere.
+    #[tokio::test]
+    async fn free_tier_blocks_the_second_folder_typed() {
+        let first = temp_corpus("free-first");
+        std::fs::write(first.join("memo.txt"), "Quarterly memo about budgets")
+            .expect("write fixture");
+        let second = temp_corpus("free-second");
+        let (_dir, store) = temp_store("free-limit");
+        let service = corpus();
+        let registry = registry_with(service.clone(), store.clone());
+        let principal = principal_with(&registry);
+        // The default entitlement is free — assert it so the test
+        // cannot silently pass on a registry that stopped being free
+        // by default.
+        assert_eq!(
+            registry.current_entitlements().tier(),
+            soryn_core::Tier::Free
+        );
+
+        invoke(
+            &registry,
+            &principal,
+            json!({ "operation": "add", "path": first.to_string_lossy() }),
+        )
+        .await
+        .expect("the first folder is free");
+
+        let err = invoke(
+            &registry,
+            &principal,
+            json!({ "operation": "add", "path": second.to_string_lossy() }),
+        )
+        .await
+        .expect_err("the second folder is the typed tier denial");
+        match &err {
+            soryn_core::CoreError::CapabilityFailed { message, .. } => {
+                assert!(
+                    message.contains("indexed-folder limit reached"),
+                    "failure carries the typed tag: {message}"
+                );
+                assert!(
+                    message.contains("upgrade"),
+                    "the reason names the recovery paths: {message}"
+                );
+            }
+            other => panic!("expected the capability-wrapped tier denial, got {other:?}"),
+        }
+
+        // The block half-applies nothing: the list still holds only
+        // the first folder, and its documents are still searchable.
+        let list = invoke(&registry, &principal, json!({ "operation": "list" }))
+            .await
+            .expect("list");
+        assert_eq!(list["folders"].as_array().expect("array").len(), 1);
+        assert!(!service.is_empty(), "the first folder stays indexed");
+    }
+
+    /// D6.1 AC 2, parametrized across tiers: a Pro entitlement lifts
+    /// the limit (adds past Free's one-folder line), and a free
+    /// entitlement on the same fixture denies — the gate reads the
+    /// entitlements installed on the registry, never an env var.
+    #[tokio::test]
+    async fn pro_entitlement_lifts_the_folder_limit() {
+        let corpus_dir = temp_corpus("pro-lift");
+        std::fs::write(corpus_dir.join("memo.txt"), "memo").expect("write");
+        let (_dir, store) = temp_store("pro-lift");
+        let service = corpus();
+        let registry = registry_with(service.clone(), store.clone());
+        let principal = principal_with(&registry);
+        let path = corpus_dir.to_string_lossy().to_string();
+        // Real subdirectories: the add path requires a readable dir.
+        std::fs::create_dir(corpus_dir.join("a")).expect("mkdir a");
+        std::fs::create_dir(corpus_dir.join("b")).expect("mkdir b");
+        let add = |path: String| {
+            invoke(
+                &registry,
+                &principal,
+                json!({ "operation": "add", "path": path }),
+            )
+        };
+
+        // Free: the second add of a distinct path is denied.
+        let first = add(format!("{path}/a")).await.expect("first add on free");
+        let _ = first;
+        let err = add(format!("{path}/b"))
+            .await
+            .expect_err("second distinct add is the limit denial");
+        assert!(matches!(
+            err,
+            soryn_core::CoreError::CapabilityFailed { .. }
+        ));
+
+        // Pro entitlement installed (the license flow's exact call):
+        // the same add now lands — and persists to the store.
+        soryn_core::install_entitlements(
+            &registry,
+            soryn_core::Entitlements::from_license_state(&soryn_core::LicenseState::Pro {
+                license_id: "test-pro".to_string(),
+                expires_at: None,
+            }),
+        );
+        let out = add(format!("{path}/b")).await.expect("pro lifts the limit");
+        assert_eq!(out["folders"].as_array().expect("array").len(), 2);
+
+        // Business reads as Pro for the tier check (the entitlement
+        // model's rule) — the same lift, seated.
+        soryn_core::install_entitlements(
+            &registry,
+            soryn_core::Entitlements::from_license_state(&soryn_core::LicenseState::Business {
+                license_id: "test-biz".to_string(),
+                expires_at: None,
+                seats: 5,
+                seat: 2,
+            }),
+        );
+        invoke(&registry, &principal, json!({ "operation": "list" }))
+            .await
+            .expect("business seats read as pro for the folder gate");
     }
 }

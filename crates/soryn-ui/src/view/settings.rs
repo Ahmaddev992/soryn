@@ -311,6 +311,18 @@ impl SettingsView {
         self.folder_notice = notice;
     }
 
+    /// D6.1: whether the current notice is the typed folder-limit
+    /// denial — the Folders section renders its one upgrade affordance
+    /// beside exactly this notice and nowhere else (never nags). The
+    /// match is on the typed tag the settings error formats, arriving
+    /// wrapped in the backend's capability-failure display.
+    pub fn folder_limit_denied(&self) -> bool {
+        self.folder_notice
+            .as_deref()
+            .map(|notice| notice.contains("indexed-folder limit reached"))
+            .unwrap_or(false)
+    }
+
     /// Patch the snapshot's folder list (D2.3): a folder operation's
     /// fresh list lands here without a full snapshot reload. No
     /// snapshot yet (the op raced the boot read) is a no-op — the next

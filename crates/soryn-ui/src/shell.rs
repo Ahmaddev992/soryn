@@ -4335,7 +4335,10 @@ fn settings_section_body<'a>(
         SettingsSection::Folders => {
             // The rows render interactively below (draft input,
             // per-folder controls); the text lines carry the notice
-            // and the honest empty state.
+            // and the honest empty state. The typed folder-limit
+            // denial (D6.1) is the one case that pairs its notice
+            // with the upgrade affordance — one calm link, only when
+            // the tier block is the reason the add failed.
             match (snapshot.folders.is_empty(), state.settings.folder_notice()) {
                 (true, _) => vec![
                     "No folders indexed yet — add one below to give search its scope.".to_string(),
@@ -4397,6 +4400,22 @@ fn settings_section_body<'a>(
     // value rendered comes from the backend snapshot or the draft; a
     // paused row says so beside its status.
     if section == SettingsSection::Folders {
+        // D6.1: the upgrade affordance rides the typed denial — when
+        // the add failed because the tier's folder limit is full, the
+        // section offers exactly one calm deep link to the tier
+        // surface (upgrade or import a license). No toast, no badge,
+        // no repeat: it exists only on this screen, only under this
+        // notice, and it clears with the notice on a clean op.
+        if state.settings.folder_limit_denied() {
+            body = body.push(
+                button(
+                    text("Upgrade to Pro for unlimited folders")
+                        .style(|_| text::Style { color: Some(INK) }),
+                )
+                .on_press(Message::SettingsDeepLink(SettingsSection::TierUpgrade))
+                .padding(6),
+            );
+        }
         body = body.push(
             row![
                 text_input("Directory to index…", state.settings.folder_draft())
@@ -4668,7 +4687,6 @@ mod tests {
         assert_eq!(snapshot.folders, folders);
         assert!(state.settings.folder_notice().is_none());
         assert_eq!(state.settings.folder_draft(), "");
-
         // A failure keeps the draft and surfaces the reason.
         state
             .settings
@@ -4686,6 +4704,44 @@ mod tests {
             .folder_notice()
             .expect("failure notice")
             .contains("not in the indexed-folder list"));
+    }
+
+    /// D6.1 AC 1, the affordance half: the typed folder-limit denial
+    /// sets the Folders section's upgrade-affordance flag (the button
+    /// the section renders under this notice), and a clean op clears
+    /// it with the notice — the affordance never outlives its reason.
+    #[test]
+    fn folder_limit_denial_sets_and_clears_the_upgrade_affordance() {
+        let mut state = shell();
+        assert!(
+            !state.settings.folder_limit_denied(),
+            "no notice, no affordance"
+        );
+
+        // The typed denial lands (the same shape the backend maps the
+        // settings error into) — the affordance flag flips on.
+        state.settings.set_folder_notice(Some(
+            "capability 'folders.manage' failed: indexed-folder limit reached: the \
+             free tier grants 1 indexed folder(s); remove one or upgrade to add more"
+                .to_string(),
+        ));
+        assert!(state.settings.folder_limit_denied());
+
+        // Any other failure keeps the notice but not the affordance —
+        // the link is tied to the tier block, not to failure generally.
+        state.settings.set_folder_notice(Some(
+            "capability 'folders.manage' failed: indexed folder '/nope' is not in \
+             the indexed-folder list"
+                .to_string(),
+        ));
+        assert!(
+            !state.settings.folder_limit_denied(),
+            "non-tier failures get no upsell"
+        );
+
+        // A clean op clears both (the refreshed list is the display).
+        state.settings.set_folder_notice(None);
+        assert!(!state.settings.folder_limit_denied());
     }
 
     /// D2.3: the Folders section is reachable in the settings index —
