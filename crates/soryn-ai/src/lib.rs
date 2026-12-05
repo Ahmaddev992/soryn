@@ -36,6 +36,9 @@ pub mod error;
 /// kill test and the shell's resilience path exercise it).
 pub mod fallback;
 pub mod hybrid;
+/// On-disk index persistence (D2.1): versioned, atomically written
+/// snapshots of the search index in the machine-local data directory.
+pub mod persist;
 /// Pure pre/post-processing math — always compiled; its synthetic tests
 /// are the default-CI proof the pipelines are wired correctly.
 pub mod pipeline;
@@ -76,6 +79,10 @@ pub use embeddings::{StubEmbeddingBackend, VectorIndex};
 pub use error::{AiError, AiResult};
 pub use fallback::FallbackChat;
 pub use hybrid::{Fusion, HybridOutcome, HybridSearch, ScoredHit, Scorer};
+pub use persist::{
+    delete_snapshot, load_snapshot, snapshot_path, write_snapshot_atomic, IndexLoad, IndexSnapshot,
+    INDEX_SNAPSHOT_VERSION, SNAPSHOT_FILE,
+};
 
 #[cfg(feature = "chat")]
 pub use chat::{CandleChatBackend, CandleChatConfig};

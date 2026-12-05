@@ -25,7 +25,19 @@ fn main() -> ExitCode {
 }
 
 fn gui_main() -> iced::Result {
-    let search_service = Arc::new(soryn_ai::SearchService::new());
+    // D2.1: boot from the on-disk index snapshot when one exists. A
+    // corrupt or foreign-version snapshot degrades typed (logged reason,
+    // fresh index, re-index from source paths) — never a failed launch.
+    let (search_service, index_load) = soryn_ai::SearchService::open();
+    match &index_load {
+        soryn_ai::IndexLoad::Loaded(state) => {
+            tracing::info!(docs = state.index.len(), "search index restored from disk");
+        }
+        soryn_ai::IndexLoad::Rebuilt { reason, .. } => {
+            tracing::warn!(%reason, "search index rebuilt from source paths");
+        }
+        soryn_ai::IndexLoad::Absent => {}
+    }
     // Dogfood seed (off by default): `SORYN_DEMO_CORPUS=1` seeds the same
     // scripted documents the headless session uses, so the search pane
     // can be exercised in a live shell before folder indexing ships.

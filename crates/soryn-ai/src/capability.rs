@@ -16,6 +16,7 @@
 //! `shell.ui`) — and the shell grants its session the scopes it drives.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use serde_json::{json, Value};
@@ -34,7 +35,9 @@ use crate::bm25::{Bm25Index, ScoredMatch};
 use crate::config::ModelDirs;
 use crate::content_type::{content_type, ContentType};
 use crate::embeddings::StubEmbeddingBackend;
+use crate::error::{AiError, AiResult};
 pub use crate::hybrid::ScoredHit;
+use crate::persist::{IndexLoad, IndexSnapshot};
 
 /// Registry name the shell drives.
 pub const SEARCH_CAPABILITY: &str = "search.query";
@@ -107,11 +110,20 @@ pub struct DocMeta {
 
 /// The search state behind the capability: the lexical index the corpus
 /// is added to, shared by `Arc` across the registry handler.
+///
+/// Persistence (D2.1): the service can boot from a snapshot in the data
+/// directory ([`SearchService::open_at`]) and save itself back
+/// ([`SearchService::save_at`]). The vector side's stored embeddings
+/// live here too, so a snapshot carries both retrieval sides.
 pub struct SearchService {
     index: RwLock<Bm25Index>,
     /// Doc metadata by id; `add_document` resets an entry to defaults
     /// (a re-indexed doc without meta no longer carries the old date).
     meta: RwLock<HashMap<String, DocMeta>>,
+    /// Stored embedding vectors by doc id (the vector side's state).
+    /// Docs are indexed lexically even when this map has no entry for
+    /// them — embedding is a later, budgeted step (D2.5).
+    vectors: RwLock<HashMap<String, Vec<f32>>>,
     default_limit: usize,
 }
 
@@ -126,8 +138,115 @@ impl SearchService {
         Self {
             index: RwLock::new(Bm25Index::new()),
             meta: RwLock::new(HashMap::new()),
+            vectors: RwLock::new(HashMap::new()),
             default_limit: 10,
         }
+    }
+
+    /// Boot from the snapshot in `data_dir`, logging any rebuild reason.
+    /// Absent or unusable snapshot: a fresh, empty service — the caller
+    /// re-indexes from source paths (the "user notified" half of the AC
+    /// is the returned outcome; the shell surfaces it).
+    pub fn open_at(data_dir: &Path) -> (Arc<Self>, IndexLoad) {
+        match crate::persist::load_snapshot(data_dir) {
+            IndexLoad::Loaded(state) => {
+                let service = Self::from_loaded(state.clone());
+                (Arc::new(service), IndexLoad::Loaded(state))
+            }
+            IndexLoad::Absent => (Arc::new(Self::new()), IndexLoad::Absent),
+            IndexLoad::Rebuilt {
+                reason,
+                found_version,
+            } => {
+                // load_snapshot already warned; construct the empty
+                // service the rebuild path re-indexes into.
+                (
+                    Arc::new(Self::new()),
+                    IndexLoad::Rebuilt {
+                        reason,
+                        found_version,
+                    },
+                )
+            }
+        }
+    }
+
+    /// The default data directory, mirroring `soryn-core`'s config-path
+    /// conventions: `SORYN_INDEX_DIR` when set, else the directory of
+    /// the resolved `soryn.toml` (exe-adjacent first, then cwd). CI and
+    /// tests point at an explicit directory through the env.
+    pub fn default_data_dir() -> PathBuf {
+        if let Some(dir) = std::env::var_os("SORYN_INDEX_DIR") {
+            return PathBuf::from(dir);
+        }
+        crate::config::default_config_path()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// Boot from the default data directory.
+    pub fn open() -> (Arc<Self>, IndexLoad) {
+        Self::open_at(&Self::default_data_dir())
+    }
+
+    /// Persist the current state to `data_dir` atomically and
+    /// versioned. Call after ingest batches settle (D2.2 adds the
+    /// debounced watch wiring; the boot path saves on graceful exit).
+    pub fn save_at(&self, data_dir: &Path) -> AiResult<()> {
+        let (index, meta, vectors) = (
+            self.index.read().expect("search index mutex poisoned"),
+            self.meta.read().expect("search meta mutex poisoned"),
+            self.vectors.read().expect("search vectors mutex poisoned"),
+        );
+        let snapshot = IndexSnapshot::from_state(&index, &meta, &vectors);
+        crate::persist::write_snapshot_atomic(&crate::persist::snapshot_path(data_dir), &snapshot)
+    }
+
+    /// Reconstruct the service from already-loaded state — `open_at`'s
+    /// build step, factored out for tests.
+    fn from_loaded(state: crate::persist::IndexState) -> Self {
+        Self {
+            index: RwLock::new(state.index),
+            meta: RwLock::new(state.meta),
+            vectors: RwLock::new(state.vectors),
+            default_limit: 10,
+        }
+    }
+
+    /// The last load/save outcome, for the health surface (D2.4): the
+    /// doc count the snapshot carried.
+    pub fn len(&self) -> usize {
+        self.index
+            .read()
+            .expect("search index mutex poisoned")
+            .len()
+    }
+
+    /// Whether the corpus is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Store an embedding vector for an already-indexed doc. Unknown
+    /// doc ids are rejected typed — a vector without a document is a
+    /// bug, not data.
+    pub fn store_vector(&self, doc_id: &str, vector: Vec<f32>) -> AiResult<()> {
+        if !self
+            .index
+            .read()
+            .expect("search index mutex poisoned")
+            .contains(doc_id)
+        {
+            return Err(AiError::InvalidInput(format!(
+                "cannot store a vector for unindexed doc `{doc_id}`"
+            )));
+        }
+        self.vectors
+            .write()
+            .expect("search vectors mutex poisoned")
+            .insert(doc_id.to_owned(), vector);
+        Ok(())
     }
 
     /// Index one document. `doc_id` is what hits show as their path (or
@@ -137,7 +256,8 @@ impl SearchService {
     }
 
     /// Index one document with metadata (D7.2 date filters). A re-index
-    /// replaces both text and metadata exactly.
+    /// replaces both text and metadata exactly, and drops any stored
+    /// vector for the doc — the new text invalidates the old embedding.
     pub fn add_document_with_meta(&self, doc_id: impl Into<String>, text: &str, meta: DocMeta) {
         let doc_id = doc_id.into();
         self.index
@@ -147,7 +267,29 @@ impl SearchService {
         self.meta
             .write()
             .expect("search meta mutex poisoned")
-            .insert(doc_id, meta);
+            .insert(doc_id.clone(), meta);
+        self.vectors
+            .write()
+            .expect("search vectors mutex poisoned")
+            .remove(&doc_id);
+    }
+
+    /// Remove a document from every side of the index.
+    pub fn remove_document(&self, doc_id: &str) -> bool {
+        let removed = self
+            .index
+            .write()
+            .expect("search index mutex poisoned")
+            .remove_document(doc_id);
+        self.meta
+            .write()
+            .expect("search meta mutex poisoned")
+            .remove(doc_id);
+        self.vectors
+            .write()
+            .expect("search vectors mutex poisoned")
+            .remove(doc_id);
+        removed
     }
 
     /// Query the corpus: up to `limit` hits, best first. An empty index
@@ -1572,5 +1714,263 @@ mod tests {
             .expect("one-shot answers");
         assert_eq!(out["deltas"], json!(4));
         assert_eq!(out["reply"], json!(" tok0 tok1 tok2 tok3"));
+    }
+
+    // ---- D2.1: on-disk index persistence ----
+
+    fn unique_tmp_dir(label: &str) -> std::path::PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "soryn-d21-{}-{}-{}",
+            label,
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn persistence_corpus(service: &SearchService) {
+        service.add_document_with_meta(
+            "~/scans/invoice-0012.pdf",
+            "Invoice 0012 from Acme Corp, total due 1500, due March 3",
+            DocMeta {
+                modified: Some(1_700_000_100),
+            },
+        );
+        service.add_document(
+            "~/notes/lisbon.txt",
+            "Vacation photos from Lisbon and Porto",
+        );
+        service.add_document("~/notes/budget.txt", "Total vacation budget for October");
+        service
+            .store_vector("~/notes/lisbon.txt", vec![0.5, -0.1, 0.25])
+            .expect("vector for indexed doc");
+    }
+
+    /// AC (1): the index survives a save → open cycle with identical
+    /// query results — the restart golden contract, service-level.
+    /// Queries run through the same `query_filtered` path the
+    /// capability serves, so ranking, scores, matched terms, and the
+    /// date-skip counter must all be bit-identical (the sorted-term
+    /// accumulation in `search_with_terms` makes the floats stable).
+    #[test]
+    fn index_survives_restart_with_identical_query_results() {
+        let dir = unique_tmp_dir("golden");
+        let queries = [
+            ("invoice due", 10, None),
+            ("vacation", 1, None),
+            ("invoice vacation total", 10, None),
+            (
+                "vacation budget",
+                10,
+                Some(SearchFilters {
+                    directory: Some("~/notes".to_owned()),
+                    ..SearchFilters::default()
+                }),
+            ),
+        ];
+
+        let first = SearchService::new();
+        persistence_corpus(&first);
+        let pre: Vec<_> = queries
+            .iter()
+            .map(|(q, limit, f)| first.query_filtered(q, *limit, f.as_ref()))
+            .collect();
+        first.save_at(&dir).expect("save snapshot");
+
+        // "Restart": a brand-new service loading from disk.
+        let (second, load) = SearchService::open_at(&dir);
+        assert!(
+            matches!(load, IndexLoad::Loaded(_)),
+            "restart must load, got {load:?}"
+        );
+        let post: Vec<_> = queries
+            .iter()
+            .map(|(q, limit, f)| second.query_filtered(q, *limit, f.as_ref()))
+            .collect();
+        assert_eq!(pre, post, "query results must be identical across restart");
+
+        // Vector side and metadata survive too.
+        assert_eq!(
+            second.query_filtered("vacation", 10, None).0.len(),
+            2,
+            "all docs restored"
+        );
+        assert_eq!(second.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC (1) at the capability boundary: a service booted from a
+    /// snapshot serves `search.query` with the same hits the
+    /// pre-restart service served through the registry.
+    #[tokio::test]
+    async fn restart_capability_answers_identically_through_the_registry() {
+        let dir = unique_tmp_dir("cap-golden");
+        let scope = Scope::new(TEST_SCOPE);
+
+        let before = Arc::new(SearchService::new());
+        persistence_corpus(&before);
+        let registry_before = Arc::new(CapabilityRegistry::new());
+        register_search_capability(&registry_before, Arc::clone(&before), scope.clone())
+            .expect("register");
+        let user = Principal::new("test-user");
+        soryn_core::grant_scope(&registry_before, user.clone(), scope.clone());
+        let pre = registry_before
+            .invoke(
+                SEARCH_CAPABILITY,
+                &user,
+                json!({ "query": "invoice due", "limit": 10 }),
+            )
+            .await
+            .expect("pre-restart query");
+        before.save_at(&dir).expect("save");
+
+        let (after, _) = SearchService::open_at(&dir);
+        let registry_after = Arc::new(CapabilityRegistry::new());
+        register_search_capability(&registry_after, Arc::clone(&after), scope.clone())
+            .expect("register");
+        soryn_core::grant_scope(&registry_after, user.clone(), scope.clone());
+        let post = registry_after
+            .invoke(
+                SEARCH_CAPABILITY,
+                &user,
+                json!({ "query": "invoice due", "limit": 10 }),
+            )
+            .await
+            .expect("post-restart query");
+
+        assert_eq!(
+            pre, post,
+            "capability output must be identical across restart"
+        );
+        assert!(
+            !pre["hits"].as_array().expect("hits").is_empty(),
+            "the golden query must actually hit"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC (2) fault injection: a truncated snapshot degrades typed —
+    /// `open_at` returns `Rebuilt` with the reason, hands back a working
+    /// (empty) service, and never panics. No data is lost: the source
+    /// files were never touched, only the derived index.
+    #[test]
+    fn corrupt_snapshot_degrades_typed_to_a_rebuilt_service() {
+        let dir = unique_tmp_dir("corrupt");
+        let service = SearchService::new();
+        persistence_corpus(&service);
+        service.save_at(&dir).expect("save");
+
+        let path = crate::persist::snapshot_path(&dir);
+        let bytes = std::fs::read(&path).expect("read snapshot");
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).expect("truncate");
+
+        let (rebuilt, load) = SearchService::open_at(&dir);
+        match load {
+            IndexLoad::Rebuilt { reason, .. } => {
+                assert!(
+                    reason.contains("corrupt"),
+                    "reason names the fault: {reason}"
+                );
+            }
+            other => panic!("expected Rebuilt, got {other:?}"),
+        }
+        assert!(
+            rebuilt.is_empty(),
+            "rebuilt service starts empty for re-index"
+        );
+        // The service still works: the re-index path can add into it.
+        rebuilt.add_document("~/scans/invoice-0012.pdf", "Invoice 0012 from Acme Corp");
+        assert_eq!(rebuilt.query("invoice", 10).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC (3): a snapshot written by a foreign version rebuilds with a
+    /// logged reason carrying the found version.
+    #[test]
+    fn foreign_version_snapshot_rebuilds_with_logged_reason() {
+        let dir = unique_tmp_dir("version");
+        let service = SearchService::new();
+        persistence_corpus(&service);
+        service.save_at(&dir).expect("save");
+
+        let path = crate::persist::snapshot_path(&dir);
+        let mut snapshot: IndexSnapshot =
+            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("parse");
+        snapshot.version = crate::persist::INDEX_SNAPSHOT_VERSION + 7;
+        std::fs::write(&path, serde_json::to_vec(&snapshot).expect("re-serialize"))
+            .expect("write bumped");
+
+        let (_, load) = SearchService::open_at(&dir);
+        match load {
+            IndexLoad::Rebuilt {
+                reason,
+                found_version,
+            } => {
+                assert_eq!(
+                    found_version,
+                    Some(crate::persist::INDEX_SNAPSHOT_VERSION + 7)
+                );
+                assert!(reason.contains("rebuilding from source paths"));
+            }
+            other => panic!("expected Rebuilt, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A re-indexed document drops its stored vector (the old embedding
+    /// no longer describes the text) — the snapshot must never carry the
+    /// stale pair back.
+    #[test]
+    fn reindexing_drops_the_stale_vector() {
+        let service = SearchService::new();
+        service.add_document("doc", "original text about invoices");
+        service.store_vector("doc", vec![1.0, 2.0]).expect("store");
+
+        service.add_document("doc", "completely different words now");
+        let dir = unique_tmp_dir("stale-vector");
+        service.save_at(&dir).expect("save");
+        let (_, load) = SearchService::open_at(&dir);
+        match load {
+            IndexLoad::Loaded(state) => {
+                assert!(
+                    !state.vectors.contains_key("doc"),
+                    "stale vector must not survive a re-index"
+                );
+            }
+            other => panic!("expected Loaded, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A vector for an unindexed doc is rejected typed — a vector
+    /// without a document is a bug, never stored.
+    #[test]
+    fn store_vector_rejects_unknown_docs() {
+        let service = SearchService::new();
+        let err = service
+            .store_vector("ghost", vec![1.0])
+            .expect_err("unknown doc rejected");
+        assert!(err.to_string().contains("ghost"));
+    }
+
+    /// Removal clears all three sides, and the snapshot reflects it.
+    #[test]
+    fn remove_document_clears_every_side() {
+        let service = SearchService::new();
+        persistence_corpus(&service);
+        assert!(service.remove_document("~/notes/lisbon.txt"));
+        assert!(
+            !service.remove_document("~/notes/lisbon.txt"),
+            "second remove is a no-op"
+        );
+
+        let dir = unique_tmp_dir("remove");
+        service.save_at(&dir).expect("save");
+        let (reloaded, _) = SearchService::open_at(&dir);
+        assert!(reloaded.query("lisbon", 10).is_empty());
+        assert_eq!(reloaded.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
