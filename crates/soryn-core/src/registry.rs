@@ -102,8 +102,9 @@ impl CapabilityRegistry {
     /// The user-policy handle (0.4 D6.2), for assembly and the settings
     /// bridge to install the authored policy into. Read side is
     /// `current_user_policy`.
-    pub fn user_policy(&self) -> Arc<std::sync::RwLock<Option<crate::capability_policy::UserPolicy>>>
-    {
+    pub fn user_policy(
+        &self,
+    ) -> Arc<std::sync::RwLock<Option<crate::capability_policy::UserPolicy>>> {
         Arc::clone(&self.user_policy)
     }
 
@@ -202,9 +203,7 @@ impl CapabilityRegistry {
                             pattern: entry.capability.clone(),
                         });
                     }
-                    crate::capability_policy::PolicyEffect::Ask
-                        if !self.ask_approved(name) =>
-                    {
+                    crate::capability_policy::PolicyEffect::Ask if !self.ask_approved(name) => {
                         return Err(CoreError::CapabilityPolicyAsk {
                             capability: name.to_string(),
                         });
@@ -761,10 +760,12 @@ mod tests {
         capability: &str,
         effect: crate::capability_policy::PolicyEffect,
     ) -> crate::capability_policy::UserPolicy {
-        crate::capability_policy::UserPolicy::new(vec![crate::capability_policy::CapabilityPolicyEntry {
-            capability: capability.to_string(),
-            effect,
-        }])
+        crate::capability_policy::UserPolicy::new(vec![
+            crate::capability_policy::CapabilityPolicyEntry {
+                capability: capability.to_string(),
+                effect,
+            },
+        ])
     }
 
     /// The user's deny effect blocks the invocation at the shared gate —
@@ -787,14 +788,23 @@ mod tests {
             .unwrap();
         let user = Principal::new("user");
         grant_scope(&registry, user.clone(), Scope::new("test.echo"));
-        install_user_policy(&registry, Some(user_policy("test.echo", crate::capability_policy::PolicyEffect::Deny)));
+        install_user_policy(
+            &registry,
+            Some(user_policy(
+                "test.echo",
+                crate::capability_policy::PolicyEffect::Deny,
+            )),
+        );
 
         let err = registry
             .invoke("test.echo", &user, json!(null))
             .await
             .unwrap_err();
         match err {
-            CoreError::CapabilityPolicyDenied { capability, pattern } => {
+            CoreError::CapabilityPolicyDenied {
+                capability,
+                pattern,
+            } => {
                 assert_eq!(capability, "test.echo");
                 assert_eq!(pattern, "test.echo");
             }
@@ -825,7 +835,13 @@ mod tests {
         registry.register(echo_capability()).await.unwrap();
         let user = Principal::new("user");
         grant_scope(&registry, user.clone(), Scope::new("test.echo"));
-        install_user_policy(&registry, Some(user_policy("test.echo", crate::capability_policy::PolicyEffect::Ask)));
+        install_user_policy(
+            &registry,
+            Some(user_policy(
+                "test.echo",
+                crate::capability_policy::PolicyEffect::Ask,
+            )),
+        );
 
         // Ask: refused typed, handler never ran.
         assert!(matches!(
@@ -861,10 +877,13 @@ mod tests {
         let user = Principal::new("user");
         grant_scope(&registry, user.clone(), Scope::new("test.echo"));
         install_policy(&registry, Some(deny_all("test.echo")));
-        install_user_policy(&registry, Some(user_policy(
-            "test.echo",
-            crate::capability_policy::PolicyEffect::Allow,
-        )));
+        install_user_policy(
+            &registry,
+            Some(user_policy(
+                "test.echo",
+                crate::capability_policy::PolicyEffect::Allow,
+            )),
+        );
 
         let err = registry
             .invoke("test.echo", &user, json!(null))
@@ -884,7 +903,13 @@ mod tests {
         registry.register(echo_capability()).await.unwrap();
         let user = Principal::new("user");
         grant_scope(&registry, user.clone(), Scope::new("test.echo"));
-        install_user_policy(&registry, Some(user_policy("fs.*", crate::capability_policy::PolicyEffect::Deny)));
+        install_user_policy(
+            &registry,
+            Some(user_policy(
+                "fs.*",
+                crate::capability_policy::PolicyEffect::Deny,
+            )),
+        );
 
         registry
             .invoke("test.echo", &user, json!(null))

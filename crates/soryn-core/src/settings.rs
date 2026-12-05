@@ -1968,8 +1968,11 @@ mod tests {
         let store = SettingsStore::open_at(&path).expect("fresh store");
         store
             .update(|s| {
-                s.set_capability_policy("chat.respond", crate::capability_policy::PolicyEffect::Ask)
-                    .expect("set");
+                s.set_capability_policy(
+                    "chat.respond",
+                    crate::capability_policy::PolicyEffect::Ask,
+                )
+                .expect("set");
                 s.set_capability_policy("fs.*", crate::capability_policy::PolicyEffect::Deny)
                     .expect("set");
             })
@@ -1992,10 +1995,7 @@ mod tests {
         // Update: setting an existing name replaces its effect.
         let mut edited = reloaded;
         edited
-            .set_capability_policy(
-                "chat.respond",
-                crate::capability_policy::PolicyEffect::Deny,
-            )
+            .set_capability_policy("chat.respond", crate::capability_policy::PolicyEffect::Deny)
             .expect("upsert");
         assert_eq!(edited.capability_policies().len(), 2);
         assert_eq!(
@@ -2047,15 +2047,15 @@ mod tests {
             .expect("save");
         let mut scratch = store.get().await;
         let err = scratch
-            .set_capability_policy(
-                "cap.overflow",
-                crate::capability_policy::PolicyEffect::Deny,
-            )
+            .set_capability_policy("cap.overflow", crate::capability_policy::PolicyEffect::Deny)
             .unwrap_err();
         assert!(
             err.to_string().contains("full"),
             "the cap denial names the cap: {err}"
         );
-        assert_eq!(store.get().await.capability_policies().len(), CAPABILITY_POLICIES_CAP);
+        assert_eq!(
+            store.get().await.capability_policies().len(),
+            CAPABILITY_POLICIES_CAP
+        );
     }
 }

@@ -114,12 +114,16 @@ impl CapabilityBridge for RegistryAutomationBridge {
         // pcall-match one tag (`automation.denied`) for the whole gate.
         match pollster::block_on(self.registry.invoke(name, &self.principal, input)) {
             Ok(output) => Ok(output),
-            // Scope and tier denials are the same gate from the script's
-            // seat: one typed refusal shape (`automation.denied`) covers
-            // both, so scripts pcall-match one tag for the whole gate.
-            Err(CoreError::PermissionDenied { .. }) | Err(CoreError::TierDenied { .. }) => {
-                Err(BridgeError::Denied(capability))
-            }
+            // Scope, tier, and now user-policy denials (0.4 D6.2) are the
+            // same gate from the script's seat: one typed refusal shape
+            // (`automation.denied`) covers all of them, so scripts
+            // pcall-match one tag for the whole gate. The user policy's
+            // ask blocks the run until the session approval exists — the
+            // same refusal, for the same reason: not granted right now.
+            Err(CoreError::PermissionDenied { .. })
+            | Err(CoreError::TierDenied { .. })
+            | Err(CoreError::CapabilityPolicyDenied { .. })
+            | Err(CoreError::CapabilityPolicyAsk { .. }) => Err(BridgeError::Denied(capability)),
             Err(other) => Err(BridgeError::Failed {
                 capability,
                 action: action.to_string(),
@@ -322,6 +326,46 @@ mod tests {
         match outcome {
             Err(BridgeError::Denied(capability)) => assert_eq!(capability, Capability::Ai),
             other => panic!("expected a typed denial, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn automation_user_policy_deny_blocks_the_run_typed() {
+        // 0.4 D6.2 AC: the user's own deny policy blocks the automation
+        // path like every other transport — the registry gate refuses,
+        // and the bridge maps it to the same typed `automation.denied`
+        // the script pcall-matches. Granted scope changes nothing: the
+        // policy deny sits ahead of the scope check by design.
+        let root = std::env::temp_dir().join("soryn-e2e-bridge-user-policy");
+        std::fs::create_dir_all(&root).unwrap();
+        let registry = demo_registry(root.to_str().unwrap(), root.join("x.txt").to_str().unwrap());
+        let principal = Principal::new("soryn.shell");
+        let bridge = Arc::new(RegistryAutomationBridge::new(
+            Arc::clone(&registry),
+            principal.clone(),
+            BTreeMap::from([("invoice-summary".to_string(), vec![Capability::Ai])]),
+        ));
+        grant(&registry, &principal, "lab.usage_analytics");
+        soryn_core::install_user_policy(
+            &registry,
+            Some(soryn_core::UserPolicy::new(vec![
+                soryn_core::CapabilityPolicyEntry {
+                    capability: "lab.*".to_string(),
+                    effect: soryn_core::PolicyEffect::Deny,
+                },
+            ])),
+        );
+
+        let outcome = bridge.invoke(
+            "invoice-summary",
+            Capability::Ai,
+            "capability",
+            json!({ "capability": "lab.usage_analytics", "input": {} }),
+        );
+        match outcome {
+            Err(BridgeError::Denied(capability)) => assert_eq!(capability, Capability::Ai),
+            other => panic!("expected the typed automation denial, got {other:?}"),
         }
         std::fs::remove_dir_all(&root).ok();
     }

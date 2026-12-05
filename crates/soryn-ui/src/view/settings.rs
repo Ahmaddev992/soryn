@@ -50,23 +50,28 @@ pub enum SettingsSection {
     /// approvals, their revocations, and every open prompt, each with
     /// its approve/revoke action.
     PermissionGrants,
+    /// Capability policies (0.4 D6.2) — the user's per-capability
+    /// allow/deny/ask editor, with the export/import riding the
+    /// Backup section's signed transfer.
+    Capabilities,
 }
 
 impl SettingsSection {
     /// Every section, in display/index order.
-    pub const ALL: [SettingsSection; 9] = [
+    pub const ALL: [SettingsSection; 10] = [
         SettingsSection::TierUpgrade,
         SettingsSection::Catalog,
         SettingsSection::Presets,
         SettingsSection::AnalyticsPrivacy,
         SettingsSection::Folders,
+        SettingsSection::Capabilities,
         SettingsSection::LabEndpoint,
         SettingsSection::Backup,
         SettingsSection::AutomationAudit,
         SettingsSection::PermissionGrants,
     ];
 
-    /// The section's index label as the view renders it (`1.` … `9.`).
+    /// The section's index label as the view renders it (`1.` … `10.`).
     pub fn index_number(self) -> usize {
         Self::ALL
             .iter()
@@ -87,6 +92,7 @@ impl SettingsSection {
             SettingsSection::Backup => "Backup & migration",
             SettingsSection::AutomationAudit => "Automation audit",
             SettingsSection::PermissionGrants => "Permissions",
+            SettingsSection::Capabilities => "Capability policies",
         }
     }
 
@@ -104,6 +110,7 @@ impl SettingsSection {
             SettingsSection::Backup => "SORYN_CONFIG moves the settings file and the machine-local export key together; SORYN_LICENSE_PUBKEY stays license-side and is never read here",
             SettingsSection::AutomationAudit => "SORYN_CONFIG moves the whole soryn.toml and the machine-local audit log beside it (the trail lives in automations/audit.jsonl)",
             SettingsSection::PermissionGrants => "SORYN_CONFIG moves the whole soryn.toml (the grant list lives in its [settings] section); grants never ride the signed export",
+            SettingsSection::Capabilities => "SORYN_CONFIG moves the whole soryn.toml (the policy list lives in its [settings] section); policy export/import rides the Backup section's signed transfer",
         }
     }
 
@@ -132,6 +139,9 @@ impl SettingsSection {
             }
             SettingsSection::PermissionGrants => {
                 "the grant list: each automation/plugin's remembered approval, open prompt, or revocation, with approve/revoke actions"
+            }
+            SettingsSection::Capabilities => {
+                "capability policy editor: allow, deny, or ask per capability, carried by the signed backup"
             }
         }
     }
@@ -169,6 +179,11 @@ pub struct SettingsSnapshot {
     /// subject — a remembered approval, an open prompt, or a
     /// revocation tombstone. Empty is the honest no-grants state.
     pub grants: Vec<GrantRowSnapshot>,
+    /// The capability policies (0.4 D6.2): the user's authored
+    /// entries, in stored order (the order the gate evaluates in).
+    /// Empty is the honest zero-policy state — every capability is
+    /// governed by the ordinary gates, as before.
+    pub policies: Vec<PolicyRowSnapshot>,
 }
 
 /// One permission grant as the permissions section renders it (D6.3).
@@ -183,6 +198,17 @@ pub struct GrantRowSnapshot {
     pub scopes: Vec<String>,
     /// `granted`, `revoked`, or `prompt-open`.
     pub status: String,
+}
+
+/// One capability policy as the editor renders it (0.4 D6.2). The
+/// effect arrives as its wire word (`allow`/`deny`/`ask`) — the same
+/// string the settings file and the denial messages use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyRowSnapshot {
+    /// The capability name (exact, or a trailing-`*` glob).
+    pub capability: String,
+    /// The authored effect's wire word.
+    pub effect: String,
 }
 
 /// One automation run as the audit section renders it (D3.5). The
@@ -261,6 +287,12 @@ pub struct SettingsView {
     /// The Permissions section's last operation outcome line (D6.3):
     /// a typed failure reason, or None after a clean op.
     grant_notice: Option<String>,
+    /// The Capabilities section's name draft (0.4 D6.2) — the user's
+    /// in-progress typing, not backend state, like the folder draft.
+    policy_draft: String,
+    /// The Capabilities section's last operation outcome line: a typed
+    /// failure reason, or None after a clean op.
+    policy_notice: Option<String>,
 }
 
 impl SettingsView {
@@ -342,6 +374,28 @@ impl SettingsView {
         self.folder_notice = notice;
     }
 
+    /// The Capabilities section's name draft (0.4 D6.2).
+    pub fn policy_draft(&self) -> &str {
+        &self.policy_draft
+    }
+
+    /// Record the user's capability-name typing.
+    pub fn set_policy_draft(&mut self, draft: String) {
+        self.policy_draft = draft;
+    }
+
+    /// The Capabilities section's last operation outcome line, if any.
+    pub fn policy_notice(&self) -> Option<&str> {
+        self.policy_notice.as_deref()
+    }
+
+    /// Record a policy-operation outcome. A clean op clears the
+    /// notice — the refreshed rows are the success display; a failure
+    /// renders its typed reason.
+    pub fn set_policy_notice(&mut self, notice: Option<String>) {
+        self.policy_notice = notice;
+    }
+
     /// D6.1: whether the current notice is the typed folder-limit
     /// denial — the Folders section renders its one upgrade affordance
     /// beside exactly this notice and nowhere else (never nags). The
@@ -386,6 +440,15 @@ impl SettingsView {
             snapshot.grants = grants;
         }
     }
+
+    /// 0.4 D6.2: a policy operation's fresh list landed — same
+    /// discipline as the folder list: a clean op IS the refresh, so
+    /// the rows update without a full snapshot re-read.
+    pub fn policies_updated(&mut self, policies: Vec<PolicyRowSnapshot>) {
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.policies = policies;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -395,12 +458,16 @@ mod tests {
     #[test]
     fn index_lists_every_section_in_order() {
         let sections = SettingsSection::ALL;
-        assert_eq!(sections.len(), 9);
+        assert_eq!(sections.len(), 10);
         assert_eq!(sections[0], SettingsSection::TierUpgrade);
         assert_eq!(sections[4], SettingsSection::Folders);
-        assert_eq!(sections[6], SettingsSection::Backup);
-        assert_eq!(sections[7], SettingsSection::AutomationAudit);
-        assert_eq!(sections[8], SettingsSection::PermissionGrants);
+        // 0.4 D6.2: the capability-policy editor sits between the
+        // folder scope and the lab endpoint.
+        assert_eq!(sections[5], SettingsSection::Capabilities);
+        assert_eq!(sections[6], SettingsSection::LabEndpoint);
+        assert_eq!(sections[7], SettingsSection::Backup);
+        assert_eq!(sections[8], SettingsSection::AutomationAudit);
+        assert_eq!(sections[9], SettingsSection::PermissionGrants);
         // Index numbers are 1-based and complete.
         for (position, section) in sections.iter().enumerate() {
             assert_eq!(section.index_number(), position + 1);
@@ -451,6 +518,7 @@ mod tests {
             folders: Vec::new(),
             audit: Vec::new(),
             grants: Vec::new(),
+            policies: Vec::new(),
         });
         let snapshot = view.snapshot().expect("snapshot loaded");
         assert_eq!(snapshot.theme.as_deref(), Some("calm"));
@@ -482,6 +550,7 @@ mod tests {
             folders: Vec::new(),
             audit: rows.clone(),
             grants: Vec::new(),
+            policies: Vec::new(),
         });
         let snapshot = view.snapshot().expect("snapshot loaded");
         assert_eq!(snapshot.audit, rows);
@@ -510,6 +579,31 @@ mod tests {
         // A clean operation clears the notice.
         view.set_folder_notice(None);
         assert!(view.folder_notice().is_none());
+    }
+
+    /// 0.4 D6.2: the Capabilities section's draft and notice state —
+    /// the same draft discipline as the folder section: typing
+    /// persists across snapshot refreshes, a clean operation clears
+    /// the notice, a failure renders its typed reason.
+    #[test]
+    fn policy_draft_and_notice_round_trip() {
+        let mut view = SettingsView::new();
+        assert_eq!(view.policy_draft(), "");
+        assert!(view.policy_notice().is_none());
+
+        view.set_policy_draft("chat.respond".to_string());
+        assert_eq!(view.policy_draft(), "chat.respond");
+
+        view.set_policy_notice(Some(
+            "invalid capability policy: capability policy needs a capability name".into(),
+        ));
+        assert!(view
+            .policy_notice()
+            .expect("notice set")
+            .contains("needs a capability name"));
+
+        view.set_policy_notice(None);
+        assert!(view.policy_notice().is_none());
     }
 
     #[test]

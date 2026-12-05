@@ -95,7 +95,9 @@ impl CapabilityPolicyEntry {
 pub enum UserPolicyError {
     #[error("capability policy needs a capability name")]
     BlankCapability,
-    #[error("capability policy for '{0}' already exists — replace it instead of adding a duplicate")]
+    #[error(
+        "capability policy for '{0}' already exists — replace it instead of adding a duplicate"
+    )]
     Duplicate(String),
     #[error("capability policy list is full: {CAPABILITY_POLICIES_CAP} entries is the cap")]
     ListFull,
@@ -120,12 +122,12 @@ impl UserPolicy {
     /// The first entry that names `capability` (exact or trailing-`*`
     /// glob), if any. Order is the stored order — the author's.
     pub fn decides(&self, capability: &str) -> Option<&CapabilityPolicyEntry> {
-        self.entries.iter().find(|entry| {
-            match entry.capability.strip_suffix('*') {
+        self.entries
+            .iter()
+            .find(|entry| match entry.capability.strip_suffix('*') {
                 Some(prefix) => capability.starts_with(prefix),
                 None => entry.capability == capability,
-            }
-        })
+            })
     }
 
     /// The entries as stored (for the editor to render).
