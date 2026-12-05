@@ -102,12 +102,19 @@ impl SearchFilters {
 }
 
 /// Metadata recorded for one indexed document alongside its text.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct DocMeta {
     /// File modification date (unix seconds), when the caller knows it.
     /// `None` means the date is unknown — date filters exclude the doc
     /// and report the exclusion.
     pub modified: Option<i64>,
+    /// File size in bytes, when the caller knows it (D5.1 `size:`
+    /// predicates). `None` means the size is unknown — size predicates
+    /// exclude the doc.
+    pub size_bytes: Option<u64>,
+    /// User-assigned tags (D5.1 `tag:` predicates). Stored normalized
+    /// (trimmed, lowercase) — `set_tags` normalizes on the way in.
+    pub tags: Vec<String>,
 }
 
 /// The search state behind the capability: the lexical index the corpus
@@ -122,6 +129,9 @@ pub struct SearchService {
     /// Doc metadata by id; `add_document` resets an entry to defaults
     /// (a re-indexed doc without meta no longer carries the old date).
     meta: RwLock<HashMap<String, DocMeta>>,
+    /// Derived metadata indexes the structured query planner (D5.1)
+    /// resolves predicates against — rebuilt from `meta` on restore.
+    meta_index: RwLock<crate::query::MetaIndex>,
     /// Stored embedding vectors by doc id (the vector side's state).
     /// Docs are indexed lexically even when this map has no entry for
     /// them — embedding is a later, budgeted step (D2.5).
@@ -140,6 +150,7 @@ impl SearchService {
         Self {
             index: RwLock::new(Bm25Index::new()),
             meta: RwLock::new(HashMap::new()),
+            meta_index: RwLock::new(crate::query::MetaIndex::default()),
             vectors: RwLock::new(HashMap::new()),
             default_limit: 10,
         }
@@ -208,9 +219,11 @@ impl SearchService {
     /// Reconstruct the service from already-loaded state — `open_at`'s
     /// build step, factored out for tests.
     fn from_loaded(state: crate::persist::IndexState) -> Self {
+        let meta_index = crate::query::MetaIndex::build(&state.meta);
         Self {
             index: RwLock::new(state.index),
             meta: RwLock::new(state.meta),
+            meta_index: RwLock::new(meta_index),
             vectors: RwLock::new(state.vectors),
             default_limit: 10,
         }
@@ -266,6 +279,23 @@ impl SearchService {
             .write()
             .expect("search index mutex poisoned")
             .add_document(&doc_id, text);
+        // Tags normalize once, at the boundary — every later consumer
+        // (persistence, the tag index, the query grammar) sees one form.
+        let meta = DocMeta {
+            tags: meta
+                .tags
+                .iter()
+                .map(|tag| crate::query::tag_key(tag))
+                .filter(|tag| !tag.is_empty())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            ..meta
+        };
+        self.meta_index
+            .write()
+            .expect("search meta index mutex poisoned")
+            .insert(&doc_id, &meta);
         self.meta
             .write()
             .expect("search meta mutex poisoned")
@@ -314,11 +344,50 @@ impl SearchService {
             .write()
             .expect("search meta mutex poisoned")
             .remove(doc_id);
+        self.meta_index
+            .write()
+            .expect("search meta index mutex poisoned")
+            .remove(doc_id);
         self.vectors
             .write()
             .expect("search vectors mutex poisoned")
             .remove(doc_id);
         removed
+    }
+
+    /// Replace a document's tags (D5.1 `tag:` predicates). Unknown doc
+    /// ids are rejected typed — a tag without a document is a bug, not
+    /// data. Tags normalize (trim + lowercase) and deduplicate.
+    pub fn set_tags(&self, doc_id: &str, tags: Vec<String>) -> AiResult<()> {
+        if !self
+            .index
+            .read()
+            .expect("search index mutex poisoned")
+            .contains(doc_id)
+        {
+            return Err(AiError::InvalidInput(format!(
+                "cannot tag unindexed doc `{doc_id}`"
+            )));
+        }
+        let normalized: Vec<String> = tags
+            .iter()
+            .map(|tag| crate::query::tag_key(tag))
+            .filter(|tag| !tag.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut meta = self.meta.write().expect("search meta mutex poisoned");
+        let doc_meta = meta
+            .get_mut(doc_id)
+            .expect("indexed doc always has a meta row");
+        doc_meta.tags = normalized;
+        let doc_meta = doc_meta.clone();
+        drop(meta);
+        self.meta_index
+            .write()
+            .expect("search meta index mutex poisoned")
+            .insert(doc_id, &doc_meta);
+        Ok(())
     }
 
     /// Query the corpus: up to `limit` hits, best first. An empty index
@@ -370,6 +439,91 @@ impl SearchService {
         hits.truncate(limit);
         (hits, skipped_unknown_date)
     }
+
+    /// Execute a structured query (D5.1): fielded predicates and
+    /// AND/OR/NOT, parsed here, planned against the metadata indexes,
+    /// scored only within the candidate set against the durable index.
+    ///
+    /// Parse failures are typed ([`AiError::QuerySyntax`]) — a malformed
+    /// query is an error, never a silent "no results". The result set is
+    /// the boolean match set (candidates), ranked by BM25 score where
+    /// text matched; predicate-only matches rank after scored hits.
+    /// Note the grammar's `AND` is a true boolean AND (stricter than the
+    /// plain path's bag-of-words); the unstructured path keeps exactly
+    /// its old semantics.
+    pub fn query_structured(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> AiResult<(Vec<ScoredMatch>, crate::query::QueryStats)> {
+        let node = crate::query::parse_query(query)?;
+
+        let (index, meta, meta_index) = (
+            self.index.read().expect("search index mutex poisoned"),
+            self.meta.read().expect("search meta mutex poisoned"),
+            self.meta_index
+                .read()
+                .expect("search meta index mutex poisoned"),
+        );
+
+        // Plan first: resolve predicates (and text atoms, via the
+        // postings) to the boolean candidate set before any scoring.
+        let mut stats = crate::query::QueryStats::default();
+        let candidates = meta_index.resolve(&node, &meta, &index, &mut stats);
+        stats.candidates = candidates.len();
+        let terms = crate::query::positive_text_terms(&node);
+
+        if terms.is_empty() {
+            // Predicate-only: everything that passed is a hit, unscored,
+            // doc-id order — deterministic and honest about it.
+            let hits = candidates
+                .iter()
+                .take(limit)
+                .map(|doc_id| ScoredMatch {
+                    doc_id: doc_id.clone(),
+                    score: 0.0,
+                    terms: Vec::new(),
+                })
+                .collect();
+            return Ok((hits, stats));
+        }
+
+        // Text-only or mixed: BM25 over the positive terms, restricted
+        // to candidates (a full-corpus candidate set scores the same as
+        // the unrestricted path — one code path, no drift).
+        let text = terms
+            .iter()
+            .map(|atom| match atom {
+                crate::query::TextAtom::Term(term) => term.as_str(),
+                crate::query::TextAtom::Phrase(phrase) => phrase.as_str(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (mut hits, scored) = index.search_restricted(&text, limit, Some(&candidates));
+        // Candidates with no scored term (they matched predicates only)
+        // still belong to the result when the corpus score set is
+        // smaller than the candidate set — but a scored candidate and a
+        // predicate-only candidate must not interleave arbitrarily:
+        // unscored candidates rank after scored ones, doc-id order
+        // within each group.
+        if hits.len() < candidates.len() {
+            let scored_ids: std::collections::HashSet<&str> =
+                hits.iter().map(|hit| hit.doc_id.as_str()).collect();
+            let mut unscored: Vec<ScoredMatch> = candidates
+                .iter()
+                .filter(|id| !scored_ids.contains(id.as_str()))
+                .take(limit.saturating_sub(hits.len()))
+                .map(|doc_id| ScoredMatch {
+                    doc_id: doc_id.clone(),
+                    score: 0.0,
+                    terms: Vec::new(),
+                })
+                .collect();
+            hits.append(&mut unscored);
+        }
+        stats.scored = scored;
+        Ok((hits, stats))
+    }
 }
 
 /// Register the real `search.query`, requiring `scope` of its invokers.
@@ -386,8 +540,8 @@ pub fn register_search_capability(
 ) -> Result<(), CoreError> {
     let metadata = CapabilityMetadata::new(
         SEARCH_CAPABILITY,
-        "0.3.0",
-        "Hybrid search over the local index (soryn-ai: BM25 lexical side; vector side degrades without a model)",
+        "0.4.0",
+        "Hybrid search over the local index (soryn-ai: BM25 lexical side; vector side degrades without a model). structured: true parses the query string as the D5.1 grammar — type:/folder:/date:/size:/tag: predicates with AND/OR/NOT",
     )
     .requiring(scope);
 
@@ -399,10 +553,27 @@ pub fn register_search_capability(
                 .as_u64()
                 .map(|n| n as usize)
                 .unwrap_or(service.default_limit);
+            let structured = input
+                .get("structured")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let filters = parse_search_filters(input.get("filters"))?;
+            if structured && filters.is_some() {
+                return Err(
+                    "the filters object cannot be combined with structured: true — put the fielded predicates in the query string"
+                        .to_owned(),
+                );
+            }
 
-            let (matches, date_unknown_skipped) =
-                service.query_filtered(&query, limit, filters.as_ref());
+            let (matches, date_unknown_skipped, stats) = if structured {
+                let (matches, stats) = service
+                    .query_structured(&query, limit)
+                    .map_err(|error| error.to_string())?;
+                (matches, stats.unknown_date_excluded, Some(stats))
+            } else {
+                let (matches, skipped) = service.query_filtered(&query, limit, filters.as_ref());
+                (matches, skipped, None)
+            };
             let hits: Vec<Value> = matches
                 .into_iter()
                 .map(|hit| {
@@ -421,11 +592,20 @@ pub fn register_search_capability(
                 })
                 .collect();
 
-            Ok(json!({
+            let mut response = json!({
                 "query": query,
                 "hits": hits,
                 "date_unknown_skipped": date_unknown_skipped,
-            }))
+            });
+            if let Some(stats) = stats {
+                // D5.1: the planner's counters — additive fields, the
+                // shell can show them as reason lines.
+                response["query_stats"] = json!({
+                    "candidates": stats.candidates,
+                    "scored": stats.scored,
+                });
+            }
+            Ok(response)
         }
     });
 
@@ -489,44 +669,11 @@ fn parse_search_filters(value: Option<&Value>) -> Result<Option<SearchFilters>, 
     Ok(Some(filters))
 }
 
-/// Parse an ISO `YYYY-MM-DD` date to unix seconds (UTC midnight). Pure
-/// and dependency-free — proleptic Gregorian via days-from-civil.
+/// Parse an ISO `YYYY-MM-DD` date to unix seconds (UTC midnight).
+/// The single parser lives in [`crate::query`] — the structured grammar
+/// and this filter parser share it (D5.1).
 fn parse_iso_date_utc(value: &str) -> Option<i64> {
-    let mut parts = value.split('-');
-    let year: i64 = parts.next()?.parse().ok()?;
-    let month: i64 = parts.next()?.parse().ok()?;
-    let day: i64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&month) {
-        return None;
-    }
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let month_days = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    if day < 1 || day > month_days[(month - 1) as usize] {
-        return None;
-    }
-    // Howard Hinnant's days_from_civil, inline: months 3..14 roll into
-    // the previous civil year so leap day is always the era's tail.
-    let year_shifted = if month <= 2 { year - 1 } else { year };
-    let era = year_shifted.div_euclid(400);
-    let year_of_era = year_shifted - era * 400;
-    let month_shifted = (month + 9) % 12;
-    let day_of_year = (153 * month_shifted + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era - 719_468;
-    Some(days * 86_400)
+    crate::query::parse_iso_date_utc(value)
 }
 
 /// Registry names for the stage-2 model-backed capabilities. Natural
@@ -2143,6 +2290,7 @@ mod tests {
             "invoice total due",
             DocMeta {
                 modified: Some(parse_iso_date_utc("2026-01-15").unwrap()),
+                ..DocMeta::default()
             },
         );
         service.add_document_with_meta(
@@ -2150,6 +2298,7 @@ mod tests {
             "invoice total due",
             DocMeta {
                 modified: Some(parse_iso_date_utc("2026-06-15").unwrap()),
+                ..DocMeta::default()
             },
         );
         // No date recorded at index time.
@@ -2506,6 +2655,7 @@ mod tests {
             "Invoice 0012 from Acme Corp, total due 1500, due March 3",
             DocMeta {
                 modified: Some(1_700_000_100),
+                ..DocMeta::default()
             },
         );
         service.add_document(

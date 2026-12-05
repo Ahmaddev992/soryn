@@ -7,7 +7,7 @@
 //! extension is `Other`, honestly, not a guess.
 
 /// The content category of an indexed path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ContentType {
     Document,
     Note,

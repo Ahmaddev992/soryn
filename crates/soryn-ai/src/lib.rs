@@ -56,11 +56,13 @@ pub mod persist;
 /// Pure pre/post-processing math — always compiled; its synthetic tests
 /// are the default-CI proof the pipelines are wired correctly.
 pub mod pipeline;
+
 /// Feature-gated local-LLM planner (D1.1): reuses the chat backend's
 /// Candle stack, so it compiles behind the `chat` feature (which the
 /// `planner` feature implies) — never a separate runtime.
 #[cfg(feature = "chat")]
 mod planner;
+pub mod query;
 /// Feature-gated backends ( Whisper `transcribe`, CLIP/OCR `vision`);
 /// compile to nothing without their features, exactly like `chat`.
 pub mod transcribe;
@@ -88,7 +90,7 @@ pub use capability::{
     register_transcribe_capability, register_transcribe_file_capability,
     register_vision_ask_capability, register_vision_embed_capability,
     register_vision_ocr_capability, timestamp_label, transcription_backend_from_dirs,
-    vision_embedding_backend_from_dirs, DemoChatBackend, SearchService, SharedChatBackend,
+    vision_embedding_backend_from_dirs, DemoChatBackend, DocMeta, SearchService, SharedChatBackend,
     CHAT_CAPABILITY, CHAT_MODEL_DIR_ENV, EMBEDDING_MODEL_DIR_ENV, EMBED_TEXT_CAPABILITY,
     SEARCH_CAPABILITY, TOKEN_CHANNEL_CAPACITY, TRANSCRIBE_CAPABILITY, TRANSCRIBE_FILE_CAPABILITY,
     VISION_ASK_CAPABILITY, VISION_EMBED_CAPABILITY, VISION_OCR_CAPABILITY,

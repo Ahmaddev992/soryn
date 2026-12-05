@@ -194,6 +194,21 @@ impl Bm25Index {
         true
     }
 
+    /// Docs containing at least one token of `text` — the planner's
+    /// resolution for a text atom, so `NOT invoice` excludes exactly the
+    /// docs that match the term (and a text-only query's candidate set
+    /// equals the scored set). Read-only over the postings; df/idf are
+    /// untouched.
+    pub(crate) fn docs_with_any_term(&self, text: &str) -> BTreeSet<String> {
+        let mut docs = BTreeSet::new();
+        for term in term_frequencies(text).into_keys() {
+            if let Some(postings) = self.postings.get(&term) {
+                docs.extend(postings.keys().cloned());
+            }
+        }
+        docs
+    }
+
     /// Query the index, returning up to `limit` hits, best first.
     /// An empty index or a query with no indexed terms returns no hits —
     /// never an error.
@@ -212,9 +227,25 @@ impl Bm25Index {
     /// from the same accumulation loop `search` projects, so the two
     /// can never drift; a pinning test in this module asserts it.
     pub fn search_with_terms(&self, query: &str, limit: usize) -> Vec<ScoredMatch> {
+        self.search_restricted(query, limit, None).0
+    }
+
+    /// The same ranking, restricted to a candidate doc-id set (D5.1).
+    /// Docs outside `allowed` are skipped before any score accumulates;
+    /// document frequencies (and so idf) stay global, so a candidate's
+    /// score is exactly its unrestricted score. Returns the hits plus
+    /// the number of docs score was accumulated for — the planner's
+    /// structural proof that scoring tracked the candidates, not the
+    /// corpus. `None` means every doc is allowed (the plain path).
+    pub fn search_restricted(
+        &self,
+        query: &str,
+        limit: usize,
+        allowed: Option<&std::collections::BTreeSet<String>>,
+    ) -> (Vec<ScoredMatch>, usize) {
         let doc_count = self.docs.len();
         if doc_count == 0 {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let avg_len = self.total_length as f64 / doc_count as f64;
 
@@ -235,6 +266,14 @@ impl Bm25Index {
             let df = postings.len() as f64;
             let idf = (1.0 + (doc_count as f64 - df + 0.5) / (df + 0.5)).ln();
             for (doc_id, tf) in postings {
+                if let Some(allowed) = allowed {
+                    if !allowed.contains(doc_id.as_str()) {
+                        // The planner's candidate set — never scored, so
+                        // a selective predicate cannot pay full-corpus
+                        // scoring cost.
+                        continue;
+                    }
+                }
                 let length = self.docs[&**doc_id].length as f64;
                 let norm = self.k1 * (1.0 - self.b + self.b * length / avg_len);
                 let tf = *tf as f64;
@@ -243,6 +282,7 @@ impl Bm25Index {
                 matched.entry(&**doc_id).or_default().insert(term.clone());
             }
         }
+        let scored = scores.len();
 
         let mut hits: Vec<ScoredMatch> = scores
             .into_iter()
@@ -262,7 +302,7 @@ impl Bm25Index {
                 .then_with(|| a.doc_id.cmp(&b.doc_id))
         });
         hits.truncate(limit);
-        hits
+        (hits, scored)
     }
 }
 
