@@ -144,6 +144,19 @@ impl Note {
     }
 }
 
+/// The editable content of a note — everything `create` writes and
+/// `update` rewrites in one shape. The two calls share it so a new
+/// field (tags, then notebook) lands in one struct, not one more
+/// positional argument on each.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteFields {
+    pub title: String,
+    pub body: String,
+    pub tags: Vec<String>,
+    pub notebook: Option<String>,
+    pub anchor: NoteAnchor,
+}
+
 /// The boot outcome for the notes file — the [`crate::persist::IndexLoad`]
 /// pattern: a bad file is a degraded start with a reason, never a panic.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,20 +273,20 @@ impl NoteStore {
     /// Create a note. The id may be supplied (tests, imports) or
     /// generated; a duplicate id is a typed error, never an overwrite.
     /// Indexes the note and persists the store before returning.
-    // The note fields are flat by design (create mirrors update); a
-    // params struct would only move the count.
-    #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
         service: &SearchService,
         id: Option<String>,
-        title: String,
-        body: String,
-        anchor: NoteAnchor,
-        tags: Vec<String>,
-        notebook: Option<String>,
+        fields: NoteFields,
         now_ms: u64,
     ) -> AiResult<Note> {
+        let NoteFields {
+            title,
+            body,
+            tags,
+            notebook,
+            anchor,
+        } = fields;
         validate_title(&title)?;
         validate_body(&body)?;
         validate_anchor(&anchor)?;
@@ -318,20 +331,23 @@ impl NoteStore {
         Ok(note)
     }
 
-    /// Update a note's title, body, and anchor. Unknown ids are typed
-    /// errors. Re-indexes (the text may have changed) and persists.
-    #[allow(clippy::too_many_arguments)]
+    /// Update a note's title, body, tags, notebook, and anchor. Unknown
+    /// ids are typed errors. Re-indexes (the text may have changed) and
+    /// persists.
     pub fn update(
         &self,
         service: &SearchService,
         id: &str,
-        title: String,
-        body: String,
-        anchor: NoteAnchor,
-        tags: Vec<String>,
-        notebook: Option<String>,
+        fields: NoteFields,
         now_ms: u64,
     ) -> AiResult<Note> {
+        let NoteFields {
+            title,
+            body,
+            tags,
+            notebook,
+            anchor,
+        } = fields;
         validate_title(&title)?;
         validate_body(&body)?;
         validate_anchor(&anchor)?;
@@ -794,7 +810,18 @@ async fn notes_manage(
             let tags = parse_tags(input.get("tags"))?;
             let notebook = input["notebook"].as_str().map(str::to_owned);
             let note = store
-                .create(service, id, title, body, anchor, tags, notebook, now)
+                .create(
+                    service,
+                    id,
+                    NoteFields {
+                        title,
+                        body,
+                        tags,
+                        notebook,
+                        anchor,
+                    },
+                    now,
+                )
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "note": serde_json::to_value(note).expect("a Note serializes") }))
         }
@@ -817,7 +844,18 @@ async fn notes_manage(
             let tags = parse_tags(input.get("tags"))?;
             let notebook = input["notebook"].as_str().map(str::to_owned);
             let note = store
-                .update(service, &id, title, body, anchor, tags, notebook, now)
+                .update(
+                    service,
+                    &id,
+                    NoteFields {
+                        title,
+                        body,
+                        tags,
+                        notebook,
+                        anchor,
+                    },
+                    now,
+                )
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "note": serde_json::to_value(note).expect("a Note serializes") }))
         }
@@ -892,11 +930,13 @@ mod tests {
             .create(
                 &service,
                 Some("n1".into()),
-                "Duplicate invoice".into(),
-                "This is the copy of the March scan".into(),
-                file_anchor("~/scans/invoice.pdf"),
-                vec![],
-                None,
+                NoteFields {
+                    title: "Duplicate invoice".into(),
+                    body: "This is the copy of the March scan".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: file_anchor("~/scans/invoice.pdf"),
+                },
                 1_000,
             )
             .expect("create");
@@ -908,11 +948,13 @@ mod tests {
             .update(
                 &service,
                 "n1",
-                "Duplicate invoice".into(),
-                "Copy of the March scan — verified".into(),
-                file_anchor("~/scans/invoice.pdf"),
-                vec![],
-                None,
+                NoteFields {
+                    title: "Duplicate invoice".into(),
+                    body: "Copy of the March scan — verified".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: file_anchor("~/scans/invoice.pdf"),
+                },
                 2_000,
             )
             .expect("update");
@@ -941,22 +983,26 @@ mod tests {
             .create(
                 &service,
                 Some("n1".into()),
-                "t".into(),
-                "b".into(),
-                file_anchor("~/a.txt"),
-                vec![],
-                None,
+                NoteFields {
+                    title: "t".into(),
+                    body: "b".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: file_anchor("~/a.txt"),
+                },
                 1,
             )
             .expect("first create");
         let dup = store.create(
             &service,
             Some("n1".into()),
-            "t".into(),
-            "b".into(),
-            file_anchor("~/a.txt"),
-            vec![],
-            None,
+            NoteFields {
+                title: "t".into(),
+                body: "b".into(),
+                tags: vec![],
+                notebook: None,
+                anchor: file_anchor("~/a.txt"),
+            },
             2,
         );
         assert!(dup.is_err(), "duplicate id must be typed-rejected");
@@ -964,12 +1010,14 @@ mod tests {
             .update(
                 &service,
                 "missing",
-                "t".into(),
-                "b".into(),
-                file_anchor("~/a"),
-                vec![],
-                None,
-                3
+                NoteFields {
+                    title: "t".into(),
+                    body: "b".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: file_anchor("~/a"),
+                },
+                3,
             )
             .is_err());
         assert!(store.delete(&service, "missing").is_err());
@@ -983,11 +1031,13 @@ mod tests {
             .create(
                 &service,
                 Some("n1".into()),
-                "About the invoice".into(),
-                "check the total".into(),
-                file_anchor("~/docs/invoice.pdf"),
-                vec![],
-                None,
+                NoteFields {
+                    title: "About the invoice".into(),
+                    body: "check the total".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: file_anchor("~/docs/invoice.pdf"),
+                },
                 1,
             )
             .expect("create");
@@ -995,11 +1045,13 @@ mod tests {
             .create(
                 &service,
                 Some("n2".into()),
-                "About something else".into(),
-                "other file".into(),
-                file_anchor("~/docs/other.pdf"),
-                vec![],
-                None,
+                NoteFields {
+                    title: "About something else".into(),
+                    body: "other file".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: file_anchor("~/docs/other.pdf"),
+                },
                 2,
             )
             .expect("create other");
@@ -1031,11 +1083,13 @@ mod tests {
             .create(
                 &service,
                 Some("n1".into()),
-                "Invoice follow-up".into(),
-                "the duplicate of the March scan needs review".into(),
-                file_anchor("~/scans/invoice.pdf"),
-                vec![],
-                None,
+                NoteFields {
+                    title: "Invoice follow-up".into(),
+                    body: "the duplicate of the March scan needs review".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: file_anchor("~/scans/invoice.pdf"),
+                },
                 1,
             )
             .expect("create");
@@ -1068,11 +1122,13 @@ mod tests {
             .create(
                 &service,
                 Some("n1".into()),
-                "Invoice follow-up".into(),
-                "check the total".into(),
-                file_anchor("~/scans/invoice.pdf"),
-                vec![],
-                None,
+                NoteFields {
+                    title: "Invoice follow-up".into(),
+                    body: "check the total".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: file_anchor("~/scans/invoice.pdf"),
+                },
                 1,
             )
             .expect("create");
@@ -1111,14 +1167,16 @@ mod tests {
             .create(
                 &service_a,
                 Some("n1".into()),
-                "Meeting actions".into(),
-                "budget decision at 12:30".into(),
-                NoteAnchor::Transcript {
-                    path: "~/media/standup.mp3".into(),
-                    start_ms: Some(753_000),
+                NoteFields {
+                    title: "Meeting actions".into(),
+                    body: "budget decision at 12:30".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: NoteAnchor::Transcript {
+                        path: "~/media/standup.mp3".into(),
+                        start_ms: Some(753_000),
+                    },
                 },
-                vec![],
-                None,
                 1,
             )
             .expect("create");
@@ -1126,13 +1184,15 @@ mod tests {
             .create(
                 &service_a,
                 Some("n2".into()),
-                "Search follow-up".into(),
-                "review everything here".into(),
-                NoteAnchor::Search {
-                    query: "type:invoice total".into(),
+                NoteFields {
+                    title: "Search follow-up".into(),
+                    body: "review everything here".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: NoteAnchor::Search {
+                        query: "type:invoice total".into(),
+                    },
                 },
-                vec![],
-                None,
                 2,
             )
             .expect("create search-anchored");
@@ -1197,36 +1257,42 @@ mod tests {
             .create(
                 &service,
                 None,
-                "  ".into(),
-                "b".into(),
-                file_anchor("~/a"),
-                vec![],
-                None,
-                1
+                NoteFields {
+                    title: "  ".into(),
+                    body: "b".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: file_anchor("~/a"),
+                },
+                1,
             )
             .is_err());
         assert!(store
             .create(
                 &service,
                 None,
-                "t".into(),
-                "".into(),
-                file_anchor("~/a"),
-                vec![],
-                None,
-                2
+                NoteFields {
+                    title: "t".into(),
+                    body: "".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: file_anchor("~/a"),
+                },
+                2,
             )
             .is_err());
         assert!(store
             .create(
                 &service,
                 None,
-                "t".into(),
-                "b".into(),
-                NoteAnchor::File { path: " ".into() },
-                vec![],
-                None,
-                3
+                NoteFields {
+                    title: "t".into(),
+                    body: "b".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: NoteAnchor::File { path: " ".into() },
+                },
+                3,
             )
             .is_err());
     }

@@ -16,8 +16,8 @@ use iced::{
 
 use crate::backend::{
     parse_chat_response, parse_usage_timings, AutomationDryRun, BackendError, ChatResponse,
-    PaletteCapabilityState, PermissionState, PlanPreviewSnapshot, PluginCatalogSnapshot,
-    PluginInstallOutcome, SearchResponse, ShellBackend, TierStateSnapshot,
+    NoteSaveOutcome, PaletteCapabilityState, PermissionState, PlanPreviewSnapshot,
+    PluginCatalogSnapshot, PluginInstallOutcome, SearchResponse, ShellBackend, TierStateSnapshot,
 };
 use crate::view::automation_editor::{
     invocation_line, AutomationEditor, DryRunReport, EditorError, FileEventKindDraft, TriggerField,
@@ -158,6 +158,15 @@ pub struct ShellState {
     notes_library: NotesLibrary,
     /// D1.1: whether the notes overlay is open.
     notes_open: bool,
+    /// D1.2: the note editor — create/edit/delete a knowledge note in
+    /// a dedicated pane, with debounced autosave, typed conflict
+    /// handling, and the session-scoped delete undo. Projection in
+    /// `notes_overlay`'s editor mode.
+    note_editor: crate::view::note_editor::NoteEditor,
+    /// D1.2: the editor body's buffer — the text_editor projection
+    /// pattern (`ocr_text_content`): the view-model holds the typed
+    /// text, this holds the widget's cursor and selection.
+    note_body_content: iced::widget::text_editor::Content,
     /// 0.4 D7.4: the first-run tour, `Some` while it is open. The
     /// boot snapshot decides (`should_start`): a completed tour never
     /// opens. Dropped on finish or skip — completion persists in the
@@ -233,6 +242,8 @@ impl ShellState {
             transcribe_stream_handle: None,
             notes_library: NotesLibrary::new(),
             notes_open: false,
+            note_editor: crate::view::note_editor::NoteEditor::new(),
+            note_body_content: iced::widget::text_editor::Content::new(),
             // D7.4: the tour starts closed — the boot snapshot's
             // completion flag decides whether it opens at all.
             first_run: None,
@@ -616,6 +627,55 @@ pub enum Message {
     /// D1.1: the notes list landed (or its typed failure did — the
     /// degraded state renders the reason, never a silent empty list).
     NotesLoaded(Result<Vec<crate::view::notes::NoteSummary>, BackendError>),
+    /// D1.2: open the note editor on a new note (the New button).
+    NoteEditorOpened,
+    /// D1.2: open the note editor on the selected note (the Edit
+    /// button or Ctrl+Shift+E). A no-op without an open library
+    /// selection.
+    NoteEditStarted,
+    /// D1.2: the editor's Done button — a dirty draft dispatches its
+    /// save on the way out; Escape rides CloseOverlay first.
+    NoteEditorClosed,
+    /// D1.2: the editor title's draft changed.
+    NoteTitleChanged(String),
+    /// D1.2: a text_editor action on the body buffer (the
+    /// `OcrTextEdited` pattern — the buffer projects into the
+    /// view-model's typed body).
+    NoteBodyEdited(iced::widget::text_editor::Action),
+    /// D1.2: the tags draft changed (comma-separated; the store
+    /// normalizes, the editor's `parse_tags` mirrors it).
+    NoteTagsChanged(String),
+    /// D1.2: cycle the new note's anchor kind (file → search →
+    /// transcript). Create-only; an edit preserves the stored anchor
+    /// (anchor management is D1.3).
+    NoteAnchorKindCycled,
+    /// D1.2: the new note's anchor value changed (a path or a query,
+    /// per the cycled kind).
+    NoteAnchorValueChanged(String),
+    /// D1.2: a save landed — the note as stored, or a typed conflict
+    /// carrying the store's current copy (nothing overwritten).
+    NoteSaved(Result<NoteSaveOutcome, BackendError>),
+    /// D1.2: resolve the typed conflict by overwriting with the
+    /// editor's draft, re-based on the store's current stamp.
+    NoteConflictKeepMine,
+    /// D1.2: resolve the typed conflict by abandoning the draft for
+    /// the store's copy.
+    NoteConflictReload,
+    /// D1.2: the Delete press — arms the once-ask; nothing deletes
+    /// yet.
+    NoteDeletePressed,
+    /// D1.2: the once-asked delete's Cancel.
+    NoteDeleteCancelled,
+    /// D1.2: the once-asked delete's confirm — the real dispatch.
+    NoteDeleteConfirmed,
+    /// D1.2: the delete landed (the pane closes onto the undo
+    /// banner) or failed typed (the pane stays open).
+    NoteDeleted(Result<crate::view::note_editor::DeletedNote, BackendError>),
+    /// D1.2: the Undo press on the session-scoped delete banner.
+    NoteUndoPressed,
+    /// D1.2: the restore landed (the undo is spent) or failed typed
+    /// (the buffer survives, the button lives).
+    NoteRestored(Result<crate::view::notes::NoteSummary, BackendError>),
     /// D1.1: cycle the anchor-kind filter (all → file → search →
     /// transcript → all).
     NotesAnchorFilterCycled,
@@ -763,7 +823,20 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             } else if state.transcribe_open {
                 state.transcribe_open = false;
             } else if state.notes_open {
-                state.notes_open = false;
+                // D1.2: Escape's first job inside the notes overlay
+                // is the editor's — cancel the armed delete confirm,
+                // then close the editor (a dirty draft dispatches its
+                // save on the way out); only then does the overlay
+                // itself close.
+                if state.note_editor.confirm_delete() {
+                    state.note_editor.cancel_delete();
+                } else if state.note_editor.is_open() {
+                    if let Some(save) = state.note_editor.close() {
+                        return dispatch_note_save(state, save);
+                    }
+                } else {
+                    state.notes_open = false;
+                }
             }
             Task::none()
         }
@@ -2312,6 +2385,117 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             state.notes_library.select(&id);
             Task::none()
         }
+        Message::NoteEditorOpened => {
+            state.note_editor.start_new();
+            state.note_body_content = iced::widget::text_editor::Content::new();
+            Task::none()
+        }
+        Message::NoteEditStarted => {
+            let Some(note) = state.notes_library.selected_note().cloned() else {
+                return Task::none();
+            };
+            state.note_editor.start_edit(note.clone());
+            state.note_body_content = iced::widget::text_editor::Content::with_text(&note.body);
+            Task::none()
+        }
+        Message::NoteEditorClosed => match state.note_editor.close() {
+            Some(save) => dispatch_note_save(state, save),
+            None => Task::none(),
+        },
+        Message::NoteTitleChanged(title) => {
+            state.note_editor.title_changed(title);
+            note_autosave_check(state)
+        }
+        Message::NoteBodyEdited(action) => {
+            state.note_body_content.perform(action);
+            state
+                .note_editor
+                .body_changed(note_body_from_buffer(&state.note_body_content));
+            note_autosave_check(state)
+        }
+        Message::NoteTagsChanged(tags) => {
+            state.note_editor.tags_changed(tags);
+            note_autosave_check(state)
+        }
+        Message::NoteAnchorKindCycled => {
+            state.note_editor.anchor_kind_cycled();
+            Task::none()
+        }
+        Message::NoteAnchorValueChanged(value) => {
+            state.note_editor.anchor_value_changed(value);
+            note_autosave_check(state)
+        }
+        Message::NoteSaved(result) => match result {
+            Ok(NoteSaveOutcome::Saved(note)) => {
+                state.note_editor.save_landed(&note);
+                // The list follows the store (a created note joins
+                // it, an edit's metadata row updates), and the
+                // trailing edge saves whatever was typed during the
+                // just-landed save.
+                Task::batch([refresh_notes_list(state), note_autosave_check(state)])
+            }
+            Ok(NoteSaveOutcome::Conflict(theirs)) => {
+                state.note_editor.conflict_detected(theirs);
+                Task::none()
+            }
+            Err(error) => {
+                state.note_editor.save_failed(error.to_string());
+                Task::none()
+            }
+        },
+        Message::NoteConflictKeepMine => match state.note_editor.keep_mine() {
+            Some(save) => dispatch_note_save(state, save),
+            None => Task::none(),
+        },
+        Message::NoteConflictReload => {
+            if state.note_editor.reload_theirs() {
+                state.note_body_content =
+                    iced::widget::text_editor::Content::with_text(state.note_editor.body());
+            }
+            Task::none()
+        }
+        Message::NoteDeletePressed => {
+            state.note_editor.begin_delete();
+            Task::none()
+        }
+        Message::NoteDeleteCancelled => {
+            state.note_editor.cancel_delete();
+            Task::none()
+        }
+        Message::NoteDeleteConfirmed => match state.note_editor.delete_dispatch() {
+            Some(id) => {
+                let backend = Arc::clone(&state.backend);
+                Task::perform(backend.notes_delete(id), Message::NoteDeleted)
+            }
+            None => Task::none(),
+        },
+        Message::NoteDeleted(result) => match result {
+            Ok(deleted) => {
+                state.note_editor.deleted(deleted);
+                refresh_notes_list(state)
+            }
+            Err(error) => {
+                state.note_editor.delete_failed(error.to_string());
+                Task::none()
+            }
+        },
+        Message::NoteUndoPressed => match state.note_editor.undo_dispatch() {
+            Some(deleted) => {
+                let backend = Arc::clone(&state.backend);
+                Task::perform(backend.notes_restore(deleted), Message::NoteRestored)
+            }
+            None => Task::none(),
+        },
+        Message::NoteRestored(result) => match result {
+            Ok(_note) => {
+                state.note_editor.restored();
+                refresh_notes_list(state)
+            }
+            Err(error) => {
+                state.note_editor.undo_failed(error.to_string());
+                Task::none()
+            }
+        },
 
         // D4.3: the transcribe surface. The media file is picked by
         // path only — the bytes flow through the capability (the
@@ -2555,6 +2739,64 @@ fn ocr_text_from_buffer(content: &iced::widget::text_editor::Content) -> String 
     script_from_buffer(content)
 }
 
+/// D1.2: the note editor's body projection out of the buffer — the
+/// same normalization the script and OCR panes apply: an empty
+/// document reads as `"\n"` and the widget's document model carries
+/// a trailing newline the draft must not inherit, or the first save
+/// would persist a keystroke that was never typed and the reopened
+/// note would never match its stored copy.
+fn note_body_from_buffer(content: &iced::widget::text_editor::Content) -> String {
+    script_from_buffer(content)
+}
+
+/// D1.2: the editor's save — create or optimistic-concurrency
+/// update, both answered through `Message::NoteSaved`. The one
+/// dispatch for the autosave tick, the Done button, and Escape's
+/// close-with-save.
+fn dispatch_note_save(
+    state: &ShellState,
+    save: crate::view::note_editor::EditorSave,
+) -> Task<Message> {
+    use crate::view::note_editor::EditorSave;
+    let backend = Arc::clone(&state.backend);
+    match save {
+        EditorSave::Create(draft) => Task::perform(backend.notes_create(draft), |result| {
+            Message::NoteSaved(result.map(NoteSaveOutcome::Saved))
+        }),
+        EditorSave::Update {
+            id,
+            base_updated_at_ms,
+            draft,
+        } => Task::perform(
+            backend.notes_update(id, base_updated_at_ms, draft),
+            Message::NoteSaved,
+        ),
+    }
+}
+
+/// D1.2: the autosave — leading-edge on change, trailing-edge on
+/// landing. A keystroke dispatches a save the moment none is in
+/// flight (the view-model's one-save-at-a-time rule is the only
+/// pacing), and a landing save that finds the draft dirty again
+/// re-dispatches immediately. Every keystroke is therefore either
+/// persisted or inside the in-flight save — a crash loses at most
+/// the keystroke being written. Runtime-agnostic by design: iced's
+/// default executor has no timer, and the store write is small.
+fn note_autosave_check(state: &mut ShellState) -> Task<Message> {
+    match state.note_editor.autosave_due() {
+        Some(save) => dispatch_note_save(state, save),
+        None => Task::none(),
+    }
+}
+
+/// D1.2: a notes store write landed — re-read the list so the
+/// library shows the store's truth (the D1.1 load path; the
+/// selection-preserving refresh comes with it).
+fn refresh_notes_list(state: &ShellState) -> Task<Message> {
+    let backend = Arc::clone(&state.backend);
+    Task::perform(backend.notes_list(), Message::NotesLoaded)
+}
+
 fn submit_search(state: &mut ShellState) -> Task<Message> {
     if state.search.submit().is_some() {
         // The request carries the query plus the current scoped filters
@@ -2705,6 +2947,10 @@ fn map_key_to_message(key: keyboard::Key, modifiers: keyboard::Modifiers) -> Opt
                 // D1.1: the notes library is keyboard-openable —
                 // Ctrl+Shift+N, a combo no text field consumes.
                 "n" | "N" if modifiers.shift() => Some(Message::NotesOverlayToggled),
+                // D1.2: the note editor opens on the selected note —
+                // Ctrl+Shift+E, a combo no text field consumes. The
+                // update arm no-ops without an open library selection.
+                "e" | "E" if modifiers.shift() => Some(Message::NoteEditStarted),
                 _ => None,
             };
         }
@@ -3233,6 +3479,9 @@ const AUTOMATION_NAME_INPUT_ID: &str = "automation-name-input";
 /// D1.1: the notes library's search box — focused on open so browsing
 /// starts keyboard-first.
 const NOTES_SEARCH_INPUT_ID: &str = "notes-search-input";
+/// D1.2: the note editor's title and tags fields.
+const NOTE_TITLE_INPUT_ID: &str = "note-title-input";
+const NOTE_TAGS_INPUT_ID: &str = "note-tags-input";
 
 /// Palette entry button style: quiet surface normally, a subtle
 /// accent highlight on the selected row — never the default filled
@@ -4281,9 +4530,39 @@ fn notes_overlay(state: &ShellState) -> Element<'_, Message> {
             )
             .on_press(Message::NotesSortCycled)
             .padding(6),
+            // D1.2: create in place — the editor opens in the preview
+            // pane's slot; a dirty draft autosaves on close.
+            button(text("+ New note").style(|_| text::Style {
+                color: Some(ACCENT)
+            }))
+            .on_press(Message::NoteEditorOpened)
+            .padding(6),
         ]
         .spacing(8),
     );
+    // D1.2: the session-scoped delete undo — the banner outlives the
+    // editor pane and the overlay closing; a failed restore keeps it
+    // alive (the button lives), a landed one spends it.
+    if let Some(deleted) = state.note_editor.deleted_note() {
+        let tail = if state.note_editor.is_undo_in_flight() {
+            "restoring…"
+        } else {
+            "undo available"
+        };
+        body = body.push(
+            row![
+                text(format!("Deleted “{}” — {tail}", deleted.title))
+                    .size(12)
+                    .style(|_| text::Style {
+                        color: Some(ACCENT)
+                    }),
+                button(text("Undo"))
+                    .on_press(Message::NoteUndoPressed)
+                    .padding(6),
+            ]
+            .spacing(8),
+        );
+    }
     body = body.push(
         text_input(
             "Search notes — Enter runs the full-text search",
@@ -4379,10 +4658,28 @@ fn notes_overlay(state: &ShellState) -> Element<'_, Message> {
                 .size(12)
                 .style(|_| text::Style { color: Some(MUTED) }),
             );
+            if !note.tags.is_empty() {
+                preview = preview.push(
+                    text(format!("tags: {}", note.tags.join(", ")))
+                        .size(12)
+                        .style(|_| text::Style { color: Some(MUTED) }),
+                );
+            }
             preview = preview.push(
                 text(note.body.clone())
                     .size(14)
                     .style(|_| text::Style { color: Some(INK) }),
+            );
+            // D1.2: edit opens the editor in this pane's slot (the
+            // dedicated pane, not an in-place mutation of the
+            // preview); delete is the editor's once-asked flow.
+            preview = preview.push(
+                row![button(text("Edit").style(|_| text::Style {
+                    color: Some(ACCENT)
+                }))
+                .on_press(Message::NoteEditStarted)
+                .padding(6),]
+                .spacing(8),
             );
         }
         None => {
@@ -4394,12 +4691,20 @@ fn notes_overlay(state: &ShellState) -> Element<'_, Message> {
         }
     }
 
+    // D1.2: the editor owns the right pane while it is open — the
+    // preview yields; the list stays for context and selection.
+    let right_pane: Element<'_, Message> = if state.note_editor.is_open() {
+        note_editor_pane(state)
+    } else {
+        preview.into()
+    };
+
     body = body.push(
         row![
             container(column![list].height(Length::Fill))
                 .width(Length::FillPortion(2))
                 .height(Length::Fill),
-            container(column![preview])
+            container(right_pane)
                 .padding(12)
                 .style(|_| container::Style {
                     background: Some(Background::Color(Color::from_rgb(0.05, 0.06, 0.09))),
@@ -4418,12 +4723,168 @@ fn notes_overlay(state: &ShellState) -> Element<'_, Message> {
     );
 
     body = body.push(
-        text("↑/↓ move · Enter search · Escape to close")
+        text("↑/↓ move · Enter search · Ctrl+Shift+E edit · Escape to close")
             .size(11)
             .style(|_| text::Style { color: Some(MUTED) }),
     );
 
     overlay_shell(body)
+}
+
+/// D1.2: the note editor pane — title, tags, and a byte-exact body
+/// buffer (the text_editor projection), a create-only anchor row,
+/// the autosave/conflict/delete states, and the Done button whose
+/// close never drops a store-valid draft. Every state is honest:
+/// saving, unsaved, failed, conflicted, delete-armed.
+fn note_editor_pane(state: &ShellState) -> Element<'_, Message> {
+    let editor = &state.note_editor;
+    let mut pane = column![].spacing(8);
+
+    pane = pane.push(
+        text(if editor.is_new() {
+            "New note"
+        } else {
+            "Edit note"
+        })
+        .size(20)
+        .style(|_| text::Style {
+            color: Some(ACCENT),
+        }),
+    );
+    pane = pane.push(
+        text_input("Title", editor.title())
+            .on_input(Message::NoteTitleChanged)
+            .id(text_input::Id::new(NOTE_TITLE_INPUT_ID))
+            .size(16)
+            .width(Length::Fill),
+    );
+    pane = pane.push(
+        text_input("Tags — comma-separated", editor.tags_draft())
+            .on_input(Message::NoteTagsChanged)
+            .id(text_input::Id::new(NOTE_TAGS_INPUT_ID))
+            .size(12)
+            .width(Length::Fill),
+    );
+    // The body is a real buffer (cursor, selection, key handling) —
+    // the typed text projects into the view-model on every action,
+    // the ocr pane's pattern.
+    pane = pane.push(
+        text_editor(&state.note_body_content)
+            .on_action(Message::NoteBodyEdited)
+            .height(Length::FillPortion(2))
+            .padding(8)
+            .style(|_theme, _status| text_editor::Style {
+                background: Background::Color(Color::from_rgb(0.05, 0.06, 0.09)),
+                border: Border::default(),
+                icon: Color::TRANSPARENT,
+                placeholder: MUTED,
+                value: INK,
+                selection: Color::from_rgba(0.45, 0.62, 0.98, 0.35),
+            }),
+    );
+    // The anchor belongs to a new note only (a note must be anchored;
+    // the store has no unanchored variant). An edit preserves the
+    // stored anchor — anchor management is D1.3.
+    if editor.is_new() {
+        pane = pane.push(
+            row![
+                button(
+                    text(format!("Anchor: {}", editor.anchor_kind().label()))
+                        .style(|_| text::Style { color: Some(INK) }),
+                )
+                .on_press(Message::NoteAnchorKindCycled)
+                .padding(6),
+                text_input("Path or query", editor.anchor_value())
+                    .on_input(Message::NoteAnchorValueChanged)
+                    .size(12)
+                    .width(Length::Fill),
+            ]
+            .spacing(8),
+        );
+    }
+
+    // The autosave's honest states: in flight, pending, or landed.
+    let status = if editor.is_saving() {
+        "Saving…"
+    } else if editor.is_dirty() {
+        "Unsaved changes — autosave pending"
+    } else {
+        "Saved"
+    };
+    pane = pane.push(
+        text(status)
+            .size(11)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+    if let Some(error) = editor.error() {
+        pane = pane.push(
+            text(error.to_string())
+                .size(12)
+                .style(|_| text::Style { color: Some(ERROR) }),
+        );
+    }
+    // The typed conflict: the store's copy moved under the draft —
+    // nothing was overwritten; the user keeps theirs or reloads.
+    if let Some(theirs) = editor.conflict() {
+        pane = pane.push(
+            column![
+                text(format!(
+                    "Changed elsewhere — the store's copy was saved {}",
+                    crate::view::notes::date_label(theirs.updated_at_ms),
+                ))
+                .size(12)
+                .style(|_| text::Style {
+                    color: Some(ACCENT)
+                }),
+                row![
+                    button(text("Keep mine"))
+                        .on_press(Message::NoteConflictKeepMine)
+                        .padding(6),
+                    button(text("Reload theirs"))
+                        .on_press(Message::NoteConflictReload)
+                        .padding(6),
+                ]
+                .spacing(8),
+            ]
+            .spacing(4),
+        );
+    }
+    // Delete asks once: the confirm row replaces the button row,
+    // Escape cancels, the landing closes onto the undo banner.
+    if editor.confirm_delete() {
+        pane = pane.push(
+            row![
+                text("Delete this note? It stays undoable within this session.")
+                    .size(12)
+                    .style(|_| text::Style { color: Some(ERROR) }),
+                button(text("Delete"))
+                    .on_press(Message::NoteDeleteConfirmed)
+                    .padding(6),
+                button(text("Cancel"))
+                    .on_press(Message::NoteDeleteCancelled)
+                    .padding(6),
+            ]
+            .spacing(8),
+        );
+    } else {
+        let mut buttons = row![button(text("Done").style(|_| text::Style {
+            color: Some(ACCENT)
+        }))
+        .on_press(Message::NoteEditorClosed)
+        .padding(6),]
+        .spacing(8);
+        // A brand-new note has nothing to delete yet.
+        if !editor.is_new() {
+            buttons = buttons.push(
+                button(text("Delete").style(|_| text::Style { color: Some(ERROR) }))
+                    .on_press(Message::NoteDeletePressed)
+                    .padding(6),
+            );
+        }
+        pane = pane.push(buttons);
+    }
+
+    pane.into()
 }
 
 /// The notes overlay's shared wrapper: the raised, accent-bordered
@@ -7379,6 +7840,7 @@ mod tests {
                 id: "n1".into(),
                 title: "Invoice follow-up".into(),
                 body: "check the total".into(),
+                tags: vec!["invoices".into()],
                 anchor_kind: crate::view::notes::NoteAnchorKind::File,
                 anchor_label: "~/scans/invoice.pdf".into(),
                 created_at_ms: 1_700_000_000_000,
@@ -7388,6 +7850,7 @@ mod tests {
                 id: "n2".into(),
                 title: "Standup".into(),
                 body: "weekly notes".into(),
+                tags: Vec::new(),
                 anchor_kind: crate::view::notes::NoteAnchorKind::Transcript,
                 anchor_label: "~/media/interview.wav @ 90000 ms".into(),
                 created_at_ms: 1_700_000_100_000,
@@ -7436,6 +7899,222 @@ mod tests {
         assert_eq!(
             preview.anchor_kind,
             crate::view::notes::NoteAnchorKind::File
+        );
+    }
+
+    /// D1.2 (state-dump): the editor flow — open on a selected note,
+    /// type, close-then-save. The shell's buffer projection carries
+    /// the fixture body into the text editor, the typed edits land in
+    /// the view-model's draft, and closing a dirty pane dispatches
+    /// the save (the task carries it; the state keeps the durable
+    /// autosave snapshot the backend save is built from).
+    #[test]
+    fn note_editor_flow_opens_types_and_saves_on_close() {
+        let mut state = shell();
+        step(&mut state, Message::NotesOverlayToggled);
+        step(&mut state, Message::NotesLoaded(Ok(notes_fixture())));
+        step(&mut state, Message::NoteSelected("n1".into()));
+
+        step(&mut state, Message::NoteEditStarted);
+        assert!(state.note_editor.is_open(), "the editor pane opened");
+        assert_eq!(state.note_editor.target_id(), Some("n1"));
+        assert!(!state.note_editor.is_new());
+        assert_eq!(state.note_editor.title(), "Invoice follow-up");
+        assert_eq!(state.note_editor.body(), "check the total");
+        // The raw buffer carries iced's trailing-newline convention;
+        // the draft (what saves) is the normalized projection.
+        assert_eq!(
+            note_body_from_buffer(&state.note_body_content),
+            "check the total"
+        );
+        assert_eq!(state.note_editor.tags_draft(), "invoices");
+        assert!(!state.note_editor.is_dirty());
+
+        // A keystroke: the draft updates and goes dirty (the save
+        // dispatch is a task — the view-model holds the durable
+        // snapshot the dispatch is built from).
+        step(
+            &mut state,
+            Message::NoteTitleChanged("Invoice follow-up v2".into()),
+        );
+        assert_eq!(state.note_editor.title(), "Invoice follow-up v2");
+        assert!(state.note_editor.is_dirty());
+
+        // Closing a dirty pane saves: the pane closes; the snapshot
+        // survives for the in-flight save.
+        step(&mut state, Message::NoteEditorClosed);
+        assert!(!state.note_editor.is_open());
+        assert_eq!(
+            state
+                .note_editor
+                .autosave_snapshot()
+                .expect("the durable snapshot")
+                .title,
+            "Invoice follow-up v2"
+        );
+    }
+
+    /// D1.2 (state-dump): the new-note flow — a blank draft, no
+    /// delete target, and Escape closes the pane before the overlay
+    /// (the editor pane is inside the notes overlay).
+    #[test]
+    fn note_editor_new_note_flow_starts_blank_and_escape_closes_it_first() {
+        let mut state = shell();
+        step(&mut state, Message::NotesOverlayToggled);
+        step(&mut state, Message::NotesLoaded(Ok(notes_fixture())));
+
+        step(&mut state, Message::NoteEditorOpened);
+        assert!(state.note_editor.is_open());
+        assert!(state.note_editor.is_new());
+        assert_eq!(state.note_editor.target_id(), None);
+        assert_eq!(state.note_editor.title(), "");
+        assert_eq!(state.note_editor.body(), "");
+        assert_eq!(note_body_from_buffer(&state.note_body_content), "");
+        assert!(state.notes_open, "the library stayed open behind the pane");
+
+        // A keystroke dirties the draft (the store rejects empty
+        // fields, so the save fires only on real content).
+        step(&mut state, Message::NoteTitleChanged("Groceries".into()));
+        step(
+            &mut state,
+            Message::NoteBodyEdited(iced::widget::text_editor::Action::Edit(
+                iced::widget::text_editor::Edit::Paste("milk".to_owned().into()),
+            )),
+        );
+        assert!(state.note_editor.is_dirty());
+        assert_eq!(state.note_editor.body(), "milk");
+
+        // Escape: the pane closes first, the overlay second.
+        step(&mut state, Message::CloseOverlay);
+        assert!(!state.note_editor.is_open(), "the pane closed first");
+        assert!(state.notes_open, "the overlay stayed open");
+        step(&mut state, Message::CloseOverlay);
+        assert!(!state.notes_open, "then the overlay closed");
+    }
+
+    /// D1.2 acceptance (state-dump): delete asks once — the confirm
+    /// is a state, cancellable — and the landed delete leaves the
+    /// session-scoped undo buffer, whose restore spends it. The
+    /// backend round-trip itself is pinned in the core-bridge tests;
+    /// this walks the shell states.
+    #[test]
+    fn note_delete_asks_once_and_the_undo_restores_within_the_session() {
+        let mut state = shell();
+        step(&mut state, Message::NotesOverlayToggled);
+        step(&mut state, Message::NotesLoaded(Ok(notes_fixture())));
+        step(&mut state, Message::NoteSelected("n1".into()));
+        step(&mut state, Message::NoteEditStarted);
+
+        // Ask once: the confirm is a cancellable state, not a window.
+        step(&mut state, Message::NoteDeletePressed);
+        assert!(state.note_editor.confirm_delete(), "the pane asks once");
+        step(&mut state, Message::NoteDeleteCancelled);
+        assert!(!state.note_editor.confirm_delete());
+
+        // Confirm: the dispatch carries the id; the pane closes only
+        // when the delete lands.
+        step(&mut state, Message::NoteDeletePressed);
+        step(&mut state, Message::NoteDeleteConfirmed);
+        assert!(!state.note_editor.confirm_delete());
+        assert!(
+            state.note_editor.is_open(),
+            "the pane stays until the delete lands"
+        );
+
+        // The delete lands (the backend fixture carries exactly what
+        // was deleted): the pane closes onto the undo state.
+        let deleted = crate::view::note_editor::DeletedNote {
+            id: "n1".into(),
+            title: "Invoice follow-up".into(),
+            body: "check the total".into(),
+            tags: vec!["invoices".into()],
+            notebook: Some("scans".into()),
+            created_at_ms: 1_700_000_000_000,
+            anchor_json: serde_json::json!({"kind": "file", "path": "~/scans/invoice.pdf"}),
+        };
+        step(&mut state, Message::NoteDeleted(Ok(deleted)));
+        assert!(!state.note_editor.is_open());
+        assert!(
+            state.note_editor.deleted_note().is_some(),
+            "the undo buffer holds the deleted note"
+        );
+        assert!(!state.note_editor.is_undo_in_flight());
+
+        // Undo: dispatch, land, spent.
+        step(&mut state, Message::NoteUndoPressed);
+        assert!(state.note_editor.is_undo_in_flight());
+        let restored = crate::view::notes::NoteSummary {
+            id: "n1".into(),
+            title: "Invoice follow-up".into(),
+            body: "check the total".into(),
+            tags: vec!["invoices".into()],
+            anchor_kind: crate::view::notes::NoteAnchorKind::File,
+            anchor_label: "~/scans/invoice.pdf".into(),
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        };
+        step(&mut state, Message::NoteRestored(Ok(restored)));
+        assert!(!state.note_editor.is_undo_in_flight());
+        assert!(
+            state.note_editor.deleted_note().is_none(),
+            "the undo is spent after the restore lands"
+        );
+    }
+
+    /// D1.2 (state-dump): the typed conflict path at the shell — a
+    /// conflicting save arms the banner state (the store's copy in
+    /// the view-model), Keep-mine re-dispatches the overwrite,
+    /// Reload-theirs swaps the draft and buffer to the store's copy.
+    #[test]
+    fn note_conflict_states_walk_keep_mine_and_reload_theirs() {
+        let mut state = shell();
+        step(&mut state, Message::NotesOverlayToggled);
+        step(&mut state, Message::NotesLoaded(Ok(notes_fixture())));
+        step(&mut state, Message::NoteSelected("n1".into()));
+        step(&mut state, Message::NoteEditStarted);
+
+        // A conflicting save lands: the store's copy arms the banner.
+        let theirs = crate::view::notes::NoteSummary {
+            body: "the store's copy".into(),
+            updated_at_ms: 1_700_000_020_000,
+            ..notes_fixture().remove(0)
+        };
+        step(
+            &mut state,
+            Message::NoteSaved(Ok(NoteSaveOutcome::Conflict(theirs))),
+        );
+        let conflict = state.note_editor.conflict().expect("the armed conflict");
+        assert_eq!(conflict.body, "the store's copy");
+        assert!(state.note_editor.is_open());
+
+        // Reload theirs: the draft and the shell's buffer take the
+        // store's copy, the conflict clears, the pane stays open.
+        step(&mut state, Message::NoteConflictReload);
+        assert!(state.note_editor.conflict().is_none());
+        assert_eq!(state.note_editor.body(), "the store's copy");
+        assert_eq!(
+            note_body_from_buffer(&state.note_body_content),
+            "the store's copy"
+        );
+        assert!(!state.note_editor.is_dirty());
+
+        // Keep-mine: the overwrite dispatch carries the conflict's
+        // stamp as the new base (the re-based save).
+        step(&mut state, Message::NoteTitleChanged("mine".into()));
+        step(
+            &mut state,
+            Message::NoteSaved(Ok(NoteSaveOutcome::Conflict(
+                crate::view::notes::NoteSummary {
+                    updated_at_ms: 1_700_000_030_000,
+                    ..notes_fixture().remove(0)
+                },
+            ))),
+        );
+        step(&mut state, Message::NoteConflictKeepMine);
+        assert!(state.note_editor.conflict().is_none());
+        assert!(
+            state.note_editor.is_dirty() || state.note_editor.is_saving(),
+            "the re-based overwrite is on its way"
         );
     }
 

@@ -86,6 +86,8 @@ pub struct NoteSummary {
     pub id: String,
     pub title: String,
     pub body: String,
+    /// D1.2: the note's editor tags (trimmed, deduped by the store).
+    pub tags: Vec<String>,
     pub anchor_kind: NoteAnchorKind,
     /// The anchor's rendered value (path, query, or transcript path)
     /// — provenance, shown in list meta and preview.
@@ -132,12 +134,19 @@ impl NotesLibrary {
     /// The backend's read landed: the list holds exactly the store's
     /// notes (no re-derivation), the degraded state clears, and the
     /// first visible note is selected so the preview is never empty
-    /// while a note exists.
+    /// while a note exists. A selection that survives the refresh
+    /// (the common edit-then-reload path) is kept.
     pub fn notes_loaded(&mut self, notes: Vec<NoteSummary>) {
         self.notes = notes;
         self.loaded = true;
         self.load_error = None;
-        self.selected = self.visible().first().map(|note| note.id.clone());
+        let keep = self
+            .selected
+            .as_ref()
+            .is_some_and(|id| self.notes.iter().any(|note| &note.id == id));
+        if !keep {
+            self.selected = self.visible().first().map(|note| note.id.clone());
+        }
     }
 
     /// The backend's read failed: the typed degraded state — the
@@ -406,6 +415,7 @@ mod tests {
             id: id.to_string(),
             title: title.to_string(),
             body: format!("body of {title}"),
+            tags: Vec::new(),
             anchor_kind: kind,
             anchor_label: format!("{title} anchor"),
             created_at_ms: created,
@@ -448,6 +458,25 @@ mod tests {
         assert_eq!(library.notes().len(), 3);
         assert_eq!(library.selected_id(), Some("n3")); // newest updated under UpdatedDesc
         assert!(library.load_error().is_none());
+    }
+
+    /// D1.2: a refresh that still contains the selected note keeps
+    /// the selection (the save-then-reload loop must not jump the
+    /// preview to another row); one that drops it re-selects.
+    #[test]
+    fn reload_keeps_a_surviving_selection() {
+        let mut library = NotesLibrary::new();
+        library.notes_loaded(fixture());
+        library.select("n1");
+        library.notes_loaded(fixture());
+        assert_eq!(library.selected_id(), Some("n1"));
+
+        library.notes_loaded(fixture().into_iter().skip(1).collect());
+        assert_eq!(
+            library.selected_id(),
+            Some("n3"),
+            "n1 is gone — re-select the first visible"
+        );
     }
 
     #[test]
