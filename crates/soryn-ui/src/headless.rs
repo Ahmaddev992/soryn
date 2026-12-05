@@ -272,11 +272,13 @@ mod tests {
         // pipelines behind their unavailable stub (no lab sidecar
         // configured — same catalog either way). Stage-3 (D1): the fs
         // event capabilities behind their unavailable stub (no fs source
-        // configured — same catalog either way). Since D5.2 chat is the
+        // configured — same catalog either way).
         // Since D5.2 chat is the real Candle capability (degraded typed
         // here — no model). Stage-4 (D4.2): scene.preset.apply joins
         // the same catalog. D2.3: folders.manage joins it too — the
-        // settings surface's folder-scope capability.
+        // settings surface's folder-scope capability. Stage-2 (D2.4):
+        // index.health and index.reindex join it too — the index's own
+        // maintenance surface.
         assert_eq!(
             summary.catalog,
             vec![
@@ -285,6 +287,8 @@ mod tests {
                 soryn_fsevents::EVENTS_CAPABILITY,
                 soryn_fsevents::WATCH_START_CAPABILITY,
                 soryn_fsevents::WATCH_STOP_CAPABILITY,
+                soryn_ai::INDEX_HEALTH_CAPABILITY,
+                soryn_ai::INDEX_REINDEX_CAPABILITY,
                 soryn_lab::DETECT_ANOMALIES_CAPABILITY,
                 soryn_lab::RANK_CAPABILITY,
                 soryn_lab::USAGE_ANALYTICS_CAPABILITY,

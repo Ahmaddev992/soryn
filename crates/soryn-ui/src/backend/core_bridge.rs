@@ -18,8 +18,8 @@ use soryn_core::streaming::StreamEvent;
 use soryn_core::{CoreError, Intent, Planner, Principal};
 
 use super::{
-    parse_chat_response, parse_search_response, BackendError, BackendFuture, ChatResponse,
-    PaletteCapabilityState, PermissionState, PlanPreviewSnapshot, PlanPreviewStep,
+    parse_chat_response, parse_index_health, parse_search_response, BackendError, BackendFuture,
+    ChatResponse, PaletteCapabilityState, PermissionState, PlanPreviewSnapshot, PlanPreviewStep,
     PluginCatalogSnapshot, PluginInstallOutcome, SearchRequest, SearchResponse, ShellBackend,
     TierStateSnapshot,
 };
@@ -406,6 +406,19 @@ impl CoreBackend {
             &self.registry,
             self.principal.clone(),
             soryn_core::Scope::new(soryn_ai::FOLDERS_CAPABILITY),
+        );
+        // D2.4: the index's own maintenance surface is the shell's —
+        // health reads and the full reindex ride the per-capability
+        // scopes, so policy can still deny either one.
+        soryn_core::grant_scope(
+            &self.registry,
+            self.principal.clone(),
+            soryn_core::Scope::new(soryn_ai::INDEX_HEALTH_CAPABILITY),
+        );
+        soryn_core::grant_scope(
+            &self.registry,
+            self.principal.clone(),
+            soryn_core::Scope::new(soryn_ai::INDEX_REINDEX_CAPABILITY),
         );
     }
 
@@ -816,6 +829,44 @@ impl ShellBackend for CoreBackend {
         Self::set_folder_paused(self, path, paused)
     }
 
+    fn index_health(&self) -> BackendFuture<crate::view::settings::IndexHealthSnapshot> {
+        let invocation = self.invoke_typed(soryn_ai::INDEX_HEALTH_CAPABILITY, json!({}));
+        Box::pin(async move {
+            let payload = invocation.await?;
+            parse_index_health(payload)
+        })
+    }
+
+    fn index_reindex(
+        &self,
+    ) -> BackendFuture<BoxStream<'static, Result<StreamEvent, BackendError>>> {
+        let registry = Arc::clone(&self.registry);
+        let principal = self.principal.clone();
+        Box::pin(async move {
+            // Denials surface before any progress event — the same
+            // typed errors the one-shot path raises (the chat_streaming
+            // pattern, D1.4).
+            let mut stream = registry
+                .invoke_streaming(soryn_ai::INDEX_REINDEX_CAPABILITY, &principal, json!({}))
+                .await
+                .map_err(Self::map_core_error)?;
+            // Same poll-based adapter as chat: dropping the returned
+            // stream drops the CapabilityStream, whose producer future
+            // dies at the next document boundary — the reindex
+            // engine's own cancellation rule, not a second one.
+            Ok(futures::stream::poll_fn(move |cx| {
+                stream.poll_next(cx).map(|event| {
+                    event.map(|event| {
+                        // Failed is a terminal event, not a transport
+                        // error — the shell renders it from the event.
+                        Ok::<_, BackendError>(event)
+                    })
+                })
+            })
+            .boxed())
+        })
+    }
+
     fn tier_state(&self) -> BackendFuture<TierStateSnapshot> {
         // Both reads are cheap shared-state snapshots: the registry's
         // entitlement handle (installed once at assembly, D6.2) and the
@@ -1156,10 +1207,36 @@ pub fn assemble_shell(
 
     // Owning-crate registrations (stage-1 locked decision): the UI bridge
     // only assembles, it never defines another crate's capabilities.
-    soryn_ai::register_search_capability(&registry, search_service, shell)
+    soryn_ai::register_search_capability(&registry, Arc::clone(&search_service), shell)
         .expect("search.query must register");
     soryn_native::register_kernel_capabilities(&registry)
         .expect("kernel capabilities must register");
+
+    // D2.4: index health and the full reindex — the index's own
+    // maintenance surface, each behind its own capability scope (the
+    // D1.5 rule: per-capability policy). The health read is total; the
+    // reindex's corpus enumeration comes from the indexed-folder store
+    // (D2.3 substrate, not landed on this branch), so the shell's plan
+    // degrades typed — the capability, its gate, its streaming
+    // transport and its cancellation contract are all real, and the
+    // plan slot fills the moment a source store lands.
+    soryn_ai::register_index_health_capability(
+        &registry,
+        Arc::clone(&search_service),
+        soryn_core::Scope::new(soryn_ai::INDEX_HEALTH_CAPABILITY),
+    )
+    .expect("index.health must register");
+    soryn_ai::register_index_reindex_capability(
+        &registry,
+        Arc::clone(&search_service),
+        soryn_core::Scope::new(soryn_ai::INDEX_REINDEX_CAPABILITY),
+        || async {
+            Err(soryn_ai::AiError::InvalidInput(
+                "no indexed-folder source is configured yet — folder scope management (D2.3) provides the reindex corpus".to_owned(),
+            ))
+        },
+    )
+    .expect("index.reindex must register");
 
     // Stage-2 model-backed capabilities (D5): transcription and vision
     // follow the same owning-crate registration pattern. Without a
@@ -1845,6 +1922,104 @@ mod tests {
         );
         assert!(!snapshot.checkout_configured);
         assert!(snapshot.usage_recording, "default is on");
+    }
+
+    // ---- D2.4: index health read and the one-command reindex ----
+
+    /// AC 1's backend-side contract: the `index.health` read through
+    /// the shell backend matches the indexer's own counters in BOTH
+    /// directions — the parsed snapshot equals the service's own
+    /// `health()` state dump at every step, and every counter mutation
+    /// (add, error) is visible on the next read. The capability goes
+    /// through the registry's full gate, so this exercises the same
+    /// path the settings panel drives.
+    #[test]
+    fn index_health_read_matches_the_indexers_own_counters() {
+        let service = Arc::new(soryn_ai::SearchService::new());
+        let registry = stage1_registry(Arc::clone(&service));
+        let backend = CoreBackend::new(
+            Arc::clone(&registry),
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+        );
+        backend.grant_shell_scope();
+
+        // Fresh install: zeros, no timestamp guessed.
+        let snapshot = pollster::block_on(backend.index_health()).expect("health read");
+        assert_eq!(snapshot.document_count, 0);
+        assert_eq!(snapshot.pending_count, 0);
+        assert_eq!(snapshot.last_update_unix, None);
+        assert!(snapshot.errors.is_empty());
+
+        // Mutate the index; the next read follows the indexer's own
+        // counters — the state dump, not a re-derivation.
+        service.add_document_with_meta(
+            "~/a",
+            "alpha text",
+            soryn_ai::capability::DocMeta::default(),
+        );
+        service.add_document_with_meta(
+            "~/b",
+            "beta text",
+            soryn_ai::capability::DocMeta::default(),
+        );
+        let snapshot = pollster::block_on(backend.index_health()).expect("health read");
+        let own = service.health();
+        assert_eq!(snapshot.document_count, own.document_count);
+        assert_eq!(snapshot.pending_count, own.pending_count);
+        assert_eq!(snapshot.last_update_unix, own.last_update_unix);
+        assert_eq!(snapshot.document_count, 2);
+        assert_eq!(snapshot.pending_count, 2);
+
+        // An error ring entry carries through verbatim — source,
+        // message, timestamp.
+        service.record_index_error(
+            "~/missing.pdf",
+            "read failed: permission denied",
+            1_700_000_000,
+        );
+        let snapshot = pollster::block_on(backend.index_health()).expect("health read");
+        assert_eq!(snapshot.errors.len(), 1);
+        assert_eq!(snapshot.errors[0].source, "~/missing.pdf");
+        assert_eq!(snapshot.errors[0].message, "read failed: permission denied");
+        assert_eq!(snapshot.errors[0].at_unix, 1_700_000_000);
+    }
+
+    /// A malformed `index.health` payload fails typed in the parser,
+    /// not in a widget — the missing counters name themselves.
+    #[test]
+    fn malformed_health_payload_fails_typed() {
+        for payload in [json!({}), json!([]), json!({ "document_count": 1 })] {
+            let error = parse_index_health(payload).expect_err("must fail typed");
+            match error {
+                BackendError::CapabilityFailed { capability, .. } => {
+                    assert_eq!(capability, "index.health")
+                }
+                other => panic!("expected CapabilityFailed, got {other:?}"),
+            }
+        }
+    }
+
+    /// This branch has no indexed-folder corpus source yet (D2.3's
+    /// substrate), so the assembly's reindex plan degrades typed: the
+    /// stream starts, then reports the typed plan failure — never a
+    /// silent hang, never a successful Final, never a touched index.
+    #[tokio::test]
+    async fn reindex_stream_degrades_typed_without_a_corpus_source() {
+        let backend = backend();
+        let mut stream = backend.index_reindex().await.expect("stream starts");
+        let mut saw_failure = false;
+        let mut saw_success = false;
+        while let Some(event) = stream.next().await {
+            match event {
+                Ok(StreamEvent::Failed { .. }) => saw_failure = true,
+                Ok(StreamEvent::Final { .. }) => saw_success = true,
+                Ok(StreamEvent::Chunk { .. }) => {}
+                Err(error) => panic!("transport errors arrive typed: {error:?}"),
+            }
+        }
+        assert!(saw_failure, "the plan-less run must fail typed");
+        assert!(!saw_success, "a plan-less reindex cannot succeed");
     }
 
     /// D9.1: the stop persists — a set of `false` flips the store, and

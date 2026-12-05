@@ -27,7 +27,7 @@ use crate::view::plan_strip::{PlanStrip, StripStatus};
 use crate::view::search::{
     group_hits, preview_line, reason_line, FilterField, SearchState, SearchStatus,
 };
-use crate::view::settings::{SettingsSection, SettingsView, TransferState};
+use crate::view::settings::{ReindexUiState, SettingsSection, SettingsView, TransferState};
 use crate::view::theme::{self as theme_vm, THEME_NAMES};
 use crate::view::tier::TierPanel;
 use crate::view::usage::{now_ms, UsageLog};
@@ -96,6 +96,10 @@ pub struct ShellState {
     /// button aborts it, dropping the event stream and cancelling
     /// generation structurally.
     chat_stream_handle: Option<iced::task::Handle>,
+    /// D2.4: handle to the in-flight reindex stream task — the Cancel
+    /// button aborts it, dropping the stream; the engine's own rule
+    /// (build copy discarded, live index untouched) does the rest.
+    reindex_stream_handle: Option<iced::task::Handle>,
 }
 
 impl ShellState {
@@ -142,6 +146,7 @@ impl ShellState {
             settings: SettingsView::new(),
             usage_recording: true,
             chat_stream_handle: None,
+            reindex_stream_handle: None,
         }
     }
 
@@ -223,6 +228,17 @@ pub enum Message {
     SavedSearchSave,
     /// D7.2: the save's outcome landed (updated list, or typed error).
     SavedSearchSaved(Result<Vec<soryn_core::SavedSearch>, BackendError>),
+    /// D2.4: the index-health read landed (or failed typed).
+    IndexHealthLoaded(Result<crate::view::settings::IndexHealthSnapshot, BackendError>),
+    /// D2.4: the user pressed Rebuild — start the streaming full
+    /// reindex.
+    IndexReindexStarted,
+    /// D2.4: one event from the reindex stream — a progress chunk or
+    /// the terminal Final/Failed.
+    IndexReindexEvent(Result<StreamEvent, BackendError>),
+    /// D2.4: the user pressed Cancel — abort the reindex stream task;
+    /// the engine discards the build copy, the live index is untouched.
+    IndexReindexStop,
     ChatInput(String),
     ChatSubmit,
     ChatDone(Result<ChatResponse, BackendError>),
@@ -552,6 +568,80 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                     }
                 }
                 Err(error) => state.search.failed(error.to_string()),
+            }
+            Task::none()
+        }
+        // D2.4: the index-health read landed — the section renders the
+        // indexer's own counters. A failure degrades typed: the panel
+        // keeps its last data (or the honest empty state) and the error
+        // is logged; the rest of the view is unaffected.
+        Message::IndexHealthLoaded(result) => match result {
+            Ok(health) => {
+                state.settings.health_loaded(health);
+                Task::none()
+            }
+            Err(error) => {
+                eprintln!("index health read failed: {error}");
+                Task::none()
+            }
+        },
+        // D2.4: the Rebuild press — stream the full reindex, one
+        // message per progress event. Abortable: Cancel drops the
+        // stream and the engine discards its build copy.
+        Message::IndexReindexStarted => {
+            state.settings.reindex_started();
+            let backend = Arc::clone(&state.backend);
+            let stream_task = Task::future(backend.index_reindex()).then(|result| match result {
+                Ok(events) => Task::run(events, Message::IndexReindexEvent),
+                Err(error) => Task::done(Message::IndexReindexEvent(Err(error))),
+            });
+            let (abortable, handle) = stream_task.abortable();
+            state.reindex_stream_handle = Some(handle);
+            abortable
+        }
+        Message::IndexReindexEvent(event) => match event {
+            Ok(StreamEvent::Chunk { data }) => {
+                let processed = data.get("processed").and_then(Value::as_u64);
+                let total = data.get("total").and_then(Value::as_u64);
+                if let (Some(processed), Some(total)) = (processed, total) {
+                    state.settings.reindex_progress(processed, total);
+                }
+                Task::none()
+            }
+            Ok(StreamEvent::Final { output }) => {
+                state.reindex_stream_handle = None;
+                let cancelled = output
+                    .get("cancelled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let documents = output.get("documents").and_then(Value::as_u64).unwrap_or(0);
+                state.settings.reindex_finished(cancelled, documents);
+                // The counts just changed: refresh the health read so
+                // the panel's numbers match the new index, not the old.
+                let backend = Arc::clone(&state.backend);
+                Task::perform(backend.index_health(), |result| {
+                    Message::IndexHealthLoaded(result)
+                })
+            }
+            Ok(StreamEvent::Failed { message }) => {
+                state.reindex_stream_handle = None;
+                state.settings.reindex_failed(message);
+                Task::none()
+            }
+            Err(error) => {
+                state.reindex_stream_handle = None;
+                state.settings.reindex_failed(error.to_string());
+                Task::none()
+            }
+        },
+        Message::IndexReindexStop => {
+            // Abort drops the event stream → the CapabilityStream's
+            // producer future drops → the engine exits at the next
+            // document boundary, discards the build copy, and lands
+            // the cancelled terminal record. The live index is what
+            // it was before the run.
+            if let Some(handle) = state.reindex_stream_handle.take() {
+                handle.abort();
             }
             Task::none()
         }
@@ -959,17 +1049,31 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             state.plugin_panel_open = false;
             state.settings.deep_link(section);
             let backend = Arc::clone(&state.backend);
-            Task::perform(backend.settings_snapshot(), |result| {
-                Message::SettingsSnapshotLoaded(result)
-            })
+            let health_backend = Arc::clone(&state.backend);
+            Task::batch([
+                Task::perform(backend.settings_snapshot(), |result| {
+                    Message::SettingsSnapshotLoaded(result)
+                }),
+                Task::perform(health_backend.index_health(), |result| {
+                    Message::IndexHealthLoaded(result)
+                }),
+            ])
         }
         Message::SettingsToggled => {
             state.settings.toggle();
             if state.settings.is_open() {
                 let backend = Arc::clone(&state.backend);
-                Task::perform(backend.settings_snapshot(), |result| {
-                    Message::SettingsSnapshotLoaded(result)
-                })
+                let health_backend = Arc::clone(&state.backend);
+                Task::batch([
+                    Task::perform(backend.settings_snapshot(), |result| {
+                        Message::SettingsSnapshotLoaded(result)
+                    }),
+                    // D2.4: the panel opens on the indexer's own
+                    // counters, fresh every open — never a stale read.
+                    Task::perform(health_backend.index_health(), |result| {
+                        Message::IndexHealthLoaded(result)
+                    }),
+                ])
             } else {
                 Task::none()
             }
@@ -2369,6 +2473,55 @@ fn settings_section_body<'a>(
                 }
             }]
         }
+        // D2.4: the indexer's own counters, rendered verbatim — the
+        // state-dump contract (AC 1). Before the first read lands the
+        // panel says so honestly rather than showing zeros.
+        SettingsSection::IndexHealth => {
+            let mut lines = match state.settings.health() {
+                Some(health) => {
+                    let last_update = health
+                        .last_update_unix
+                        .map(|at| format!("{at} (unix seconds)"))
+                        .unwrap_or_else(|| "never (fresh index)".to_string());
+                    let mut lines = vec![
+                        format!("Documents indexed: {}", health.document_count),
+                        format!("Pending embeddings: {}", health.pending_count),
+                        format!("Last update: {last_update}"),
+                    ];
+                    if health.errors.is_empty() {
+                        lines.push("No recent index errors.".to_string());
+                    } else {
+                        lines.push(format!("Recent errors ({}):", health.errors.len()));
+                        for error in &health.errors {
+                            lines.push(format!(
+                                "  · [{}] {} — {}",
+                                error.source, error.message, error.at_unix
+                            ));
+                        }
+                    }
+                    lines
+                }
+                None => vec!["Reading index health…".to_string()],
+            };
+            lines.push(match state.settings.reindex() {
+                ReindexUiState::Idle => {
+                    "Full reindex: not attempted this session.".to_string()
+                }
+                ReindexUiState::Running { processed, total } => format!(
+                    "Full reindex running: {processed} of {total} documents built…"
+                ),
+                ReindexUiState::Completed { documents } => format!(
+                    "Full reindex completed: {documents} documents in the rebuilt index."
+                ),
+                ReindexUiState::Cancelled { documents } => format!(
+                    "Full reindex cancelled after {documents} documents — the live index was left untouched."
+                ),
+                ReindexUiState::Failed(reason) => {
+                    format!("Full reindex failed: {reason}")
+                }
+            });
+            lines
+        }
     };
 
     let mut body = column![].spacing(6);
@@ -2491,6 +2644,26 @@ fn settings_section_body<'a>(
                     ))
                     .padding(8),
             );
+        }
+        SettingsSection::IndexHealth => {
+            // The one-command reindex with progress. While a run is in
+            // flight the button becomes Cancel — aborting the stream is
+            // the engine's cancellation trigger, the same structural
+            // rule the chat Stop uses.
+            let running = matches!(state.settings.reindex(), ReindexUiState::Running { .. });
+            if running {
+                actions = actions.push(
+                    button(text("Cancel reindex").style(|_| text::Style { color: Some(ERROR) }))
+                        .on_press(Message::IndexReindexStop)
+                        .padding(8),
+                );
+            } else {
+                actions = actions.push(
+                    button(text("Rebuild index").style(|_| text::Style { color: Some(INK) }))
+                        .on_press(Message::IndexReindexStarted)
+                        .padding(8),
+                );
+            }
         }
     }
     body = body.push(actions);
@@ -2882,5 +3055,147 @@ mod tests {
         assert!(state.plan_preview.is_none());
         let strip = state.strip.as_ref().expect("typed failure rendered");
         assert!(matches!(strip.status, StripStatus::Interrupted(_)));
+    }
+
+    // ---- D2.4: index health panel and the one-command reindex ----
+
+    /// A health snapshot with distinctive values — the shell tests'
+    /// fixture, matching the capability's JSON shape field for field.
+    fn health_fixture() -> crate::view::settings::IndexHealthSnapshot {
+        crate::view::settings::IndexHealthSnapshot {
+            document_count: 7,
+            pending_count: 2,
+            last_update_unix: Some(1_700_000_000),
+            errors: vec![crate::view::settings::IndexErrorLine {
+                source: "~/missing.pdf".to_string(),
+                message: "read failed: permission denied".to_string(),
+                at_unix: 1_700_000_000,
+            }],
+        }
+    }
+
+    /// AC 1, shell side: the health read landing populates the
+    /// panel's data verbatim — the view holds exactly the indexer's
+    /// counters it was handed, no re-derivation, no staleness.
+    #[test]
+    fn health_read_lands_verbatim_in_the_panel() {
+        let mut state = shell();
+        assert!(state.settings.health().is_none());
+        step(&mut state, Message::IndexHealthLoaded(Ok(health_fixture())));
+        let health = state.settings.health().expect("health loaded");
+        assert_eq!(health.document_count, 7);
+        assert_eq!(health.pending_count, 2);
+        assert_eq!(health.last_update_unix, Some(1_700_000_000));
+        assert_eq!(health.errors.len(), 1);
+        assert_eq!(health.errors[0].source, "~/missing.pdf");
+
+        // A failed read keeps the last good data (typed degradation,
+        // not a silent zeroing).
+        step(
+            &mut state,
+            Message::IndexHealthLoaded(Err(BackendError::Unavailable {
+                reason: "registry unavailable".to_string(),
+            })),
+        );
+        assert!(
+            state.settings.health().is_some(),
+            "a failed read must not clear the panel"
+        );
+    }
+
+    /// AC 2, shell side: a reindex run streams progress into the
+    /// panel and the terminal Final lands the completed outcome —
+    /// the same shape the engine's own contract tests assert, driven
+    /// here through the shell's message path.
+    #[test]
+    fn reindex_streams_progress_and_completes() {
+        let mut state = shell();
+        step(&mut state, Message::IndexReindexStarted);
+        assert_eq!(
+            state.settings.reindex(),
+            &ReindexUiState::Running {
+                processed: 0,
+                total: 0
+            }
+        );
+        assert!(state.reindex_stream_handle.is_some());
+
+        // Progress chunks update the running line.
+        step(
+            &mut state,
+            Message::IndexReindexEvent(Ok(StreamEvent::Chunk {
+                data: json!({ "processed": 3, "total": 12 }),
+            })),
+        );
+        assert_eq!(
+            state.settings.reindex(),
+            &ReindexUiState::Running {
+                processed: 3,
+                total: 12
+            }
+        );
+
+        // The terminal Final lands the outcome and clears the handle.
+        step(
+            &mut state,
+            Message::IndexReindexEvent(Ok(StreamEvent::Final {
+                output: json!({ "cancelled": false, "documents": 12 }),
+            })),
+        );
+        assert_eq!(
+            state.settings.reindex(),
+            &ReindexUiState::Completed { documents: 12 }
+        );
+        assert!(
+            state.reindex_stream_handle.is_none(),
+            "the terminal event releases the stream handle"
+        );
+    }
+
+    /// AC 2, cancellation path: the Final arrives with `cancelled:
+    /// true` — the engine discarded the build copy and the live index
+    /// is untouched — and the panel records the count actually built.
+    /// (The engine-side consistency test — the index identical before
+    /// and after — lives in soryn-ai's cancellation contract tests;
+    /// this asserts the surface records that outcome faithfully.)
+    #[test]
+    fn reindex_cancellation_lands_the_cancelled_outcome() {
+        let mut state = shell();
+        step(&mut state, Message::IndexReindexStarted);
+        step(
+            &mut state,
+            Message::IndexReindexEvent(Ok(StreamEvent::Chunk {
+                data: json!({ "processed": 4, "total": 12 }),
+            })),
+        );
+        step(
+            &mut state,
+            Message::IndexReindexEvent(Ok(StreamEvent::Final {
+                output: json!({ "cancelled": true, "documents": 4 }),
+            })),
+        );
+        assert_eq!(
+            state.settings.reindex(),
+            &ReindexUiState::Cancelled { documents: 4 }
+        );
+    }
+
+    /// A typed failure (denial, transport) renders as Failed — never
+    /// a silent no-op — and releases the stream handle.
+    #[test]
+    fn reindex_failure_is_typed_and_releases_the_handle() {
+        let mut state = shell();
+        step(&mut state, Message::IndexReindexStarted);
+        step(
+            &mut state,
+            Message::IndexReindexEvent(Err(BackendError::CapabilityMissing {
+                name: "index.reindex".to_string(),
+            })),
+        );
+        assert!(matches!(
+            state.settings.reindex(),
+            ReindexUiState::Failed(_)
+        ));
+        assert!(state.reindex_stream_handle.is_none());
     }
 }

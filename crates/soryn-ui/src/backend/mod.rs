@@ -461,6 +461,80 @@ pub trait ShellBackend: Send + Sync {
         path: String,
         paused: bool,
     ) -> BackendFuture<Vec<crate::view::settings::FolderSnapshot>>;
+
+    /// The index health read (D2.4): the indexer's own counters —
+    /// document count, pending queue, last update, recent errors —
+    /// plus the reindex engine's state. One capability invocation
+    /// (`index.health`), so policy/scope denials surface typed.
+    fn index_health(&self) -> BackendFuture<crate::view::settings::IndexHealthSnapshot>;
+
+    /// The one-command full reindex (D2.4): a stream of typed events —
+    /// one `Chunk` per progress report, the terminal `Final` carrying
+    /// the run's outcome (completed or cancelled, with the count
+    /// actually built). Dropping the returned stream cancels the run:
+    /// the build copy is discarded and the live index is untouched
+    /// (the D1.3 structural-cancellation rule).
+    fn index_reindex(&self)
+        -> BackendFuture<BoxStream<'static, Result<StreamEvent, BackendError>>>;
+}
+
+/// Parse the `index.health` capability's JSON output into an
+/// [`IndexHealthSnapshot`]. Pure so malformed backend payloads fail
+/// typed here, not in a widget — the same rule
+/// [`parse_search_response`] applies. Field-for-field with the
+/// capability's payload: the panel renders exactly what the indexer's
+/// own counters hold (D2.4 AC 1's contract, tested against a state
+/// dump in both directions).
+pub fn parse_index_health(
+    value: Value,
+) -> Result<crate::view::settings::IndexHealthSnapshot, BackendError> {
+    let capability = "index.health";
+    let fail = |message: String| BackendError::CapabilityFailed {
+        capability: capability.to_string(),
+        message,
+    };
+    let obj = value
+        .as_object()
+        .ok_or_else(|| fail("output is not an object".to_string()))?;
+    let document_count = obj
+        .get("document_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| fail("output missing 'document_count'".to_string()))?;
+    let pending_count = obj
+        .get("pending_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| fail("output missing 'pending_count'".to_string()))?;
+    let last_update_unix = obj.get("last_update_unix").and_then(Value::as_i64);
+    let errors = obj
+        .get("errors")
+        .and_then(Value::as_array)
+        .ok_or_else(|| fail("output missing 'errors' array".to_string()))?
+        .iter()
+        .map(|error| {
+            let source = error
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let at_unix = error.get("at_unix").and_then(Value::as_i64).unwrap_or(0);
+            crate::view::settings::IndexErrorLine {
+                source,
+                message,
+                at_unix,
+            }
+        })
+        .collect();
+    Ok(crate::view::settings::IndexHealthSnapshot {
+        document_count,
+        pending_count,
+        last_update_unix,
+        errors,
+    })
 }
 
 /// Parse a capability's JSON output into [`SearchResponse`].
@@ -482,6 +556,7 @@ pub fn parse_search_response(query: &str, value: Value) -> Result<SearchResponse
             }
         })?;
         let score = hit.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+
         let snippet = hit
             .get("snippet")
             .and_then(Value::as_str)
