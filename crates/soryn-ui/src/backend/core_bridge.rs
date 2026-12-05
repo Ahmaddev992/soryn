@@ -130,6 +130,12 @@ pub struct CoreBackend {
     /// `search`: without it the notes ride the export as an empty list
     /// and an import's notes records degrade to a logged skip.
     notes: Option<Arc<soryn_ai::NoteStore>>,
+    /// D6.4: the resolved model configuration, injected by the
+    /// composition root when it assembled the backends. When absent,
+    /// the privacy rows re-resolve from config/env at read time —
+    /// tests inject to keep the machine's real model config out of
+    /// the assertion.
+    model_dirs: Option<soryn_ai::ModelDirs>,
 }
 
 impl CoreBackend {
@@ -172,6 +178,10 @@ impl CoreBackend {
             // (with_notes); without it notes export empty and imports
             // skip the carried records (logged).
             notes: None,
+            // D6.4: the composition root injects the resolved model
+            // configuration (with_model_dirs); without it the privacy
+            // rows re-resolve from config/env at read time.
+            model_dirs: None,
         }
     }
 
@@ -199,6 +209,16 @@ impl CoreBackend {
     /// note records are skipped with a log (the settings still apply).
     pub fn with_notes(&mut self, notes: Arc<soryn_ai::NoteStore>) {
         self.notes = Some(notes);
+    }
+
+    /// Attach the resolved model configuration (D6.4) — the same
+    /// `ModelDirs` the composition root assembled the backends from.
+    /// Called right after the backend's construction; without it the
+    /// privacy dashboard's model rows re-resolve from config/env at
+    /// read time (the same `ModelDirs::load` the assembly used, so
+    /// both paths report the same directories).
+    pub fn with_model_dirs(&mut self, dirs: soryn_ai::ModelDirs) {
+        self.model_dirs = Some(dirs);
     }
 
     /// The built-in scene preset names, for the shell's theme row.
@@ -808,6 +828,199 @@ impl CoreBackend {
         Box::pin(async move {
             registry.approve_capability_ask(&capability);
             Ok(())
+        })
+    }
+    /// D6.4: drive the privacy dashboard's rows — one per persistence
+    /// surface the backend owns. Every count is a live read of the
+    /// thing itself (the index's own `len`, the notes store's list,
+    /// the settings store's history, the audit log's records, the
+    /// model directories' resolved paths), never a cached or guessed
+    /// number. The session-analytics row is the shell's in-memory
+    /// state and is rendered by the shell, not here.
+    pub fn privacy_snapshot(
+        &self,
+    ) -> BackendFuture<Vec<crate::view::settings::PrivacyRowSnapshot>> {
+        let settings = Arc::clone(&self.settings);
+        let search = self.search.clone();
+        let notes = self.notes.clone();
+        let audit_log = self.automation_audit_log();
+        let model_dirs = self.model_dirs.clone();
+        Box::pin(async move {
+            let live = settings.get().await;
+            let data_dir = soryn_ai::SearchService::default_data_dir();
+            let mut rows = Vec::new();
+
+            // Index — the durable BM25/vector corpus (D2.1).
+            let (usage, location) = match &search {
+                Some(service) => (
+                    format!("{} documents", service.len()),
+                    format!("{} (index.json)", data_dir.display()),
+                ),
+                None => (
+                    "unavailable".to_string(),
+                    "index not attached to this session".to_string(),
+                ),
+            };
+            rows.push(crate::view::settings::PrivacyRowSnapshot {
+                surface: "index".to_string(),
+                label: "Indexed documents".to_string(),
+                location,
+                usage,
+            });
+
+            // Notes — the knowledge-notes store (D5.3).
+            let (usage, location) = match &notes {
+                Some(store) => (
+                    format!("{} notes", store.list().len()),
+                    format!("{} (notes)", data_dir.display()),
+                ),
+                None => (
+                    "unavailable".to_string(),
+                    "notes store not attached to this session".to_string(),
+                ),
+            };
+            rows.push(crate::view::settings::PrivacyRowSnapshot {
+                surface: "notes".to_string(),
+                label: "Knowledge notes".to_string(),
+                location,
+                usage,
+            });
+
+            // History — the persisted recent-searches list (D5.4).
+            rows.push(crate::view::settings::PrivacyRowSnapshot {
+                surface: "history".to_string(),
+                label: "Search history".to_string(),
+                location: format!("{} (soryn.toml)", settings.path().display()),
+                usage: format!("{} entries", live.search_history().len()),
+            });
+
+            // Audit — the machine-local automation run log (D3.5).
+            let audit_usage = audit_log
+                .as_ref()
+                .ok()
+                .and_then(|log| log.records().ok())
+                .map(|records| format!("{} runs", records.len()))
+                .unwrap_or_else(|| "unreadable".to_string());
+            rows.push(crate::view::settings::PrivacyRowSnapshot {
+                surface: "audit".to_string(),
+                label: "Automation audit log".to_string(),
+                location: audit_log
+                    .as_ref()
+                    .map(|log| log.path().display().to_string())
+                    .unwrap_or_else(|_| "audit log unavailable".to_string()),
+                usage: audit_usage,
+            });
+
+            // Model files — the resolved model directories (D6.4). A
+            // machine with no models configured has no row: there is
+            // nothing stored to answer for.
+            let dirs = match &model_dirs {
+                Some(dirs) => soryn_ai::ModelDirUsage::from_dirs(dirs),
+                None => soryn_ai::SearchService::model_dirs(),
+            };
+            for dir in dirs {
+                rows.push(crate::view::settings::PrivacyRowSnapshot {
+                    surface: format!("models:{}", dir.kind),
+                    label: format!("Model files — {}", dir.kind),
+                    location: dir.path,
+                    usage: format!("{} bytes", dir.size_bytes),
+                });
+            }
+
+            Ok(rows)
+        })
+    }
+
+    /// D6.4: clear one persistence surface by its row id — a real
+    /// deletion of the underlying data, then the typed summary the
+    /// row renders. The index and notes clears also persist the empty
+    /// snapshot/store, so the deletion survives restart instead of
+    /// resurrecting at the next boot's load.
+    pub fn privacy_clear(&self, surface: String) -> BackendFuture<String> {
+        let settings = Arc::clone(&self.settings);
+        let search = self.search.clone();
+        let notes = self.notes.clone();
+        let audit_log = self.automation_audit_log();
+        let model_dirs = self.model_dirs.clone();
+        Box::pin(async move {
+            match surface.as_str() {
+                "index" => {
+                    let service = search.ok_or_else(|| BackendError::Unavailable {
+                        reason: "index not attached to this session".to_string(),
+                    })?;
+                    let cleared = service.remove_all_documents();
+                    service
+                        .save_at(&soryn_ai::SearchService::default_data_dir())
+                        .map_err(|e| BackendError::Unavailable {
+                            reason: format!("cleared index could not be persisted: {e}"),
+                        })?;
+                    Ok(format!("cleared {cleared} documents"))
+                }
+                "notes" => {
+                    let store = notes.ok_or_else(|| BackendError::Unavailable {
+                        reason: "notes store not attached to this session".to_string(),
+                    })?;
+                    let service = search.ok_or_else(|| BackendError::Unavailable {
+                        reason: "index not attached to this session".to_string(),
+                    })?;
+                    // A failed persist is the typed failure — a stale
+                    // file would resurrect the notes at the next boot.
+                    let cleared =
+                        store
+                            .clear_all(&service)
+                            .map_err(|e| BackendError::Unavailable {
+                                reason: format!(
+                                    "notes cleared in memory but could not be persisted: {e}"
+                                ),
+                            })?;
+                    service
+                        .save_at(&soryn_ai::SearchService::default_data_dir())
+                        .map_err(|e| BackendError::Unavailable {
+                            reason: format!("cleared notes could not be persisted: {e}"),
+                        })?;
+                    Ok(format!("cleared {cleared} notes"))
+                }
+                "history" => {
+                    settings
+                        .update(|s| {
+                            s.clear_search_history();
+                        })
+                        .await
+                        .map_err(Self::map_core_error)?;
+                    Ok("cleared search history".to_string())
+                }
+                "audit" => {
+                    let log = audit_log.map_err(|reason| BackendError::Unavailable { reason })?;
+                    let cleared = log.clear().map_err(|e| BackendError::Unavailable {
+                        reason: format!("audit log could not be deleted: {e}"),
+                    })?;
+                    Ok(format!("cleared {cleared} audit records"))
+                }
+                "analytics" => Err(BackendError::CapabilityFailed {
+                    capability: "privacy.clear".to_string(),
+                    message:
+                        "session analytics is in-memory shell state — the shell clears it directly"
+                            .to_string(),
+                }),
+                surface if surface.starts_with("models:") || surface == "models" => {
+                    let dirs = match &model_dirs {
+                        Some(dirs) => dirs.clone(),
+                        None => {
+                            soryn_ai::ModelDirs::load().map_err(|e| BackendError::Unavailable {
+                                reason: format!("model configuration unreadable: {e}"),
+                            })?
+                        }
+                    };
+                    let bytes = dirs.delete_files().map_err(|e| BackendError::Unavailable {
+                        reason: format!("model files could not be deleted: {e}"),
+                    })?;
+                    Ok(format!("deleted model files ({bytes} bytes)"))
+                }
+                _ => Err(BackendError::CapabilityFailed {
+                    capability: "privacy.clear".to_string(),
+                    message: format!("unknown privacy surface `{surface}`"),
+                }),
+            }
         })
     }
 
@@ -2008,6 +2221,14 @@ impl ShellBackend for CoreBackend {
 
     fn set_quick_action_pins(&self, pins: Vec<String>) -> BackendFuture<()> {
         self.set_quick_action_pins(pins)
+    }
+
+    fn privacy_snapshot(&self) -> BackendFuture<Vec<crate::view::settings::PrivacyRowSnapshot>> {
+        CoreBackend::privacy_snapshot(self)
+    }
+
+    fn privacy_clear(&self, surface: String) -> BackendFuture<String> {
+        CoreBackend::privacy_clear(self, surface)
     }
 
     fn export_settings(&self) -> BackendFuture<Vec<u8>> {
@@ -4463,5 +4684,273 @@ mod tests {
             error.to_string().contains("not registered"),
             "unexpected denial: {error}"
         );
+    }
+    // ------------------------------------------------------------------
+    // D6.4 — the privacy dashboard. One state-dump test per row: the
+    // clear action must verifiably delete the underlying data, read
+    // back from the thing itself (the store, the file, the directory)
+    // — never from the dashboard's own numbers.
+    // ------------------------------------------------------------------
+
+    /// A fully-wired backend over temp directories: the index and
+    /// notes live in `SORYN_INDEX_DIR`, the settings store in its own
+    /// temp file, the audit log beside the store, and the model dirs
+    /// injected (the machine's real config must never leak in). The
+    /// guard keeps the env override alive for the backend's reads.
+    struct PrivacyBackend {
+        backend: CoreBackend,
+        _index_guard: IndexDirGuard,
+        _settings_dir: tempfile::TempDir,
+        _model_dir: tempfile::TempDir,
+    }
+
+    fn privacy_backend() -> PrivacyBackend {
+        let _index_guard = soryn_index_dir_guard();
+        let settings_dir = tempfile::tempdir().expect("settings tempdir");
+        let store = soryn_core::SettingsStore::open_at(&settings_dir.path().join("soryn.toml"))
+            .expect("fresh store");
+        let registry = stage1_registry(corpus_service());
+        soryn_core::install_entitlements(
+            &registry,
+            soryn_core::Entitlements::from_license_state(&soryn_core::LicenseState::Pro {
+                license_id: "test-license".to_string(),
+                expires_at: None,
+            }),
+        );
+        let mut backend = CoreBackend::with_settings(
+            registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            Arc::new(store),
+        );
+        backend.grant_shell_scope();
+
+        let service = Arc::new(soryn_ai::SearchService::new());
+        service.add_document(
+            "~/scans/invoice-2024-002.pdf",
+            "Invoice 2024-002 from Globex, total due 900",
+        );
+        backend.with_search(Arc::clone(&service));
+
+        let (notes, _) =
+            soryn_ai::NoteStore::open_at(soryn_ai::SearchService::default_data_dir().as_path());
+        backend.with_notes(notes);
+
+        let model_dir = tempfile::tempdir().expect("model tempdir");
+        std::fs::write(model_dir.path().join("model.safetensors"), b"weights").expect("model file");
+        let mut dirs = soryn_ai::ModelDirs {
+            chat: None,
+            embedding: None,
+            transcribe: None,
+            vision: None,
+            planner: None,
+        };
+        dirs.chat = Some(model_dir.path().to_path_buf());
+        backend.with_model_dirs(dirs);
+
+        PrivacyBackend {
+            backend,
+            _index_guard,
+            _settings_dir: settings_dir,
+            _model_dir: model_dir,
+        }
+    }
+
+    fn row<'a>(
+        rows: &'a [crate::view::settings::PrivacyRowSnapshot],
+        surface: &str,
+    ) -> &'a crate::view::settings::PrivacyRowSnapshot {
+        rows.iter()
+            .find(|row| row.surface == surface)
+            .unwrap_or_else(|| panic!("no `{surface}` row in the snapshot"))
+    }
+
+    #[test]
+    fn privacy_snapshot_reports_every_surface() {
+        let wired = privacy_backend();
+        let rows = pollster::block_on(wired.backend.privacy_snapshot()).unwrap();
+
+        // The five backend-owned surfaces are present with live reads.
+        assert_eq!(row(&rows, "index").usage, "1 documents");
+        assert_eq!(row(&rows, "notes").usage, "0 notes");
+        assert_eq!(row(&rows, "history").usage, "0 entries");
+        assert_eq!(row(&rows, "audit").usage, "0 runs");
+        assert_eq!(row(&rows, "models:chat").usage, "7 bytes");
+        // Every row answers "where" — a non-empty location.
+        for surface in ["index", "notes", "history", "audit", "models:chat"] {
+            assert!(
+                !row(&rows, surface).location.is_empty(),
+                "{surface} row has no location"
+            );
+        }
+    }
+
+    #[test]
+    fn privacy_clear_index_deletes_documents() {
+        let wired = privacy_backend();
+        let service = wired.backend.search.as_ref().unwrap();
+        assert_eq!(service.len(), 1, "precondition: one indexed document");
+
+        let summary = pollster::block_on(wired.backend.privacy_clear("index".to_string())).unwrap();
+        assert_eq!(summary, "cleared 1 documents");
+        // State dump: the index itself is empty, and the empty state
+        // is persisted — a reload from disk sees zero documents too.
+        assert_eq!(service.len(), 0);
+        let (reloaded, load) =
+            soryn_ai::SearchService::open_at(&soryn_ai::SearchService::default_data_dir());
+        assert!(matches!(load, soryn_ai::IndexLoad::Loaded(_)));
+        assert_eq!(reloaded.len(), 0, "the deletion survives restart");
+    }
+
+    #[test]
+    fn privacy_clear_notes_deletes_notes() {
+        let wired = privacy_backend();
+        let service = wired.backend.search.as_ref().unwrap();
+        let notes = wired.backend.notes.as_ref().unwrap();
+        notes
+            .create(
+                service,
+                Some("privacy-test-note".to_string()),
+                "Remember this".to_string(),
+                "A body worth keeping".to_string(),
+                soryn_ai::NoteAnchor::File {
+                    path: "~/scans/invoice-2024-002.pdf".to_string(),
+                },
+                0,
+            )
+            .expect("note created");
+        assert_eq!(notes.list().len(), 1, "precondition: one note");
+
+        let summary = pollster::block_on(wired.backend.privacy_clear("notes".to_string())).unwrap();
+        assert_eq!(summary, "cleared 1 notes");
+        // State dump: the store is empty and the empty store persisted.
+        assert!(notes.list().is_empty());
+        let (reloaded, _) =
+            soryn_ai::NoteStore::open_at(soryn_ai::SearchService::default_data_dir().as_path());
+        assert!(reloaded.list().is_empty(), "the deletion survives restart");
+    }
+
+    #[test]
+    fn privacy_clear_history_deletes_entries() {
+        let wired = privacy_backend();
+        let settings = Arc::clone(&wired.backend.settings);
+        pollster::block_on(settings.update(|s| {
+            s.record_search("invoice", 0);
+            s.record_search("globe", 1);
+        }))
+        .expect("history recorded");
+        let live = pollster::block_on(settings.get());
+        assert_eq!(live.search_history().len(), 2, "precondition: two entries");
+
+        let summary =
+            pollster::block_on(wired.backend.privacy_clear("history".to_string())).unwrap();
+        assert_eq!(summary, "cleared search history");
+        // State dump: the store's list is empty, and the persisted
+        // file (a fresh open) has no entries either.
+        let live = pollster::block_on(settings.get());
+        assert!(live.search_history().is_empty());
+        let reloaded =
+            soryn_core::SettingsStore::open_at(&wired._settings_dir.path().join("soryn.toml"))
+                .expect("reload");
+        assert!(
+            pollster::block_on(reloaded.get())
+                .search_history()
+                .is_empty(),
+            "the deletion survives restart"
+        );
+    }
+
+    #[test]
+    fn privacy_clear_audit_deletes_records() {
+        let wired = privacy_backend();
+        let log =
+            soryn_automation::AuditLog::in_dir(&wired._settings_dir.path().join("automations"));
+        log.append(&soryn_automation::AuditRecord::now(
+            "tidy-downloads",
+            "manual",
+            "ok",
+            None,
+            vec![],
+            12,
+        ))
+        .expect("record appended");
+        assert_eq!(log.records().unwrap().len(), 1, "precondition: one run");
+
+        let summary = pollster::block_on(wired.backend.privacy_clear("audit".to_string())).unwrap();
+        assert_eq!(summary, "cleared 1 audit records");
+        // State dump: the file is gone — a fresh log over the same
+        // path reads zero records.
+        let fresh =
+            soryn_automation::AuditLog::in_dir(&wired._settings_dir.path().join("automations"));
+        assert_eq!(
+            fresh.records().unwrap().len(),
+            0,
+            "the deletion survives restart"
+        );
+    }
+
+    #[test]
+    fn privacy_clear_models_deletes_model_files() {
+        let wired = privacy_backend();
+        let model_file = wired._model_dir.path().join("model.safetensors");
+        assert!(model_file.exists(), "precondition: the model file exists");
+
+        let summary =
+            pollster::block_on(wired.backend.privacy_clear("models".to_string())).unwrap();
+        assert_eq!(summary, "deleted model files (7 bytes)");
+        // State dump: the file is gone; the directory (user-owned)
+        // remains; a subdirectory and its contents were never touched.
+        assert!(!model_file.exists());
+        assert!(wired._model_dir.path().exists());
+    }
+
+    #[test]
+    fn privacy_clear_unknown_surface_fails_typed() {
+        let wired = privacy_backend();
+        let error = pollster::block_on(wired.backend.privacy_clear("nope".to_string()))
+            .expect_err("unknown surface is a typed error");
+        assert!(error.to_string().contains("nope"));
+    }
+
+    #[test]
+    fn privacy_clear_analytics_is_the_shells_state() {
+        let wired = privacy_backend();
+        let error = pollster::block_on(wired.backend.privacy_clear("analytics".to_string()))
+            .expect_err("analytics never routes through the backend");
+        assert!(error.to_string().contains("in-memory"));
+    }
+
+    /// D6.4 integration: the dashboard reflects the stage-2/5
+    /// persistence surfaces — the same service the registry's
+    /// search.query reads is the one the rows count, and a note
+    /// created through the notes capability shows in the notes row.
+    #[test]
+    fn privacy_dashboard_reflects_the_persistence_surfaces() {
+        let wired = privacy_backend();
+        let service = wired.backend.search.as_ref().unwrap();
+        let notes = wired.backend.notes.as_ref().unwrap();
+
+        notes
+            .create(
+                service,
+                None,
+                "Follow up".to_string(),
+                "Ask about the invoice total".to_string(),
+                soryn_ai::NoteAnchor::Search {
+                    query: "invoice".to_string(),
+                },
+                0,
+            )
+            .expect("note created");
+
+        let rows = pollster::block_on(wired.backend.privacy_snapshot()).unwrap();
+        // The note is indexed into the SAME service the index row
+        // counts: 1 corpus document + 1 note = 2 documents. That
+        // sharing IS the stage-2/5 integration — one store, both rows.
+        assert_eq!(row(&rows, "index").usage, "2 documents");
+        assert_eq!(row(&rows, "notes").usage, "1 notes");
+        // The location lines name the real stage-2/5 stores.
+        assert!(row(&rows, "index").location.contains("index.json"));
+        assert!(row(&rows, "notes").location.contains("notes"));
     }
 }

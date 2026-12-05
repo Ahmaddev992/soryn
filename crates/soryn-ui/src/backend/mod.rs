@@ -607,6 +607,22 @@ pub trait ShellBackend: Send + Sync {
     /// pin/unpin is a whole-row write.
     fn set_quick_action_pins(&self, pins: Vec<String>) -> BackendFuture<()>;
 
+    /// D6.4 — the privacy dashboard's rows: one per persistence
+    /// surface the backend owns (index, notes, history, audit, model
+    /// files), each with its live count/size and its on-disk location.
+    /// The session-analytics row is the shell's own in-memory state
+    /// and is rendered by the shell, not this read. A local read,
+    /// never a network call.
+    fn privacy_snapshot(&self) -> BackendFuture<Vec<crate::view::settings::PrivacyRowSnapshot>>;
+
+    /// D6.4 — clear one persistence surface by its row id, deleting
+    /// the underlying data (not a display filter). Returns the typed
+    /// summary of what was deleted (`cleared 12 documents`) for the
+    /// row's outcome line. The `analytics` surface is the shell's
+    /// in-memory state: the shell clears it synchronously and never
+    /// routes it here — a request that arrives is a typed error.
+    fn privacy_clear(&self, surface: String) -> BackendFuture<String>;
+
     /// Export the settings (D9.2) as signed file bytes: the tier is
     /// dropped at the type level, the signature is Ed25519 over the
     /// canonical payload, and the machine-local signing key is created

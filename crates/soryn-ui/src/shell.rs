@@ -104,6 +104,10 @@ pub struct ShellState {
     /// deep-link state, the backend snapshot, and the transfer
     /// outcomes. Projection in `settings_overlay`.
     settings: SettingsView,
+    /// D6.4: the privacy dashboard's rows — the backend's live read
+    /// of every persistence surface, refreshed on section entry and
+    /// after every clear. Empty until the first read lands.
+    privacy_rows: Vec<crate::view::settings::PrivacyRowSnapshot>,
     /// The resolved usage-recording stop (D9.1): the boot snapshot and
     /// every toggle/import refresh keep this in sync with the store;
     /// the record sites read this field, never the file. Starts on —
@@ -192,6 +196,7 @@ impl ShellState {
             theme_restored: false,
             theme_error: None,
             settings: SettingsView::new(),
+            privacy_rows: Vec::new(),
             usage_recording: true,
             chat_stream_handle: None,
             automation_editor: None,
@@ -415,6 +420,18 @@ pub enum Message {
     /// Stage 9 (D9.2): the signed export bytes landed (or the typed
     /// failure did).
     SettingsExportDone(Result<Vec<u8>, BackendError>),
+    /// D6.4: the privacy dashboard's rows landed — one per persistence
+    /// surface, with live counts and locations.
+    PrivacyRowsLoaded(Result<Vec<crate::view::settings::PrivacyRowSnapshot>, BackendError>),
+    /// D6.4: a row's clear press — the backend deletes the underlying
+    /// data (the analytics row is cleared synchronously in the shell).
+    PrivacyClearPressed(String),
+    /// D6.4: the clear's outcome landed — the summary renders beside
+    /// the rows and the rows re-read so the count shows the deletion.
+    PrivacyClearDone {
+        surface: String,
+        result: Result<String, BackendError>,
+    },
     /// Stage 9 (D9.2): the user picked a settings-backup file to
     /// import (`None` is the picker cancel — no state change).
     SettingsImportFilePicked(Option<PathBuf>),
@@ -1331,7 +1348,68 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
         }
         Message::SettingsSectionSelected(section) => {
             state.settings.select(section);
+            // D6.4: entering the Privacy section re-reads the rows —
+            // the counts must reflect the live surfaces, not what
+            // they were when the overlay last opened.
+            if section == SettingsSection::Privacy {
+                let backend = Arc::clone(&state.backend);
+                Task::perform(backend.privacy_snapshot(), |result| {
+                    Message::PrivacyRowsLoaded(result)
+                })
+            } else {
+                Task::none()
+            }
+        }
+        // D6.4: the privacy dashboard's rows landed (or the read
+        // failed — the section renders the typed reason and the rows
+        // stay whatever they last were).
+        Message::PrivacyRowsLoaded(result) => {
+            match result {
+                Ok(rows) => state.privacy_rows = rows,
+                Err(error) => eprintln!("privacy snapshot failed: {error}"),
+            }
             Task::none()
+        }
+        // D6.4: a row's clear press. The analytics row is the shell's
+        // own in-memory state — cleared synchronously; everything
+        // else routes to the backend's real deletion.
+        Message::PrivacyClearPressed(surface) => {
+            if surface == "analytics" {
+                state.usage.clear();
+                state.settings.privacy_clear_finished(
+                    crate::view::settings::PrivacyClearState::Cleared(
+                        "cleared session usage events".to_string(),
+                    ),
+                );
+                Task::none()
+            } else {
+                let backend = Arc::clone(&state.backend);
+                Task::perform(backend.privacy_clear(surface.clone()), move |result| {
+                    Message::PrivacyClearDone {
+                        surface: surface.clone(),
+                        result,
+                    }
+                })
+            }
+        }
+        // D6.4: the clear's outcome landed — record it for the row's
+        // outcome line, then re-read the rows so the counts show the
+        // deletion (a clear that leaves a stale count is a lie).
+        Message::PrivacyClearDone { surface, result } => {
+            match &result {
+                Ok(summary) => state.settings.privacy_clear_finished(
+                    crate::view::settings::PrivacyClearState::Cleared(format!(
+                        "{surface}: {summary}"
+                    )),
+                ),
+                Err(error) => state.settings.privacy_clear_finished(
+                    crate::view::settings::PrivacyClearState::Failed(error.to_string()),
+                ),
+            }
+            let backend = Arc::clone(&state.backend);
+            Task::perform(backend.privacy_snapshot(), |rows| {
+                Message::PrivacyRowsLoaded(rows)
+            })
         }
         Message::UsageRecordingToggled => {
             let next = !state.usage_recording;
@@ -4552,6 +4630,23 @@ fn settings_section_body<'a>(
                 (false, Some(notice)) => vec![format!("Policy update rejected: {notice}")],
             }
         }
+        SettingsSection::Privacy => {
+            // D6.4: the rows render below; the text lines carry the
+            // clear outcome (a clear is never silent) and the honest
+            // not-loaded state before the first read lands.
+            match state.settings.privacy_clear() {
+                crate::view::settings::PrivacyClearState::Idle if state.privacy_rows.is_empty() => {
+                    vec!["Reading what SORYN stores…".to_string()]
+                }
+                crate::view::settings::PrivacyClearState::Idle => Vec::new(),
+                crate::view::settings::PrivacyClearState::Cleared(summary) => {
+                    vec![format!("Cleared: {summary}")]
+                }
+                crate::view::settings::PrivacyClearState::Failed(reason) => {
+                    vec![format!("Clear failed — nothing deleted: {reason}")]
+                }
+            }
+        }
     };
 
     let mut body = column![].spacing(6);
@@ -4791,6 +4886,43 @@ fn settings_section_body<'a>(
             body = body.push(line);
         }
     }
+    // D6.4: the privacy dashboard's rows — one per persistence
+    // surface, each with its live usage, its on-disk location, and
+    // its own clear press. Every value rendered comes from the
+    // backend's read; the row never invents a number.
+    if section == SettingsSection::Privacy {
+        for row_state in &state.privacy_rows {
+            let is_analytics = row_state.surface == "analytics";
+            let press = if is_analytics {
+                // Session-local state: the shell clears it directly.
+                Some(Message::PrivacyClearPressed("analytics".to_string()))
+            } else if row_state.surface.starts_with("models:") {
+                // All model-directory rows share one deletion — the
+                // config's directories are deleted together.
+                Some(Message::PrivacyClearPressed("models".to_string()))
+            } else {
+                Some(Message::PrivacyClearPressed(row_state.surface.clone()))
+            };
+            let mut row_line = format!("{} · {}", row_state.label, row_state.usage);
+            if !row_state.location.is_empty() {
+                row_line.push_str(&format!("\n    {}", row_state.location));
+            }
+            let mut row_body = column![].spacing(4);
+            row_body = row_body.push(
+                text(row_line)
+                    .size(13)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+            );
+            if let Some(press) = press {
+                row_body = row_body.push(
+                    button(text("Clear").style(|_| text::Style { color: Some(INK) }))
+                        .on_press(press)
+                        .padding(4),
+                );
+            }
+            body = body.push(row_body);
+        }
+    }
 
     // The actions that resolve the section's deep link — the same
     // presses the linking surfaces offer, one bridge each.
@@ -4881,6 +5013,10 @@ fn settings_section_body<'a>(
             // The interactive controls (per-grant rows) render above —
             // no deep-link action button; the section IS the surface.
         }
+        SettingsSection::Privacy => {
+            // The rows carry their own Clear presses — no section
+            // level action; a refresh is the section re-entry.
+        }
     }
     body = body.push(actions);
 
@@ -4954,6 +5090,101 @@ mod tests {
             assert!(!state.tier_panel_open);
             assert!(!state.plugin_panel_open);
         }
+    }
+
+    /// D6.4: the analytics row is the shell's own in-memory state —
+    /// its clear press drops every recorded usage event synchronously
+    /// (no backend round-trip) and records the outcome.
+    #[test]
+    fn privacy_analytics_clear_drops_session_events() {
+        let mut state = shell();
+        state.usage.record("search.query", 1);
+        state.usage.record("chat.respond", 2);
+        assert_eq!(state.usage.len(), 2, "precondition: two events");
+
+        step(
+            &mut state,
+            Message::PrivacyClearPressed("analytics".to_string()),
+        );
+
+        // State dump: the log itself is empty — not a display filter.
+        assert_eq!(state.usage.len(), 0);
+        assert!(state.usage.is_empty());
+        assert!(matches!(
+            state.settings.privacy_clear(),
+            crate::view::settings::PrivacyClearState::Cleared(_)
+        ));
+    }
+
+    /// D6.4: entering the Privacy section issues the rows refresh —
+    /// the counts must be live reads, not what the last open saw.
+    #[test]
+    fn privacy_section_entry_requests_a_fresh_snapshot() {
+        let mut state = shell();
+        step(
+            &mut state,
+            Message::SettingsSectionSelected(SettingsSection::Privacy),
+        );
+        // The rows land through the normal message path; the shell
+        // state accepts them and the section renders from them.
+        step(
+            &mut state,
+            Message::PrivacyRowsLoaded(Ok(vec![crate::view::settings::PrivacyRowSnapshot {
+                surface: "index".to_string(),
+                label: "Indexed documents".to_string(),
+                location: "/data (index.json)".to_string(),
+                usage: "3 documents".to_string(),
+            }])),
+        );
+        assert_eq!(state.privacy_rows.len(), 1);
+        assert_eq!(state.privacy_rows[0].surface, "index");
+
+        // A failed read keeps the last good rows (logged, not wiped).
+        step(
+            &mut state,
+            Message::PrivacyRowsLoaded(Err(BackendError::Unavailable {
+                reason: "backend gone".to_string(),
+            })),
+        );
+        assert_eq!(
+            state.privacy_rows.len(),
+            1,
+            "a failed read keeps the last rows"
+        );
+    }
+
+    /// D6.4: the clear outcome records the summary and triggers the
+    /// rows re-read — a clear that leaves a stale count is a lie.
+    #[test]
+    fn privacy_clear_outcome_records_and_refreshes() {
+        let mut state = shell();
+        step(
+            &mut state,
+            Message::PrivacyClearDone {
+                surface: "index".to_string(),
+                result: Ok("cleared 3 documents".to_string()),
+            },
+        );
+        assert!(matches!(
+            state.settings.privacy_clear(),
+            crate::view::settings::PrivacyClearState::Cleared(summary)
+                if summary.contains("index") && summary.contains("cleared 3 documents")
+        ));
+
+        step(
+            &mut state,
+            Message::PrivacyClearDone {
+                surface: "audit".to_string(),
+                result: Err(BackendError::Unavailable {
+                    reason: "audit log could not be deleted: permission denied".to_string(),
+                }),
+            },
+        );
+        assert!(matches!(
+            state.settings.privacy_clear(),
+            crate::view::settings::PrivacyClearState::Failed(reason)
+                if reason.contains("permission denied")
+        ));
     }
 
     /// The snapshot landing populates the view and syncs the

@@ -101,6 +101,62 @@ impl SearchFilters {
     }
 }
 
+/// One resolved model directory's on-disk footprint (D6.4): the
+/// privacy dashboard's "model files on disk" row. `size_bytes` is the
+/// sum of the directory's top-level files — model files are flat by
+/// layout (the acquisition manifest installs them beside each other).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelDirUsage {
+    /// Which backend kind serves from this directory (`chat`,
+    /// `planner`, `embedding`, `transcribe`, `vision`).
+    pub kind: String,
+    /// The resolved directory path as displayed.
+    pub path: String,
+    /// Sum of the directory's file sizes in bytes (0 when absent).
+    pub size_bytes: u64,
+}
+
+impl ModelDirUsage {
+    /// The usage rows for a resolved configuration, in a fixed kind
+    /// order (chat, planner, embedding, transcribe, vision). A kind
+    /// with no configured directory has no row — there is nothing
+    /// stored to answer for. Sizes are computed per call (model files
+    /// are few and large; a dashboard read is not a hot path); a
+    /// configured directory that does not exist reports size 0 — the
+    /// honest absent state, not an error.
+    pub fn from_dirs(dirs: &ModelDirs) -> Vec<Self> {
+        let configured: [(&str, Option<&PathBuf>); 5] = [
+            ("chat", dirs.chat.as_ref()),
+            ("planner", dirs.planner.as_ref()),
+            ("embedding", dirs.embedding.as_ref()),
+            ("transcribe", dirs.transcribe.as_ref()),
+            ("vision", dirs.vision.as_ref()),
+        ];
+        configured
+            .into_iter()
+            .filter_map(|(kind, dir)| {
+                let dir = dir?;
+                let size = dir
+                    .read_dir()
+                    .map(|entries| {
+                        entries
+                            .filter_map(|entry| entry.ok())
+                            .filter_map(|entry| entry.metadata().ok())
+                            .filter(|meta| meta.is_file())
+                            .map(|meta| meta.len())
+                            .sum::<u64>()
+                    })
+                    .unwrap_or(0);
+                Some(Self {
+                    kind: kind.to_string(),
+                    path: dir.display().to_string(),
+                    size_bytes: size,
+                })
+            })
+            .collect()
+    }
+}
+
 /// Metadata recorded for one indexed document alongside its text.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct DocMeta {
@@ -201,6 +257,21 @@ impl SearchService {
     /// Boot from the default data directory.
     pub fn open() -> (Arc<Self>, IndexLoad) {
         Self::open_at(&Self::default_data_dir())
+    }
+
+    /// D6.4: the resolved model directories and their on-disk size —
+    /// the privacy dashboard's "model files on disk" row. Resolution
+    /// is the same `ModelDirs::load` the assembly used, so the row
+    /// reports the directories the backends actually serve from.
+    /// Sizes are computed per call (model files are few and large; a
+    /// dashboard read is not a hot path). A configured directory that
+    /// does not exist reports size 0 — the honest absent state, not
+    /// an error.
+    pub fn model_dirs() -> Vec<ModelDirUsage> {
+        let Ok(dirs) = ModelDirs::load() else {
+            return Vec::new();
+        };
+        ModelDirUsage::from_dirs(&dirs)
     }
 
     /// Persist the current state to `data_dir` atomically and
@@ -376,6 +447,14 @@ impl SearchService {
             .into_iter()
             .filter(|id| id == folder || id.starts_with(&under))
             .collect();
+        doomed.iter().filter(|id| self.remove_document(id)).count()
+    }
+
+    /// D6.4: remove every document from every side of the index and
+    /// return the count removed. The privacy dashboard's index row is
+    /// the only caller — a full wipe, not a scoped one.
+    pub fn remove_all_documents(&self) -> usize {
+        let doomed = self.doc_ids();
         doomed.iter().filter(|id| self.remove_document(id)).count()
     }
 

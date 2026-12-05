@@ -156,6 +156,24 @@ impl AuditLog {
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect())
     }
+
+    /// D6.4: delete the log file and return the record count it held.
+    /// A missing log is already-empty (0), not an error — the clear is
+    /// idempotent, like every dashboard row's action. Future runs
+    /// recreate the file on their first append.
+    pub fn clear(&self) -> std::io::Result<usize> {
+        let count = match self.records() {
+            Ok(records) => records.len(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(err) => return Err(err),
+        };
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(count),
+            // Already gone: the clear already happened.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 impl AuditTrail for AuditLog {
