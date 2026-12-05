@@ -18,16 +18,29 @@
 //! stage-2 concern (Rhai host + helper process); this crate hosts
 //! *trusted* user automations under policy enforcement.
 
+mod audit;
 mod hotreload;
+mod model;
+mod runner;
 mod runtime;
+mod store;
 
+pub use audit::{AuditLog, AuditRecord, AuditTrail, MemoryAuditTrail};
 pub use hotreload::{
     checksums_for_dir, read_script_source, reload_plan, script_checksum, sync_scripts_dir,
     ReloadAction, ScriptChecksum, ScriptChecksums, SyncError,
 };
+pub use model::{
+    validate_manifest, Automation, AutomationManifest, FileEventKind, LoadError, Trigger,
+    TriggerEvent, MANIFEST_FORMAT_VERSION,
+};
+pub use runner::{run, RunOutcome, RunStatus, TriggerMismatch};
 pub use runtime::{ScriptRuntime, TimeoutConfig};
+pub use store::AutomationStore;
 
 use std::fmt;
+
+use serde::{Deserialize, Serialize};
 
 use serde_json::Value as Json;
 
@@ -173,7 +186,9 @@ impl From<mlua::Error> for AutomationError {
 pub const DENIED_ERROR_TAG: &str = "automation.denied";
 
 /// One recorded capability invocation, for the plan/execute/result strip.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Serialized into automation audit records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub struct InvocationRecord {
     /// Capability namespace, e.g. `"files"`.
     pub capability: String,
