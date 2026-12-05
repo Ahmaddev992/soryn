@@ -29,6 +29,7 @@ use soryn_core::{CapabilityMetadata, CoreResult, Intent, Plan, PlanStep, Planner
 use tracing::{info, instrument, warn};
 
 use crate::backend::ChatBackend as _;
+use crate::backend::StopFlag;
 use crate::chat::{CandleChatBackend, CandleChatConfig};
 use crate::config::ModelDirs;
 use crate::{AiError, AiResult};
@@ -263,7 +264,10 @@ impl CandlePlanner {
             .spawn(move || {
                 let result = match override_fn {
                     Some(f) => f(&prompt),
-                    None => backend.generate(&prompt, &mut |_| {}),
+                    // Planning is not cancellable (D1.4 scope): the
+                    // default flag never stops — the wall-clock budget
+                    // is the planner's own guard.
+                    None => backend.generate(&prompt, &StopFlag::default(), &mut |_| {}),
                 };
                 let _ = sender.send(result);
             });

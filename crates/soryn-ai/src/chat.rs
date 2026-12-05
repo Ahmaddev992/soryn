@@ -39,7 +39,7 @@ use candle_transformers::generation::LogitsProcessor;
 use candle_transformers::models::{llama, phi3, quantized_phi3, qwen2};
 use tokenizers::Tokenizer;
 
-use crate::backend::{model_exists, BackendInfo, BackendStatus, ChatBackend, ChatDelta};
+use crate::backend::{model_exists, BackendInfo, BackendStatus, ChatBackend, ChatDelta, StopFlag};
 use crate::{AiError, AiResult};
 
 /// Configuration for the local chat model.
@@ -451,6 +451,7 @@ impl CandleChatBackend {
     pub fn generate_with_stats(
         &self,
         prompt: &str,
+        stop: &StopFlag,
         on_delta: &mut dyn FnMut(ChatDelta),
     ) -> AiResult<(String, GenerationStats)> {
         self.with_loaded(|loaded| {
@@ -479,6 +480,12 @@ impl CandleChatBackend {
             let mut decoded = String::new();
 
             for step in 0..self.config.max_tokens {
+                // Cooperative cancellation (D1.4): the flag is checked
+                // before every token — a stop ends the loop with the
+                // prefix generated so far, never an error.
+                if stop.is_stopped() {
+                    break;
+                }
                 // First pass consumes the whole prompt at offset 0; then
                 // one token at a time, offset by its sequence position.
                 let (context, offset): (&[u32], usize) = if generated.is_empty() {
@@ -579,8 +586,13 @@ impl ChatBackend for CandleChatBackend {
         }
     }
 
-    fn generate(&self, prompt: &str, on_delta: &mut dyn FnMut(ChatDelta)) -> AiResult<String> {
-        self.generate_with_stats(prompt, on_delta)
+    fn generate(
+        &self,
+        prompt: &str,
+        stop: &StopFlag,
+        on_delta: &mut dyn FnMut(ChatDelta),
+    ) -> AiResult<String> {
+        self.generate_with_stats(prompt, stop, on_delta)
             .map(|(text, _)| text)
     }
 }
@@ -647,7 +659,7 @@ pub(crate) mod tests {
             ..Default::default()
         });
         let (_, stats) = backend
-            .generate_with_stats("hi", &mut |_| {})
+            .generate_with_stats("hi", &StopFlag::default(), &mut |_| {})
             .expect("generation succeeds");
         assert_eq!(stats.device, "cpu");
         std::fs::remove_dir_all(dir).ok();
@@ -763,7 +775,7 @@ pub(crate) mod tests {
         assert!(backend.status().is_unavailable());
         let mut deltas = Vec::new();
         let err = backend
-            .generate("hi", &mut |delta| deltas.push(delta))
+            .generate("hi", &StopFlag::default(), &mut |delta| deltas.push(delta))
             .expect_err("must fail");
         assert!(matches!(err, AiError::BackendUnavailable(_)));
         assert!(deltas.is_empty());
@@ -805,7 +817,9 @@ pub(crate) mod tests {
         let (backend, dir) = tiny_backend("generate", 4);
         let mut deltas = Vec::new();
         let (text, stats) = backend
-            .generate_with_stats("hello world", &mut |delta| deltas.push(delta))
+            .generate_with_stats("hello world", &StopFlag::default(), &mut |delta| {
+                deltas.push(delta)
+            })
             .expect("generation must succeed on the tiny model");
 
         assert_eq!(stats.tokens_generated, 4);
@@ -822,7 +836,9 @@ pub(crate) mod tests {
         // deterministic output exactly.
         let mut deltas2 = Vec::new();
         let (text2, _) = backend
-            .generate_with_stats("hello world", &mut |delta| deltas2.push(delta))
+            .generate_with_stats("hello world", &StopFlag::default(), &mut |delta| {
+                deltas2.push(delta)
+            })
             .expect("second generation must succeed");
         assert_eq!(text, text2);
         assert_eq!(deltas, deltas2);
@@ -830,7 +846,9 @@ pub(crate) mod tests {
         // The trait surface still reports the same contract.
         let mut streamed = String::new();
         let via_trait = backend
-            .generate("hello world", &mut |delta| streamed.push_str(&delta.token))
+            .generate("hello world", &StopFlag::default(), &mut |delta| {
+                streamed.push_str(&delta.token)
+            })
             .expect("trait generate");
         assert_eq!(via_trait, text);
         assert_eq!(streamed, text);
@@ -854,7 +872,7 @@ pub(crate) mod tests {
         // corruption.
         assert_eq!(backend.status(), BackendStatus::Ready);
         let err = backend
-            .generate("hi", &mut |_| {})
+            .generate("hi", &StopFlag::default(), &mut |_| {})
             .expect_err("corrupt weights must fail");
         match err {
             AiError::BackendUnavailable(reason) => {
@@ -882,7 +900,7 @@ pub(crate) mod tests {
             ..Default::default()
         });
         let err = backend
-            .generate("hi", &mut |_| {})
+            .generate("hi", &StopFlag::default(), &mut |_| {})
             .expect_err("unknown arch must fail typed");
         match err {
             AiError::BackendUnavailable(reason) => {
@@ -1062,7 +1080,9 @@ pub(crate) mod tests {
         assert_eq!(backend.status(), BackendStatus::Ready);
         let mut deltas = Vec::new();
         let (text, stats) = backend
-            .generate_with_stats("hello world", &mut |delta| deltas.push(delta))
+            .generate_with_stats("hello world", &StopFlag::default(), &mut |delta| {
+                deltas.push(delta)
+            })
             .expect("phi3 generation must succeed on the tiny model");
         assert_eq!(stats.tokens_generated, 4);
         assert_eq!(deltas.len(), 4);
@@ -1071,7 +1091,7 @@ pub(crate) mod tests {
         // A second completion must reset the KV cache and reproduce the
         // deterministic output exactly.
         let (text2, _) = backend
-            .generate_with_stats("hello world", &mut |_| {})
+            .generate_with_stats("hello world", &StopFlag::default(), &mut |_| {})
             .expect("second phi3 turn");
         assert_eq!(text, text2);
         std::fs::remove_dir_all(dir).ok();
@@ -1094,7 +1114,9 @@ pub(crate) mod tests {
         assert_eq!(backend.status(), BackendStatus::Ready);
         let mut deltas = Vec::new();
         let (text, stats) = backend
-            .generate_with_stats("hello world", &mut |delta| deltas.push(delta))
+            .generate_with_stats("hello world", &StopFlag::default(), &mut |delta| {
+                deltas.push(delta)
+            })
             .expect("quantized phi3 generation must succeed");
         assert_eq!(stats.tokens_generated, 4);
         assert_eq!(deltas.len(), 4);
@@ -1103,7 +1125,7 @@ pub(crate) mod tests {
         // The cache resets at each completion's prompt pass (offset 0),
         // so a second turn reproduces the first exactly.
         let (text2, _) = backend
-            .generate_with_stats("hello world", &mut |_| {})
+            .generate_with_stats("hello world", &StopFlag::default(), &mut |_| {})
             .expect("second GGUF turn");
         assert_eq!(text, text2);
         std::fs::remove_dir_all(dir).ok();
@@ -1138,7 +1160,7 @@ pub(crate) mod tests {
             ..Default::default()
         });
         let err = backend
-            .generate("hi", &mut |_| {})
+            .generate("hi", &StopFlag::default(), &mut |_| {})
             .expect_err("unknown GGUF architecture must fail typed");
         match err {
             AiError::BackendUnavailable(reason) => {
@@ -1173,9 +1195,11 @@ pub(crate) mod tests {
         let mut deltas = Vec::new();
         let started = Instant::now();
         let (text, stats) = backend
-            .generate_with_stats("Summarize what you are in one sentence.", &mut |delta| {
-                deltas.push(delta)
-            })
+            .generate_with_stats(
+                "Summarize what you are in one sentence.",
+                &StopFlag::default(),
+                &mut |delta| deltas.push(delta),
+            )
             .expect("real model generation");
         println!(
             "chat gen: {} tokens in {:.2}s ({:.1} tok/s) on {} [{} deltas]",
@@ -1192,7 +1216,7 @@ pub(crate) mod tests {
         // Second turn: the fallback chain and KV reset survive a real
         // model load — the stage-0 acceptance restated at chat scale.
         let (_, stats2) = backend
-            .generate_with_stats("And again, differently.", &mut |_| {})
+            .generate_with_stats("And again, differently.", &StopFlag::default(), &mut |_| {})
             .expect("second turn");
         println!(
             "turn 2: {:.1} tok/s on {}",

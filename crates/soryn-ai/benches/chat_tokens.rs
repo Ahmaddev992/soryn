@@ -19,6 +19,7 @@ use std::path::PathBuf;
 
 use candle_core::{DType, Device, Tensor};
 use criterion::{criterion_group, criterion_main, Criterion};
+use soryn_ai::backend::StopFlag;
 use soryn_ai::{CandleChatBackend, CandleChatConfig, ChatBackend, CHAT_MODEL_DIR_ENV};
 
 /// The tiny zero-weight Qwen2 fixture (same shape as the chat.rs test
@@ -123,7 +124,7 @@ fn cpu_leg(c: &mut Criterion) {
     group.bench_function("generate/32_tokens", |b| {
         b.iter(|| {
             backend
-                .generate_with_stats(black_box("hello world"), &mut |_| {})
+                .generate_with_stats(black_box("hello world"), &StopFlag::default(), &mut |_| {})
                 .expect("tiny model generates")
         })
     });
@@ -131,7 +132,7 @@ fn cpu_leg(c: &mut Criterion) {
 
     // One recorded summary line for the stage report.
     let (_, stats) = backend
-        .generate_with_stats("hello world", &mut |_| {})
+        .generate_with_stats("hello world", &StopFlag::default(), &mut |_| {})
         .expect("generates");
     println!(
         "STAGE5-MEASUREMENT {{\"metric\":\"chat_tokens_per_sec\",\"device\":\"cpu\",\"model\":\"tiny-qwen2-zero-weight\",\"tokens_per_sec\":{:.1},\"tokens\":{}}}",
@@ -174,6 +175,7 @@ fn real_model_leg(c: &mut Criterion) {
             backend
                 .generate_with_stats(
                     black_box("Summarize your capabilities in two sentences."),
+                    &StopFlag::default(),
                     &mut |_| {},
                 )
                 .expect("real model generates")
@@ -182,7 +184,11 @@ fn real_model_leg(c: &mut Criterion) {
     group.finish();
 
     let (_, stats) = backend
-        .generate_with_stats("Summarize your capabilities in two sentences.", &mut |_| {})
+        .generate_with_stats(
+            "Summarize your capabilities in two sentences.",
+            &StopFlag::default(),
+            &mut |_| {},
+        )
         .expect("generates");
     println!(
         "STAGE5-MEASUREMENT {{\"metric\":\"chat_tokens_per_sec\",\"device\":\"{}\",\"model\":\"SORYN_CHAT_MODEL_DIR\",\"tokens_per_sec\":{:.1},\"tokens\":{}}}",

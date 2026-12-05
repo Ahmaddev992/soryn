@@ -112,6 +112,26 @@ impl ChatSession {
             citations: Vec::new(),
         });
     }
+
+    /// The user stopped a streaming reply (D1.4): the partial body
+    /// settles into the transcript as-is — marked, so the transcript
+    /// never presents a truncated answer as complete.
+    pub fn reply_stopped(&mut self) {
+        if !self.in_flight {
+            return;
+        }
+        self.in_flight = false;
+        let body = std::mem::take(&mut self.streaming_body);
+        self.messages.push(ChatMessage {
+            role: Role::Assistant,
+            body: if body.is_empty() {
+                "(stopped before any output)".to_string()
+            } else {
+                format!("{body}\n\n(stopped)")
+            },
+            citations: Vec::new(),
+        });
+    }
 }
 
 impl Default for ChatSession {
@@ -198,5 +218,72 @@ mod tests {
         session.draft_changed("second".to_string());
         assert!(session.send().is_none());
         assert_eq!(session.messages().len(), 1);
+    }
+
+    // ---- D1.4: stopping a stream settles the transcript honestly ----
+
+    #[test]
+    fn stop_settles_the_partial_body_marked() {
+        let mut session = ChatSession::new();
+        session.draft_changed("hi".to_string());
+        session.send();
+        session.reply_chunk("partial answer so");
+        session.reply_chunk(" far");
+        session.reply_stopped();
+        assert!(!session.in_flight());
+        assert_eq!(session.messages().len(), 2);
+        let assistant = session.messages.last().unwrap();
+        // The prefix generated before the stop, marked as stopped —
+        // never presented as a complete answer.
+        assert_eq!(assistant.body, "partial answer so far\n\n(stopped)");
+        // A stopped reply carries no citations: none were composed.
+        assert!(assistant.citations.is_empty());
+    }
+
+    #[test]
+    fn stop_before_any_output_is_recorded() {
+        let mut session = ChatSession::new();
+        session.draft_changed("hi".to_string());
+        session.send();
+        session.reply_stopped();
+        assert!(!session.in_flight());
+        assert_eq!(
+            session.messages().last().unwrap().body,
+            "(stopped before any output)"
+        );
+    }
+
+    #[test]
+    fn stop_when_idle_is_a_no_op() {
+        let mut session = ChatSession::new();
+        session.reply_stopped();
+        assert!(session.is_empty());
+        assert_eq!(session.messages().len(), 0);
+    }
+
+    /// The golden identity (D1.4 AC 3) at the view-model level: the
+    /// chunks streamed in, settled by `reply_completed`, produce the
+    /// same message the pre-streaming one-shot path produced — same
+    /// body, same citations, one message shape either way.
+    #[test]
+    fn streamed_completion_matches_the_one_shot_message() {
+        let streamed = {
+            let mut session = ChatSession::new();
+            session.draft_changed("hi".to_string());
+            session.send();
+            for token in ["Twelve ", "invoices, ", "totaling $14k."] {
+                session.reply_chunk(token);
+            }
+            session.reply_completed(&reply("Twelve invoices, totaling $14k."));
+            session.messages().last().unwrap().clone()
+        };
+        let one_shot = {
+            let mut session = ChatSession::new();
+            session.draft_changed("hi".to_string());
+            session.send();
+            session.reply_completed(&reply("Twelve invoices, totaling $14k."));
+            session.messages().last().unwrap().clone()
+        };
+        assert_eq!(streamed, one_shot);
     }
 }

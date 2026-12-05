@@ -23,7 +23,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use soryn_ai::backend::{BackendInfo, BackendStatus, ChatBackend, ChatDelta};
+use soryn_ai::backend::{BackendInfo, BackendStatus, ChatBackend, ChatDelta, StopFlag};
 use soryn_ai::{AiError, AiResult, FallbackChat, CHAT_CAPABILITY};
 #[cfg(feature = "chat")]
 use soryn_ai::{CandleChatBackend, CandleChatConfig, CHAT_MODEL_DIR_ENV};
@@ -67,7 +67,12 @@ impl ChatBackend for ScriptedBackend {
             BackendStatus::Ready
         }
     }
-    fn generate(&self, _prompt: &str, on_delta: &mut dyn FnMut(ChatDelta)) -> AiResult<String> {
+    fn generate(
+        &self,
+        _prompt: &str,
+        _stop: &StopFlag,
+        on_delta: &mut dyn FnMut(ChatDelta),
+    ) -> AiResult<String> {
         let mut calls = self.calls.lock().expect("calls mutex");
         let call = *calls;
         *calls += 1;
@@ -107,13 +112,18 @@ impl<B: ChatBackend> ChatBackend for KillSwitch<B> {
             self.inner.status()
         }
     }
-    fn generate(&self, prompt: &str, on_delta: &mut dyn FnMut(ChatDelta)) -> AiResult<String> {
+    fn generate(
+        &self,
+        prompt: &str,
+        stop: &StopFlag,
+        on_delta: &mut dyn FnMut(ChatDelta),
+    ) -> AiResult<String> {
         if self.dead.load(Ordering::SeqCst) {
             return Err(AiError::Inference(
                 "CUDA context lost mid-generation (kill switch)".to_owned(),
             ));
         }
-        self.inner.generate(prompt, on_delta)
+        self.inner.generate(prompt, stop, on_delta)
     }
 }
 
@@ -131,7 +141,7 @@ fn chain_survives_killing_the_gpu_provider_mid_session() {
     let chain = FallbackChat::new(vec![Box::new(gpu), Box::new(cpu)]);
 
     let first = chain
-        .generate("turn one", &mut no_deltas())
+        .generate("turn one", &StopFlag::default(), &mut no_deltas())
         .expect("first turn");
     assert_eq!(first, "gpu");
 
@@ -139,7 +149,7 @@ fn chain_survives_killing_the_gpu_provider_mid_session() {
     gpu_kill.store(true, Ordering::SeqCst);
 
     let second = chain
-        .generate("turn two", &mut no_deltas())
+        .generate("turn two", &StopFlag::default(), &mut no_deltas())
         .expect("chain survives the kill");
     assert_eq!(second, "cpu");
     // A healthy remaining leg keeps the chain Ready — the documented
@@ -156,7 +166,7 @@ fn chain_survives_killing_the_gpu_provider_mid_session() {
         chain.status()
     );
     let err = chain
-        .generate("turn three", &mut no_deltas())
+        .generate("turn three", &StopFlag::default(), &mut no_deltas())
         .expect_err("no leg can serve");
     assert!(matches!(err, AiError::BackendUnavailable(_)));
 }
@@ -256,7 +266,7 @@ fn real_model_chain_survives_the_kill_when_opted_in() {
     let started = std::time::Instant::now();
     let mut deltas = 0usize;
     let text = chain
-        .generate(prompt, &mut |_| {
+        .generate(prompt, &StopFlag::default(), &mut |_| {
             deltas += 1;
         })
         .expect("real model serves turn one");
@@ -274,7 +284,7 @@ fn real_model_chain_survives_the_kill_when_opted_in() {
 
     let started = std::time::Instant::now();
     let text2 = chain
-        .generate(prompt, &mut |_| {})
+        .generate(prompt, &StopFlag::default(), &mut |_| {})
         .expect("chain survives the kill with real models loaded");
     println!(
         "STAGE5-MEASUREMENT {{\"metric\":\"fallback_kill_test\",\"stage\":\"turn2-after-kill\",\"reply_chars\":{},\"elapsed_ms\":{:.1}}}",

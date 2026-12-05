@@ -13,9 +13,9 @@ use iced::{
 };
 
 use crate::backend::{
-    parse_usage_timings, BackendError, ChatResponse, PaletteCapabilityState, PermissionState,
-    PlanPreviewSnapshot, PluginCatalogSnapshot, PluginInstallOutcome, SearchResponse, ShellBackend,
-    TierStateSnapshot,
+    parse_chat_response, parse_usage_timings, BackendError, ChatResponse, PaletteCapabilityState,
+    PermissionState, PlanPreviewSnapshot, PluginCatalogSnapshot, PluginInstallOutcome,
+    SearchResponse, ShellBackend, TierStateSnapshot,
 };
 use crate::view::catalog::{CatalogPanel, InstallState};
 use crate::view::chat::ChatSession;
@@ -32,6 +32,7 @@ use crate::view::theme::{self as theme_vm, THEME_NAMES};
 use crate::view::tier::TierPanel;
 use crate::view::usage::{now_ms, UsageLog};
 use serde_json::{json, Value};
+use soryn_core::streaming::StreamEvent;
 use soryn_core::{CapabilityMetadata, ExecutionReport, Principal};
 
 const INK: Color = Color::from_rgb(0.88, 0.90, 0.96);
@@ -91,9 +92,30 @@ pub struct ShellState {
     /// the record sites read this field, never the file. Starts on —
     /// the default the store also resolves to.
     usage_recording: bool,
+    /// D1.4: handle to the in-flight chat stream task — the Stop
+    /// button aborts it, dropping the event stream and cancelling
+    /// generation structurally.
+    chat_stream_handle: Option<iced::task::Handle>,
 }
 
 impl ShellState {
+    /// Settle a chat reply: the streamed body becomes the message, or
+    /// the failure surfaces inline. Shared by the streaming terminal
+    /// event and the one-shot fallback path (D1.4) — one transcript
+    /// shape either way.
+    fn settle_chat(state: &mut Self, result: Result<ChatResponse, BackendError>) -> Task<Message> {
+        match &result {
+            Ok(response) => {
+                state.chat.reply_completed(response);
+                if state.usage_recording {
+                    state.usage.record("chat.respond", now_ms());
+                }
+            }
+            Err(error) => state.chat.reply_failed(&error.to_string()),
+        }
+        Task::none()
+    }
+
     /// The host grants the shell principal its scope before handing the
     /// state over — permissions never mutate through the trait.
     pub fn new(backend: Arc<dyn ShellBackend>, principal: Principal) -> Self {
@@ -119,6 +141,7 @@ impl ShellState {
             theme_error: None,
             settings: SettingsView::new(),
             usage_recording: true,
+            chat_stream_handle: None,
         }
     }
 
@@ -203,6 +226,15 @@ pub enum Message {
     ChatInput(String),
     ChatSubmit,
     ChatDone(Result<ChatResponse, BackendError>),
+    /// D1.4: one event from the streaming transport — a token chunk,
+    /// or the terminal Final/Failed.
+    ChatEvent(Result<StreamEvent, BackendError>),
+    /// D1.4: the streaming transport closed — the terminal event
+    /// (Final with the composed response, or Failed) landed.
+    ChatStreamDone(Result<ChatResponse, BackendError>),
+    /// D1.4: the user pressed Stop — abort the stream task; the
+    /// partial body settles into the transcript as-is.
+    ChatStop,
     IntentInput(String),
     IntentSubmit,
     IntentDone(Result<ExecutionReport, BackendError>),
@@ -518,23 +550,68 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
         }
         Message::ChatSubmit => match state.chat.send() {
             Some(message) => {
+                // D1.4: stream over the D1.3 transport — each event
+                // becomes a message as it arrives, so tokens render
+                // progressively. The task is abortable: the Stop
+                // button drops the stream, cancelling generation.
                 let backend = Arc::clone(&state.backend);
-                Task::perform(backend.chat(message), Message::ChatDone)
+                let stream_task =
+                    Task::future(backend.chat_streaming(message)).then(|result| match result {
+                        Ok(events) => Task::run(events, Message::ChatEvent),
+                        Err(error) => Task::done(Message::ChatStreamDone(Err(error))),
+                    });
+                let (abortable, handle) = stream_task.abortable();
+                state.chat_stream_handle = Some(handle);
+                abortable
             }
             None => Task::none(),
         },
-        Message::ChatDone(result) => {
-            match &result {
-                Ok(response) => {
-                    state.chat.reply_completed(response);
-                    if state.usage_recording {
-                        state.usage.record("chat.respond", now_ms());
-                    }
-                }
-                Err(error) => state.chat.reply_failed(&error.to_string()),
+        // D1.4: a chunk or terminal event from the streaming transport.
+        Message::ChatEvent(event) => match event {
+            Ok(StreamEvent::Chunk { data }) => {
+                // Token chunks are plain strings from the chat handler.
+                let token = data.as_str().unwrap_or_default().to_string();
+                state.chat.reply_chunk(&token);
+                Task::none()
             }
+            Ok(StreamEvent::Final { output }) => {
+                state.chat_stream_handle = None;
+                let result = parse_chat_response(output);
+                ShellState::settle_chat(state, result)
+            }
+            Ok(StreamEvent::Failed { message }) => {
+                state.chat_stream_handle = None;
+                ShellState::settle_chat(
+                    state,
+                    Err(BackendError::CapabilityFailed {
+                        capability: "chat.respond".to_string(),
+                        message,
+                    }),
+                )
+            }
+            // A transport-level failure (denial before the stream
+            // existed, or a dropped producer) — same settle path.
+            Err(error) => {
+                state.chat_stream_handle = None;
+                ShellState::settle_chat(state, Err(error))
+            }
+        },
+        Message::ChatStreamDone(result) => {
+            state.chat_stream_handle = None;
+            ShellState::settle_chat(state, result)
+        }
+        Message::ChatStop => {
+            // Abort drops the event stream → the CapabilityStream's
+            // producer future drops → the generator thread's next
+            // token send fails → its stop flag flips → the loop ends.
+            // The partial body settles into the transcript as-is.
+            if let Some(handle) = state.chat_stream_handle.take() {
+                handle.abort();
+            }
+            state.chat.reply_stopped();
             Task::none()
         }
+        Message::ChatDone(result) => ShellState::settle_chat(state, result),
         Message::IntentInput(text) => {
             state.intent_draft = text;
             Task::none()
@@ -1260,6 +1337,14 @@ fn chat_pane(state: &ShellState) -> Element<'_, Message> {
                 streaming
             })
             .style(|_| text::Style { color: Some(MUTED) }),
+        );
+        // D1.4: a streaming reply can be stopped — the abort drops the
+        // event stream, which drops the CapabilityStream, which stops
+        // generation at the next token boundary.
+        messages = messages.push(
+            button(text("Stop").size(11))
+                .on_press(Message::ChatStop)
+                .padding(4),
         );
     }
 

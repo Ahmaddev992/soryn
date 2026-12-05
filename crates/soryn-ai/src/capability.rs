@@ -19,13 +19,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use serde_json::{json, Value};
+use tokio::sync::mpsc;
+
+use soryn_core::streaming::StreamEvent;
 use soryn_core::{
     CapabilityMetadata, CapabilityRegistry, CoreError, RegisteredCapability, Scope, Tier,
 };
 
 use crate::backend::{
-    BackendStatus, ChatBackend, EmbeddingBackend, ImageEmbeddingBackend, OcrBackend,
-    TranscriptionBackend, UnavailableBackend,
+    BackendInfo, BackendStatus, ChatBackend, ChatDelta, EmbeddingBackend, ImageEmbeddingBackend,
+    OcrBackend, StopFlag, TranscriptionBackend, UnavailableBackend,
 };
 use crate::bm25::{Bm25Index, ScoredMatch};
 use crate::config::ModelDirs;
@@ -663,6 +666,15 @@ pub const PLANNER_MODEL_DIR_ENV: &str = "SORYN_PLANNER_MODEL_DIR";
 /// Shared chat backend for capability assembly.
 pub type SharedChatBackend = Arc<dyn ChatBackend>;
 
+/// Depth of the bounded tokio channel between the generator thread and
+/// the stream forwarder (D1.4). Backpressure, not buffering: a slow
+/// consumer parks the forwarder at its transport `send`, the forwarder
+/// parks the generator at `blocking_send` once this fills, and the
+/// generator then parks at its own stop check — a stream's memory is
+/// bounded by this depth plus the transport's
+/// [`STREAM_CHANNEL_CAPACITY`], never by the output length.
+pub const TOKEN_CHANNEL_CAPACITY: usize = 32;
+
 /// Candle chat backend for assembly (`chat` feature + a configured
 /// model directory); the unavailable stub otherwise — same pattern as
 /// the other model-backed backends above.
@@ -687,16 +699,73 @@ pub fn chat_backend_from_dirs(dirs: &ModelDirs) -> SharedChatBackend {
     ))
 }
 
+/// Demo chat backend for QA evidence and demos (D1.4): a scripted
+/// multi-token generator selected by `SORYN_CHAT_DEMO=1` ahead of the
+/// real model resolution — the same env-selected-backend pattern as
+/// the fs-event source and the lab backend. It streams a fixed reply
+/// one token at a time with visible pacing, so the chat pane's
+/// progressive rendering and the Stop control can be exercised (and
+/// captured) without a model on the machine. Never selected by
+/// default; a demo session is a deliberate act.
+///
+/// The reply text says what it is: a demo, not a model answer — the
+/// surface never passes scripted output off as generation.
+pub struct DemoChatBackend {
+    /// Milliseconds between tokens — the pacing the UI renders at.
+    pub pacing_ms: u64,
+}
+
+impl ChatBackend for DemoChatBackend {
+    fn info(&self) -> BackendInfo {
+        BackendInfo {
+            name: "demo-chat",
+            runtime: "scripted",
+            model: "demo (scripted reply)".to_owned(),
+        }
+    }
+    fn status(&self) -> BackendStatus {
+        BackendStatus::Ready
+    }
+    fn generate(
+        &self,
+        _prompt: &str,
+        stop: &StopFlag,
+        on_delta: &mut dyn FnMut(ChatDelta),
+    ) -> Result<String, super::AiError> {
+        // One word per token, paced, with the same per-token stop
+        // check the real Candle loop honors.
+        let reply = "This is a demo reply: each word arrives as its own streamed token, paced so the chat pane renders it progressively — press Stop to cancel mid-stream.";
+        let mut text = String::new();
+        for word in reply.split_whitespace() {
+            if stop.is_stopped() {
+                break;
+            }
+            let token = if text.is_empty() {
+                word.to_owned()
+            } else {
+                format!(" {word}")
+            };
+            text.push_str(&token);
+            on_delta(ChatDelta { token });
+            std::thread::sleep(std::time::Duration::from_millis(self.pacing_ms));
+        }
+        Ok(text)
+    }
+}
+
 /// Register `chat.respond` — local chat generation behind its own scope
 /// (D1.5: the capability name is the scope, so a policy can deny chat
 /// per-capability; the shell grants its session this scope beside
 /// `shell.ui`). Input `{ "message": "…" }`; output `{ "reply",
 /// "citations": [], "deltas" }` — `deltas` counts the streamed token
-/// chunks the backend emitted. The registry transport is one-shot, so the
-/// handler aggregates the per-token deltas into the reply; `deltas` > 1
-/// proves streaming ran end-to-end through the real model loop. An
-/// unready backend (no model configured) fails typed — a capability
-/// failure carrying the backend's reason, never a canned reply.
+/// chunks the backend emitted. D1.4: the capability registers a
+/// streaming handler — one Chunk per decoded token over the D1.3
+/// transport, the Final carrying the composed reply — while the
+/// one-shot handler stays as the aggregation fallback for
+/// non-streaming callers (plan steps, `invoke`); both produce the
+/// same composed output. An unready backend (no model configured)
+/// fails typed — a capability failure carrying the backend's reason,
+/// never a canned reply.
 pub fn register_chat_capability(
     registry: &Arc<CapabilityRegistry>,
     backend: SharedChatBackend,
@@ -711,27 +780,126 @@ pub fn register_chat_capability(
     // D6.2: Pro tier — all AI model backends unlock with Pro.
     .requiring_tier(Tier::Pro);
 
-    let capability = RegisteredCapability::new(metadata, move |input: Value| {
-        let backend = Arc::clone(&backend);
-        async move {
-            let message = input["message"].as_str().unwrap_or_default().to_string();
-            if message.is_empty() {
-                return Err("no message in the request".to_owned());
+    let backend_oneshot = Arc::clone(&backend);
+    let capability = RegisteredCapability::new_streaming(
+        metadata,
+        // One-shot path (the aggregation fallback, D1.4): unchanged
+        // behavior — the executor's plan steps and any non-streaming
+        // caller get the same composed reply as before.
+        move |input: Value| {
+            let backend = Arc::clone(&backend_oneshot);
+            async move {
+                let message = input["message"].as_str().unwrap_or_default().to_string();
+                if message.is_empty() {
+                    return Err("no message in the request".to_owned());
+                }
+                require_ready(backend.status()).map_err(|reason| {
+                    json!({ "error": reason, "status": "unavailable" }).to_string()
+                })?;
+                let mut reply = String::new();
+                let mut deltas = 0usize;
+                let text = backend
+                    .generate(&message, &StopFlag::default(), &mut |delta| {
+                        reply.push_str(&delta.token);
+                        deltas += 1;
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "reply": text, "citations": [], "deltas": deltas }))
             }
-            require_ready(backend.status()).map_err(|reason| {
-                json!({ "error": reason, "status": "unavailable" }).to_string()
-            })?;
-            let mut reply = String::new();
-            let mut deltas = 0usize;
-            let text = backend
-                .generate(&message, &mut |delta| {
-                    reply.push_str(&delta.token);
+        },
+        // Streaming path (D1.4): one Chunk per decoded token over the
+        // D1.3 transport, the Final carrying the same composed output
+        // the one-shot path returns. The synchronous Candle loop runs
+        // on a plain thread (it must never block a runtime worker);
+        // a bounded tokio channel hands its tokens to a forwarder that
+        // `send().await`s them onto the transport — the forwarder's
+        // receive is awaited, so each token yields the producer future
+        // back to the caller's poll and chunks reach the consumer as
+        // they are produced. Cancellation is
+        // structural, not a flag the shell must own: dropping the
+        // CapabilityStream closes the transport sender → the
+        // forwarder's send fails → it exits → the token receiver
+        // drops → the generator's `blocking_send` fails and it flips
+        // its stop flag → the loop ends at the next token boundary.
+        // Backpressure is the bounded tokio channel: a slow consumer
+        // parks the forwarder, the forwarder parks the generator,
+        // memory stays bounded by the channel depth.
+        move |input: Value, sender: mpsc::Sender<StreamEvent>| {
+            let backend = Arc::clone(&backend);
+            async move {
+                let message = input["message"].as_str().unwrap_or_default().to_string();
+                if message.is_empty() {
+                    return Err("no message in the request".to_owned());
+                }
+                require_ready(backend.status()).map_err(|reason| {
+                    json!({ "error": reason, "status": "unavailable" }).to_string()
+                })?;
+
+                let stop = StopFlag::new();
+                let (token_tx, mut token_rx) = mpsc::channel::<String>(TOKEN_CHANNEL_CAPACITY);
+                let backend_thread = Arc::clone(&backend);
+                let stop_for_loop = stop.clone();
+                let generator = std::thread::Builder::new()
+                    .name("soryn-chat-generate".to_owned())
+                    .spawn(move || {
+                        backend_thread.generate(&message, &stop_for_loop, &mut |delta| {
+                            // A send error means the forwarder is
+                            // gone (consumer cancelled): flip the
+                            // stop flag so the loop ends at the
+                            // next token instead of erroring.
+                            // `blocking_send` is legal here: this is
+                            // a plain thread, never a runtime worker.
+                            if token_tx.blocking_send(delta.token).is_err() {
+                                stop_for_loop.stop();
+                            }
+                        })
+                    })
+                    .map_err(|e| format!("failed to spawn chat generation: {e}"))?;
+
+                let mut deltas = 0usize;
+                let mut cancelled = false;
+                // Forward tokens onto the transport until it closes
+                // (consumer cancelled) or the generator finishes. The
+                // receive is awaited, never blocking: each token
+                // yields the producer future back to the caller's
+                // poll, so chunks reach the consumer as they are
+                // produced — a blocking receive here would hold the
+                // polling executor for the whole generation and the
+                // UI would render nothing until completion.
+                while let Some(token) = token_rx.recv().await {
+                    if sender.send(StreamEvent::chunk(token)).await.is_err() {
+                        cancelled = true;
+                        break;
+                    }
                     deltas += 1;
-                })
-                .map_err(|e| e.to_string())?;
-            Ok(json!({ "reply": text, "citations": [], "deltas": deltas }))
-        }
-    });
+                }
+                // Release the generator's backpressure before joining:
+                // with the receiver dropped, the generator's next
+                // `blocking_send` fails and flips its stop flag, so the
+                // loop ends within one token even when the channel
+                // buffer is full. Joining without this drop could park
+                // the generator on a full channel forever.
+                drop(token_rx);
+                // Join so a cancelled generator's failure is observed,
+                // never swallowed — but only after the stop flag has
+                // had its effect; the loop exits within one token.
+                let outcome = generator
+                    .join()
+                    .map_err(|_| "chat generation thread panicked".to_owned())?;
+
+                if cancelled {
+                    // The prefix generated so far IS the transcript
+                    // state; the shell settles it. A cancelled stream
+                    // is not an error — the caller chose to stop.
+                    return Ok(
+                        json!({ "reply": "", "citations": [], "deltas": deltas, "cancelled": true }),
+                    );
+                }
+                let text = outcome.map_err(|e| e.to_string())?;
+                Ok(json!({ "reply": text, "citations": [], "deltas": deltas }))
+            }
+        },
+    );
 
     pollster::block_on(registry.register(capability))
 }
@@ -739,8 +907,11 @@ pub fn register_chat_capability(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::{BackendInfo, ChatDelta};
+    use crate::error::AiResult;
     use serde_json::json;
     use soryn_core::{CoreError, Principal};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const TEST_SCOPE: &str = "shell.ui";
 
@@ -1216,5 +1387,190 @@ mod tests {
         assert_eq!(parse_iso_date_utc("2023-02-29"), None);
         assert_eq!(parse_iso_date_utc("2026-00-10"), None);
         assert_eq!(parse_iso_date_utc("not-a-date"), None);
+    }
+
+    // ---- D1.4: streaming chat over the D1.3 transport ----
+
+    /// A scripted multi-token chat backend: emits `tokens` one-token
+    /// deltas (with a small pacing gap so a consumer can cancel
+    /// mid-stream), then returns the joined text — the same shape the
+    /// real Candle loop produces. Instrumented for the cancellation
+    /// test: shared counters record how many tokens were emitted and
+    /// when the loop ended.
+    struct MultiTokenBackend {
+        tokens: usize,
+        /// Milliseconds to sleep between tokens — cancellation headroom.
+        pacing_ms: u64,
+        /// Total deltas emitted (shared, for the cancellation probe).
+        emitted: Arc<AtomicUsize>,
+        /// Set when the generate loop returns (shared probe).
+        finished: Arc<AtomicBool>,
+    }
+
+    impl MultiTokenBackend {
+        fn new(tokens: usize, pacing_ms: u64) -> Arc<Self> {
+            Arc::new(Self {
+                tokens,
+                pacing_ms,
+                emitted: Arc::new(AtomicUsize::new(0)),
+                finished: Arc::new(AtomicBool::new(false)),
+            })
+        }
+    }
+
+    impl ChatBackend for MultiTokenBackend {
+        fn info(&self) -> BackendInfo {
+            BackendInfo {
+                name: "multi-token-scripted",
+                runtime: "scripted",
+                model: "scripted".to_owned(),
+            }
+        }
+        fn status(&self) -> BackendStatus {
+            BackendStatus::Ready
+        }
+        fn generate(
+            &self,
+            _prompt: &str,
+            stop: &StopFlag,
+            on_delta: &mut dyn FnMut(ChatDelta),
+        ) -> AiResult<String> {
+            let mut text = String::new();
+            for i in 0..self.tokens {
+                // The Candle loop's contract: the flag is checked
+                // before every token; a stop returns the prefix.
+                if stop.is_stopped() {
+                    break;
+                }
+                let token = format!(" tok{i}");
+                text.push_str(&token);
+                on_delta(ChatDelta { token });
+                self.emitted.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(self.pacing_ms));
+            }
+            self.finished.store(true, Ordering::SeqCst);
+            Ok(text)
+        }
+    }
+
+    fn chat_registry(backend: SharedChatBackend) -> (Arc<CapabilityRegistry>, Principal) {
+        let registry = Arc::new(CapabilityRegistry::new());
+        install_pro(&registry);
+        register_chat_capability(&registry, backend, Scope::new(CHAT_CAPABILITY))
+            .expect("chat capability registers");
+        let user = Principal::new("test.shell");
+        soryn_core::grant_scope(&registry, user.clone(), Scope::new(CHAT_CAPABILITY));
+        (registry, user)
+    }
+
+    /// The streamed Final carries the composed reply the one-shot
+    /// invoke returns — the golden identity the transcript depends on
+    /// (D1.4 AC 3): one message shape either way.
+    #[tokio::test]
+    async fn streamed_final_matches_the_one_shot_reply() {
+        let backend = MultiTokenBackend::new(5, 0);
+        let (registry, user) = chat_registry(backend);
+
+        let one_shot = registry
+            .invoke(CHAT_CAPABILITY, &user, json!({ "message": "hello" }))
+            .await
+            .expect("one-shot answers");
+
+        let mut stream = registry
+            .invoke_streaming(CHAT_CAPABILITY, &user, json!({ "message": "hello" }))
+            .await
+            .expect("streaming answers");
+        let mut chunks = Vec::new();
+        let mut final_output = None;
+        while let Some(event) = stream.recv().await {
+            match event {
+                StreamEvent::Chunk { data } => chunks.push(data),
+                StreamEvent::Final { output } => final_output = Some(output),
+                StreamEvent::Failed { message } => panic!("stream failed: {message}"),
+            }
+        }
+        let final_output = final_output.expect("terminal Final event");
+        assert!(chunks.len() >= 5, "one chunk per token, got {chunks:?}");
+
+        // The identity: same reply, same citations, same deltas.
+        assert_eq!(final_output, one_shot);
+        assert_eq!(final_output["reply"], one_shot["reply"]);
+        assert_eq!(final_output["citations"], one_shot["citations"]);
+        assert_eq!(final_output["deltas"], one_shot["deltas"]);
+
+        // The chunks compose into exactly that reply — the UI's
+        // progressive body converges on the stored message.
+        let composed: String = chunks
+            .iter()
+            .map(|c| c.as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(composed, one_shot["reply"]);
+    }
+
+    /// Cancelling mid-stream stops generation and leaves the transcript
+    /// consistent (D1.4 AC 2): dropping the CapabilityStream ends the
+    /// generator within a bounded number of further tokens — the stop
+    /// flag flips on the failed send — and the transcript state stays
+    /// consistent (the prefix generated before the drop, never a
+    /// phantom continuation).
+    #[tokio::test]
+    async fn dropping_the_stream_stops_generation() {
+        let backend = MultiTokenBackend::new(10_000, 2);
+        let (registry, user) = chat_registry(backend.clone());
+        let emitted = Arc::clone(&backend.emitted);
+        let finished = Arc::clone(&backend.finished);
+
+        let mut stream = registry
+            .invoke_streaming(CHAT_CAPABILITY, &user, json!({ "message": "hello" }))
+            .await
+            .expect("streaming answers");
+
+        // Consume a few chunks, then drop mid-stream — the consumer's
+        // cancel gesture in the shell.
+        for _ in 0..3 {
+            assert!(stream.recv().await.is_some(), "chunks flow");
+        }
+        let at_cancel = emitted.load(Ordering::SeqCst);
+        drop(stream);
+
+        // The generator must end on its own within a bounded window:
+        // the drop closes the transport sender, the forwarder's send
+        // fails, the token receiver drops, the generator's next send
+        // fails and flips its stop flag, and the loop exits at the
+        // next token boundary. A few hundred ms is generous for a
+        // 2ms/token loop; a leaked generator fails this on timeout.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !finished.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "generator did not stop after the stream was dropped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Bounded overshoot: at most a handful of tokens past the
+        // cancel point (channel depths + one token boundary), never
+        // the rest of the 10,000-token run.
+        let overshoot = emitted.load(Ordering::SeqCst) - at_cancel;
+        assert!(
+            overshoot <= 200,
+            "generation ran {overshoot} tokens past cancellation"
+        );
+    }
+
+    /// The one-shot path still answers after D1.4 (the fallback
+    /// contract): non-streaming callers — plan steps, `invoke` — get
+    /// the same composed output without touching the streaming
+    /// transport.
+    #[tokio::test]
+    async fn one_shot_path_still_serves_non_streaming_callers() {
+        let backend = MultiTokenBackend::new(4, 0);
+        let (registry, user) = chat_registry(backend);
+
+        let out = registry
+            .invoke(CHAT_CAPABILITY, &user, json!({ "message": "hello" }))
+            .await
+            .expect("one-shot answers");
+        assert_eq!(out["deltas"], json!(4));
+        assert_eq!(out["reply"], json!(" tok0 tok1 tok2 tok3"));
     }
 }

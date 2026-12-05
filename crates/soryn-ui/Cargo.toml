@@ -42,6 +42,10 @@ tokio.workspace = true
 # D6.5: the native file dialog for "Import license…" — the OS picker,
 # no embedded webview, no custom dialog code.
 native-dialog = "0.7"
+# D1.4: stream adapters for the chat token stream (StreamExt on the
+# CapabilityStream poll loop) — iced re-exports `futures`, but the
+# explicit dependency keeps the version pinned here.
+futures = "0.3"
 
 [features]
 # D1.1: pull the local-LLM planner into the shell build (implies

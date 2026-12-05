@@ -7,6 +7,8 @@
 //! the hybrid search path keeps working on the lexical scorer alone.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Where a backend stands, as the shell status line reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,16 +61,46 @@ pub struct ChatDelta {
     pub token: String,
 }
 
+/// Cooperative cancellation flag for a chat generation (0.4 D1.4).
+/// Shared between the caller that owns cancellation (the streaming
+/// shell, the capability's stream handler) and the synchronous token
+/// loop, which checks it before every token: flipping it ends the
+/// loop after the current token, and the completion returns the
+/// prefix generated so far — a cancelled completion is a prefix, not
+/// an error. `Default` is the never-stop flag.
+#[derive(Debug, Clone, Default)]
+pub struct StopFlag(Arc<AtomicBool>);
+
+impl StopFlag {
+    /// A fresh, unset flag.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// End the generation at its next token boundary.
+    pub fn stop(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// True once [`stop`](Self::stop) has been called.
+    pub fn is_stopped(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// A local chat-generation backend (Candle at stage 0).
 pub trait ChatBackend: Send + Sync {
     fn info(&self) -> BackendInfo;
     fn status(&self) -> BackendStatus;
 
     /// Generate a completion for `prompt`, invoking `on_delta` per token.
+    /// `stop` is checked before every token — flipping it ends the loop
+    /// after the current token and returns the text generated so far.
     /// Streaming keeps the shell responsive; nothing here touches a network.
     fn generate(
         &self,
         prompt: &str,
+        stop: &StopFlag,
         on_delta: &mut dyn FnMut(ChatDelta),
     ) -> Result<String, super::AiError>;
 }
@@ -200,6 +232,7 @@ impl ChatBackend for UnavailableBackend {
     fn generate(
         &self,
         _prompt: &str,
+        _stop: &StopFlag,
         _on_delta: &mut dyn FnMut(ChatDelta),
     ) -> Result<String, super::AiError> {
         Err(self.err())

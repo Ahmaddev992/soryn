@@ -16,6 +16,11 @@ tracing.workspace = true
 soryn-core = { path = "../soryn-core" }
 serde_json.workspace = true
 serde = { version = "1.0", features = ["derive"] }
+# D1.4: the chat capability's stream handler runs the synchronous Candle
+# loop on `spawn_blocking` and sends StreamEvents over the registry's
+# tokio mpsc channel. `rt` is the minimum spawn_blocking needs; `sync`
+# is the channel (soryn-core already carries it).
+tokio = { workspace = true, features = ["rt", "sync"] }
 # Model-directory config file (D5.4): `soryn.toml` `[models]` table.
 toml = "0.8"
 pollster.workspace = true
