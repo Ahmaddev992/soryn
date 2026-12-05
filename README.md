@@ -193,6 +193,7 @@ downloads a model or touches a network.
 | [`docs/first-run.md`](docs/first-run.md) | The first-run welcome tour: steps, skips, completion flag |
 | [`docs/models/models.md`](docs/models/models.md) | Model supply: recommended models and download |
 | [`docs/command-palette.md`](docs/command-palette.md) | The command palette |
+| [`docs/releases/0.4-delivery-report.md`](docs/releases/0.4-delivery-report.md) | The 0.4 delivery report: what shipped, how it was verified, what stays owner-gated |
 | [`docs/driver/README.md`](docs/driver/README.md) | The kernel minifilter driver: signing, distribution, validation |
 | [`docs/marketplace-revenue.md`](docs/marketplace-revenue.md) | Marketplace pipeline and revenue accounting |
 | [`docs/deployment.md`](docs/deployment.md) | Business provisioning and silent install |
