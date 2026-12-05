@@ -50,7 +50,7 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// Every section, in display/index order.
-    pub const ALL: [SettingsSection; 7] = [
+    pub const ALL: [SettingsSection; 8] = [
         SettingsSection::TierUpgrade,
         SettingsSection::Catalog,
         SettingsSection::Presets,
@@ -61,7 +61,7 @@ impl SettingsSection {
         SettingsSection::Backup,
     ];
 
-    /// The section's index label as the view renders it (`1.` … `7.`).
+    /// The section's index label as the view renders it (`1.` … `8.`).
     pub fn index_number(self) -> usize {
         Self::ALL
             .iter()
@@ -396,11 +396,12 @@ mod tests {
     #[test]
     fn index_lists_every_section_in_order() {
         let sections = SettingsSection::ALL;
-        assert_eq!(sections.len(), 7);
+        assert_eq!(sections.len(), 8);
         assert_eq!(sections[0], SettingsSection::TierUpgrade);
         assert_eq!(sections[4], SettingsSection::Folders);
-        assert_eq!(sections[5], SettingsSection::IndexHealth);
-        assert_eq!(sections[6], SettingsSection::Backup);
+        assert_eq!(sections[5], SettingsSection::LabEndpoint);
+        assert_eq!(sections[6], SettingsSection::IndexHealth);
+        assert_eq!(sections[7], SettingsSection::Backup);
         // Index numbers are 1-based and complete.
         for (position, section) in sections.iter().enumerate() {
             assert_eq!(section.index_number(), position + 1);
@@ -511,9 +512,9 @@ mod tests {
 
     #[test]
     fn index_health_section_is_in_the_index_with_metadata() {
-        // Seventh section, between Lab endpoint and Backup.
-        assert_eq!(SettingsSection::ALL.len(), 7);
-        assert_eq!(SettingsSection::ALL[5], SettingsSection::IndexHealth);
+        // Eighth section, between Lab endpoint and Backup.
+        assert_eq!(SettingsSection::ALL.len(), 8);
+        assert_eq!(SettingsSection::ALL[6], SettingsSection::IndexHealth);
         assert_eq!(SettingsSection::IndexHealth.title(), "Index health");
         assert!(!SettingsSection::IndexHealth.env_override().is_empty());
         assert!(SettingsSection::IndexHealth
