@@ -346,7 +346,6 @@ fn virtual_screen_region_platform() -> Result<Region, CaptureError> {
 
 #[cfg(target_os = "windows")]
 fn capture_region_platform(region: &Region) -> Result<CapturedFrame, CaptureError> {
-    use windows_sys::Win32::Foundation::NULL;
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
@@ -364,7 +363,7 @@ fn capture_region_platform(region: &Region) -> Result<CapturedFrame, CaptureErro
 
     let (width, height) = (region.width as i32, region.height as i32);
     unsafe {
-        let screen_dc = GetDC(NULL);
+        let screen_dc = GetDC(std::ptr::null_mut());
         if screen_dc.is_null() {
             return Err(CaptureError::Platform {
                 reason: "GetDC(NULL) returned null".to_string(),
@@ -372,7 +371,7 @@ fn capture_region_platform(region: &Region) -> Result<CapturedFrame, CaptureErro
         }
         let mem_dc = CreateCompatibleDC(screen_dc);
         if mem_dc.is_null() {
-            ReleaseDC(0, screen_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
             return Err(CaptureError::Platform {
                 reason: "CreateCompatibleDC returned null".to_string(),
             });
@@ -380,7 +379,7 @@ fn capture_region_platform(region: &Region) -> Result<CapturedFrame, CaptureErro
         let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
         if bitmap.is_null() {
             DeleteDC(mem_dc);
-            ReleaseDC(0, screen_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
             return Err(CaptureError::Platform {
                 reason: "CreateCompatibleBitmap returned null".to_string(),
             });
@@ -408,7 +407,7 @@ fn capture_region_platform(region: &Region) -> Result<CapturedFrame, CaptureErro
         SelectObject(mem_dc, previous);
         DeleteObject(bitmap);
         DeleteDC(mem_dc);
-        ReleaseDC(0, screen_dc);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
         // BGRA from GDI reads as RGBA through the pixel-swap in
         // read_bitmap_pixels; a failed read surfaces typed here.
         rgba
@@ -426,7 +425,7 @@ unsafe fn read_bitmap_pixels(
     height: i32,
 ) -> Result<CapturedFrame, CaptureError> {
     use windows_sys::Win32::Graphics::Gdi::{
-        GetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        GetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, RGBQUAD,
     };
 
     let mut bmi = BITMAPINFO {
@@ -444,7 +443,12 @@ unsafe fn read_bitmap_pixels(
             biClrUsed: 0,
             biClrImportant: 0,
         },
-        bmiColors: [0; 1],
+        bmiColors: [RGBQUAD {
+            rgbBlue: 0,
+            rgbGreen: 0,
+            rgbRed: 0,
+            rgbReserved: 0,
+        }; 1],
     };
     let mut pixels = vec![0u8; width as usize * height as usize * 4];
     let copied = GetDIBits(
