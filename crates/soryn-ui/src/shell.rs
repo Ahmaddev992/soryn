@@ -5439,14 +5439,14 @@ mod tests {
     fn first_run_cta_routes_to_its_surface_and_completes() {
         use crate::view::first_run::{CtaTarget, FIRST_RUN_STEPS};
 
-        for (step, target) in FIRST_RUN_STEPS
+        for (first_step, target) in FIRST_RUN_STEPS
             .iter()
-            .filter_map(|step| step.cta().map(|target| (*step, target)))
+            .filter_map(|s| s.cta().map(|target| (*s, target)))
         {
             let mut state = shell();
             step(&mut state, first_run_snapshot(false));
             // Walk to the step under test.
-            for _ in 0..step.index() {
+            for _ in 0..first_step.index() {
                 step(&mut state, Message::FirstRunNext);
             }
             step(&mut state, Message::FirstRunOpenTarget(target));

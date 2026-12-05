@@ -259,10 +259,15 @@ mod tests {
                 assert!(!tour.advance());
             }
             // Skip from here to the end; each skip records the step.
-            for expected in FIRST_RUN_STEPS[start..] {
-                assert_eq!(tour.step(), expected);
-                assert!(!tour.skip_step(), "only the last skip finishes");
-                assert!(tour.skipped().contains(&expected));
+            for (i, expected) in FIRST_RUN_STEPS[start..].iter().enumerate() {
+                assert_eq!(tour.step(), *expected);
+                let is_last_skip = i + 1 == FIRST_RUN_STEPS.len() - start;
+                assert_eq!(
+                    tour.skip_step(),
+                    is_last_skip,
+                    "only the last skip finishes"
+                );
+                assert!(tour.skipped().contains(expected));
             }
             // The last skip finished the tour.
             assert_eq!(tour.skipped().len(), FIRST_RUN_STEPS.len() - start);
