@@ -18,8 +18,8 @@ use soryn_core::streaming::StreamEvent;
 use soryn_core::{CoreError, Intent, Planner, Principal};
 
 use super::{
-    parse_chat_response, parse_search_response, BackendError, BackendFuture, ChatResponse,
-    PaletteCapabilityState, PermissionState, PlanPreviewSnapshot, PlanPreviewStep,
+    parse_chat_response, parse_search_response, parse_vision_answer, BackendError, BackendFuture,
+    ChatResponse, PaletteCapabilityState, PermissionState, PlanPreviewSnapshot, PlanPreviewStep,
     PluginCatalogSnapshot, PluginInstallOutcome, SearchRequest, SearchResponse, ShellBackend,
     TierStateSnapshot,
 };
@@ -117,6 +117,12 @@ pub struct CoreBackend {
     /// themselves still go through the registry capability — the one
     /// gate — never through this handle directly.
     scene: Option<Arc<crate::scene::preset::ScenePresetState>>,
+    /// The search index (D4.1), for the vision surface's save path —
+    /// a saved exchange becomes a note document in this service, the
+    /// same instance `search.query` reads. Assemblies that own the
+    /// service attach it (`with_search`); registry-only constructions
+    /// (tests, tooling) run without it and the save degrades typed.
+    search: Option<Arc<soryn_ai::SearchService>>,
 }
 
 impl CoreBackend {
@@ -152,6 +158,9 @@ impl CoreBackend {
             // Assemblies that own the scene state attach it (with_scene);
             // registry-only constructions (tests, tooling) run themeless.
             scene: None,
+            // Assemblies that own the search index attach it
+            // (with_search); without it the vision save degrades typed.
+            search: None,
         }
     }
 
@@ -161,6 +170,15 @@ impl CoreBackend {
     /// degrades typed (the capability's apply path still works).
     pub fn with_scene_state(&mut self, scene: Arc<crate::scene::preset::ScenePresetState>) {
         self.scene = Some(scene);
+    }
+
+    /// Attach the search index — the same `Arc` the assembly registered
+    /// `search.query` and `vision.ask` against. Called by the
+    /// composition root right after the backend's construction; without
+    /// it the vision surface's save degrades typed (asking still works
+    /// — it goes through the registry, not this handle).
+    pub fn with_search(&mut self, search: Arc<soryn_ai::SearchService>) {
+        self.search = Some(search);
     }
 
     /// The built-in scene preset names, for the shell's theme row.
@@ -706,6 +724,14 @@ impl CoreBackend {
             self.principal.clone(),
             soryn_core::Scope::new(soryn_ai::FOLDERS_CAPABILITY),
         );
+        // D4.1: the vision surface drives ask-about-image through the
+        // capability (the one gate) — the shell principal needs its
+        // scope beside the other built-ins.
+        soryn_core::grant_scope(
+            &self.registry,
+            self.principal.clone(),
+            soryn_core::Scope::new(soryn_ai::VISION_ASK_CAPABILITY),
+        );
     }
 
     /// Submit an intent whose payload carries the plan's capability
@@ -995,6 +1021,67 @@ impl ShellBackend for CoreBackend {
                 })
             })
             .boxed())
+        })
+    }
+
+    fn vision_ask(
+        &self,
+        image_bytes: Arc<Vec<u8>>,
+        question: String,
+    ) -> BackendFuture<crate::view::vision::VisionAnswer> {
+        // The image rides as a byte array in the capability input, the
+        // same shape `vision.embed_image` and `vision.extract_text`
+        // take — and it stays in-process: `registry.invoke` hands it
+        // to the local capability, no transport involved.
+        let input = json!({
+            "image": image_bytes.iter().map(|b| *b as u64).collect::<Vec<u64>>(),
+            "question": question,
+        });
+        let invocation = self.invoke_typed(soryn_ai::VISION_ASK_CAPABILITY, input);
+        Box::pin(async move { parse_vision_answer(invocation.await?) })
+    }
+
+    fn save_vision_exchange(
+        &self,
+        question: String,
+        answer: String,
+        citations: Vec<String>,
+        image_path: Option<String>,
+    ) -> BackendFuture<String> {
+        let search = self.search.clone();
+        Box::pin(async move {
+            let search = search.ok_or_else(|| BackendError::Unavailable {
+                reason: "no search index attached: the exchange cannot be saved here".to_string(),
+            })?;
+            // The note lands under the index's data directory (the
+            // same place the index snapshot lives) so it survives and
+            // re-indexes with the corpus; a save failure fails typed,
+            // never a silent half-write.
+            let notes_dir = soryn_ai::SearchService::default_data_dir().join("notes");
+            std::fs::create_dir_all(&notes_dir).map_err(|error| {
+                BackendError::CapabilityFailed {
+                    capability: "vision.ask".to_string(),
+                    message: format!("creating notes directory failed: {error}"),
+                }
+            })?;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or_default();
+            let note_path = notes_dir.join(format!("vision-{stamp}.md"));
+            let note = crate::view::vision::vision_note_markdown(
+                &question,
+                &answer,
+                &citations,
+                image_path.as_deref(),
+            );
+            std::fs::write(&note_path, note).map_err(|error| BackendError::CapabilityFailed {
+                capability: "vision.ask".to_string(),
+                message: format!("writing the note failed: {error}"),
+            })?;
+            let display = note_path.display().to_string();
+            search.add_document(&display, &format!("{question}\n{answer}"));
+            Ok(display)
         })
     }
 
@@ -1389,6 +1476,11 @@ pub struct ShellAssembly {
     /// folder add through the capability is visible to the backend's
     /// settings snapshot with no second in-memory copy to drift.
     pub settings: Arc<soryn_core::SettingsStore>,
+    /// The search index the assembly registered `search.query` and
+    /// `vision.ask` against (D4.1) — the backend's save path indexes a
+    /// saved vision exchange into this same service, one instance, no
+    /// drift.
+    pub search: Arc<soryn_ai::SearchService>,
 }
 
 /// Stage-1 registry: the owning crates' capabilities assembled for the
@@ -1463,6 +1555,10 @@ pub fn assemble_shell(
     // assembly — `search_service` moves into the search capability
     // registration first.
     let folder_service = Arc::clone(&search_service);
+    // D4.1: the ask-about-image capability grounds over the same index;
+    // the assembly hands the service to the backend too (save path).
+    let vision_service = Arc::clone(&search_service);
+    let assembly_search = Arc::clone(&search_service);
     let shell = soryn_core::Scope::new(SHELL_SCOPE);
 
     // Owning-crate registrations (stage-1 locked decision): the UI bridge
@@ -1591,10 +1687,26 @@ pub fn assemble_shell(
         };
     soryn_ai::register_chat_capability(
         &registry,
-        chat_backend,
+        Arc::clone(&chat_backend),
         soryn_core::Scope::new(CHAT_CAPABILITY),
     )
     .expect("chat.respond must register");
+
+    // D4.1: vision.ask — ask-about-image, grounded on the image's own
+    // OCR text plus the index's relevant documents, composed by the
+    // same local chat model (one stack serves both). The OCR backend
+    // is the same user-supplied-model PaddleOCR backend
+    // `vision.extract_text` uses; without model files the capability
+    // registers behind the unavailable stubs and degrades typed — the
+    // catalog is identical either way.
+    soryn_ai::register_vision_ask_capability(
+        &registry,
+        soryn_ai::ocr_backend_from_dirs(&model_dirs),
+        Arc::clone(&chat_backend),
+        vision_service,
+        soryn_core::Scope::new(soryn_ai::VISION_ASK_CAPABILITY),
+    )
+    .expect("vision.ask must register");
 
     // D2.3: the folder-scope capability — add/remove/pause indexed
     // folders with the indexer-reported status — registered against
@@ -1613,6 +1725,7 @@ pub fn assemble_shell(
         scene: scene_state,
         planner: shell_planner_from_dirs(&model_dirs),
         settings,
+        search: assembly_search,
     }
 }
 
@@ -1636,8 +1749,8 @@ mod tests {
         service
     }
 
-    fn backend() -> CoreBackend {
-        let registry = stage1_registry(corpus_service());
+    fn backend_with_service(service: Arc<soryn_ai::SearchService>) -> CoreBackend {
+        let registry = stage1_registry(service);
         // D6.2: the model-backed capabilities are Pro-locked; these tests
         // exercise the no-model degradation contract, not the tier gate
         // (the tier boundary is soryn-core's registry test suite), so the
@@ -1658,6 +1771,10 @@ mod tests {
         backend
     }
 
+    fn backend() -> CoreBackend {
+        backend_with_service(corpus_service())
+    }
+
     #[test]
     fn search_resolves_through_soryn_ai() {
         let backend = backend();
@@ -1671,6 +1788,76 @@ mod tests {
         // no stemming.
         assert_eq!(response.hits.len(), 1);
         assert_eq!(response.hits[0].path, "~/scans/invoice-2024-002.pdf");
+    }
+
+    #[test]
+    fn saving_a_vision_exchange_persists_a_note_and_indexes_it() {
+        let _index_dir = soryn_index_dir_guard();
+        // ONE service, the way the real assembly builds it: the
+        // registry's search.query and the backend's save path share
+        // the same instance, so a saved note is searchable.
+        let service = Arc::new(soryn_ai::SearchService::new());
+        service.add_document(
+            "~/scans/invoice-2024-002.pdf",
+            "Invoice 2024-002 from Globex, total due 900",
+        );
+        service.add_document(
+            "~/scans/invoice-2024-001.pdf",
+            "Invoice 2024-001 from Acme Corp, total due 1500",
+        );
+        let mut backend = backend_with_service(Arc::clone(&service));
+        backend.with_search(Arc::clone(&service));
+
+        let note_path = pollster::block_on(backend.save_vision_exchange(
+            "what is the total due?".to_string(),
+            "900".to_string(),
+            vec!["~/scans/invoice-2024-002.pdf".to_string()],
+            Some("~/pictures/receipt.png".to_string()),
+        ))
+        .expect("a save with an attached index");
+
+        // The note exists on disk and carries the exchange.
+        let note = std::fs::read_to_string(&note_path).expect("the saved note exists");
+        assert!(note.contains("## Question"));
+        assert!(note.contains("what is the total due?"));
+        assert!(note.contains("## Answer"));
+        assert!(note.contains("900"));
+
+        // Saving persists, and persisting is searchable: the note is a
+        // document in the SAME service `search.query` reads.
+        let response = pollster::block_on(backend.search(SearchRequest {
+            query: "total due".to_string(),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert!(
+            response.hits.iter().any(|hit| hit.path == note_path),
+            "the saved note is searchable; hits: {:?}",
+            response
+                .hits
+                .iter()
+                .map(|h| h.path.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn saving_without_an_attached_index_fails_typed() {
+        // The registry-only construction (no `with_search`) cannot
+        // persist — the save degrades typed instead of silently
+        // dropping the exchange.
+        let backend = backend();
+        let error = pollster::block_on(backend.save_vision_exchange(
+            "q".to_string(),
+            "a".to_string(),
+            vec![],
+            None,
+        ))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("no search index attached"),
+            "typed degradation, got {error}"
+        );
     }
 
     #[test]
@@ -2097,6 +2284,38 @@ mod tests {
         let lock = SORYN_CONFIG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         std::env::set_var("SORYN_CONFIG", dir.path().join("soryn.toml"));
         ConfigDirGuard {
+            _lock: lock,
+            _dir: dir,
+            previous,
+        }
+    }
+
+    /// Same contract as [`ConfigDirGuard`], for `SORYN_INDEX_DIR` —
+    /// the vision save path reads the default data dir to place the
+    /// saved note, so the test points it at a tempdir.
+    static SORYN_INDEX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct IndexDirGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _dir: tempfile::TempDir,
+        previous: Option<String>,
+    }
+
+    impl Drop for IndexDirGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(prev) => std::env::set_var("SORYN_INDEX_DIR", prev),
+                None => std::env::remove_var("SORYN_INDEX_DIR"),
+            }
+        }
+    }
+
+    fn soryn_index_dir_guard() -> IndexDirGuard {
+        let dir = tempfile::tempdir().expect("index tempdir");
+        let previous = std::env::var("SORYN_INDEX_DIR").ok();
+        let lock = SORYN_INDEX_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        std::env::set_var("SORYN_INDEX_DIR", dir.path());
+        IndexDirGuard {
             _lock: lock,
             _dir: dir,
             previous,

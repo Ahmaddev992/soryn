@@ -14,3 +14,4 @@ pub mod settings;
 pub mod theme;
 pub mod tier;
 pub mod usage;
+pub mod vision;
