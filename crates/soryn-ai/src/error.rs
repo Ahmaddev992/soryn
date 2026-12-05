@@ -44,6 +44,12 @@ pub enum AiError {
     /// Filesystem failure during model acquisition or verification.
     #[error("io error: {0}")]
     Io(String),
+
+    /// A structured query string failed to parse (D5.1). Typed — the
+    /// shell shows the reason and the character position, never a
+    /// silent "no results" for a malformed query.
+    #[error("query syntax error at position {position}: {message}")]
+    QuerySyntax { message: String, position: usize },
 }
 
 /// Result alias used throughout the AI crate.

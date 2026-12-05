@@ -97,13 +97,18 @@ fn index_dir(service: &SearchService, dir: &Path, scan: &mut FolderScan) -> std:
             .modified()
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|since| since.as_secs() as i64);
+            .and_then(|since| i64::try_from(since.as_secs()).ok());
         // The doc id is the full path string — the same id shape the
-        // search surface shows and folder removal matches against.
+        // search surface shows and folder removal matches against. The
+        // file's size is recorded too (D5.1 `size:` predicates).
         service.add_document_with_meta(
             path.to_string_lossy().as_ref(),
             &text,
-            crate::capability::DocMeta { modified },
+            crate::capability::DocMeta {
+                modified,
+                size_bytes: Some(meta.len()),
+                ..crate::capability::DocMeta::default()
+            },
         );
         scan.indexed += 1;
     }

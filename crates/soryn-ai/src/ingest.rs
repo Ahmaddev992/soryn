@@ -422,7 +422,16 @@ fn upsert_from_disk(
     let bytes = std::fs::read(fs_path).map_err(|error| format!("read failed: {error}"))?;
     let text = String::from_utf8(bytes).map_err(|_| "content is not UTF-8 text".to_owned())?;
     let modified = file_mtime_secs(&meta);
-    service.add_document_with_meta(path.to_owned(), &text, DocMeta { modified });
+    // Size rides along with the date (D5.1 `size:` predicates).
+    service.add_document_with_meta(
+        path.to_owned(),
+        &text,
+        DocMeta {
+            modified,
+            size_bytes: Some(meta.len()),
+            ..DocMeta::default()
+        },
+    );
     Ok(())
 }
 

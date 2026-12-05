@@ -28,8 +28,13 @@ use crate::error::{AiError, AiResult};
 
 /// Current snapshot format version. Bump on any format change; older
 /// versions migrate or rebuild with a logged reason (see
-/// [`IndexSnapshot::load_from`]).
-pub const INDEX_SNAPSHOT_VERSION: u32 = 1;
+/// [`IndexSnapshot::load_from`]). Version 2 (D5.1) adds per-doc
+/// `size_bytes` and `tags`; version-1 snapshots load unchanged with
+/// those fields defaulted — the reader accepts both.
+pub const INDEX_SNAPSHOT_VERSION: u32 = 2;
+
+/// The oldest snapshot version this build reads.
+pub const OLDEST_READABLE_VERSION: u32 = 1;
 
 /// Snapshot file name, directly under the resolved data directory.
 pub const SNAPSHOT_FILE: &str = "index.json";
@@ -52,6 +57,12 @@ pub struct PersistedDoc {
     /// File modification date (unix seconds), when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modified: Option<i64>,
+    /// File size in bytes, when recorded (D5.1 `size:` predicates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    /// User-assigned tags, normalized (D5.1 `tag:` predicates).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// Versioned index snapshot.
@@ -80,10 +91,12 @@ impl IndexSnapshot {
         let docs = entries
             .into_iter()
             .map(|(doc_id, term_freqs, length)| {
-                let recorded_meta = meta.get(&doc_id).copied().unwrap_or_default();
+                let recorded_meta = meta.get(&doc_id).cloned().unwrap_or_default();
                 PersistedDoc {
                     vector: vectors.get(&doc_id).cloned().unwrap_or_default(),
                     modified: recorded_meta.modified,
+                    size_bytes: recorded_meta.size_bytes,
+                    tags: recorded_meta.tags,
                     doc_id,
                     term_freqs,
                     length,
@@ -142,11 +155,11 @@ impl IndexSnapshot {
                 }
             }
         };
-        if snapshot.version != INDEX_SNAPSHOT_VERSION {
+        if !(OLDEST_READABLE_VERSION..=INDEX_SNAPSHOT_VERSION).contains(&snapshot.version) {
             return IndexLoad::Rebuilt {
                 reason: format!(
-                    "snapshot version {} but this build reads {} — rebuilding from source paths",
-                    snapshot.version, INDEX_SNAPSHOT_VERSION
+                    "snapshot version {} but this build reads {}–{} — rebuilding from source paths",
+                    snapshot.version, OLDEST_READABLE_VERSION, INDEX_SNAPSHOT_VERSION
                 ),
                 found_version: Some(snapshot.version),
             };
@@ -173,14 +186,17 @@ impl IndexSnapshot {
             if !doc.vector.is_empty() {
                 vectors.insert(doc.doc_id.clone(), doc.vector);
             }
-            if doc.modified.is_some() {
-                meta.insert(
-                    doc.doc_id.clone(),
-                    crate::capability::DocMeta {
-                        modified: doc.modified,
-                    },
-                );
-            }
+            // Every doc gets its meta row — a v1 snapshot defaults the
+            // v2 fields (size/tags), so the derived indexes (D5.1) see
+            // one row per doc regardless of format version.
+            meta.insert(
+                doc.doc_id.clone(),
+                crate::capability::DocMeta {
+                    modified: doc.modified,
+                    size_bytes: doc.size_bytes,
+                    tags: doc.tags,
+                },
+            );
             entries.push((doc.doc_id, doc.term_freqs, doc.length));
         }
         let index = Bm25Index::from_entries(entries)?;
@@ -323,6 +339,8 @@ mod tests {
             "a".to_owned(),
             DocMeta {
                 modified: Some(1_700_000_000),
+                size_bytes: Some(2048),
+                tags: vec!["invoice".to_owned()],
             },
         )])
     }
@@ -432,6 +450,43 @@ mod tests {
         )];
         let err = Bm25Index::from_entries(entries).expect_err("inconsistent entry rejected");
         assert!(err.to_string().contains("inconsistent"));
+    }
+
+    /// D5.1 migration: a version-1 snapshot (no `size_bytes`/`tags`)
+    /// loads with those fields defaulted — search and structured
+    /// predicates behave, nothing forces a rebuild.
+    #[test]
+    fn version1_snapshot_loads_with_v2_fields_defaulted() {
+        let dir = std::env::temp_dir().join(format!("soryn-idx-v1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let snapshot =
+            IndexSnapshot::from_state(&sample_index(), &sample_meta(), &sample_vectors());
+        let bytes = snapshot.to_json().expect("serialize");
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        value["version"] = serde_json::json!(1);
+        // A genuine v1 file predates the v2 fields: strip them per doc.
+        for doc in value["docs"].as_array_mut().expect("docs array") {
+            doc.as_object_mut()
+                .expect("doc object")
+                .remove("size_bytes");
+            doc.as_object_mut().expect("doc object").remove("tags");
+        }
+        std::fs::write(snapshot_path(&dir), value.to_string()).expect("write v1");
+
+        match load_snapshot(&dir) {
+            IndexLoad::Loaded(state) => {
+                assert_eq!(state.index.len(), 3);
+                // v1 carried no size/tags — they load as defaults.
+                assert_eq!(state.meta.get("a").unwrap().size_bytes, None);
+                assert!(state.meta.get("a").unwrap().tags.is_empty());
+                assert_eq!(state.meta.get("a").unwrap().modified, Some(1_700_000_000));
+                // A doc the v1 sample had no meta for still gets a row.
+                assert_eq!(state.meta.get("b").unwrap(), &DocMeta::default());
+            }
+            other => panic!("expected Loaded, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Absence is the fresh-install state: `Absent`, not an error.
