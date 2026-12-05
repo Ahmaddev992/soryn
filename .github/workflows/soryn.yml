@@ -67,6 +67,28 @@ jobs:
           SORYN_APP_BINARY=target/debug/soryn-ui ./deployment/provision-install.sh \
             /tmp/soryn-provision-smoke deployment/smoke-staging
 
+  # D7.1: the docs link check as its own gate. Docs-only PRs learn about
+  # a broken relative link without paying the Rust build; every PR still
+  # runs it, so a code change that renames a doc cannot land broken.
+  docs-links:
+    name: docs link check (D7.1)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 ci/docs_link_check.py
+
+  # D7.2: the workspace version check as its own gate. Asserts the
+  # release metadata stays coherent: the workspace version is the release
+  # version and is what build-windows.yml's first-match read picks up,
+  # every crate inherits or matches it, and CHANGELOG.md has a section
+  # for it. Cheap (no Rust build), so it runs on every PR.
+  version-check:
+    name: workspace version check (D7.2)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 ci/version_check.py
+
   measurement:
     name: stage-5 measurement benches
     runs-on: ubuntu-latest
@@ -94,10 +116,81 @@ jobs:
       - name: Chat token-loop bench (CPU leg)
         run: cargo bench -p soryn-ai --bench chat_tokens --features chat
 
+      # D7.3: the performance harness over the hot paths 0.4 touches —
+      # index write/read/persist (the durable index), planner latency
+      # (fallback + validate legs; the scripted llm leg needs the
+      # planner feature), and streaming transport throughput. Baselines
+      # are saved under a fixed name and uploaded, so every CI run
+      # leaves the acceptance-corpus numbers 0.5 inherits.
+      - name: D7.3 index hot-path benches
+        run: cargo bench -p soryn-ai --bench index_hot_paths -- --save-baseline d7-3
+
+      - name: D7.3 planner latency bench
+        run: cargo bench -p soryn-ai --bench planner_latency --features planner
+
+      - name: D7.3 streaming throughput bench
+        run: cargo bench -p soryn-core --bench streaming_throughput -- --save-baseline d7-3
+
+      # D7.3: the latency side of the budget, enforced as a typed
+      # failure on CI hardware (the benches above record, this asserts).
+      - name: D7.3 planner latency budget
+        run: cargo test -p soryn-core --test planner_budget
+
+      - name: Upload criterion baselines (D7.3)
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-baselines-d7-3
+          path: |
+            target/criterion/**/estimates.json
+            target/criterion/**/tukey.json
+          if-no-files-found: error
+
       - name: Env-gated quality suites compile and skip typed
         run: |
           cargo test -p soryn-ai --features embeddings --test embedding_quality
           cargo test -p soryn-ai --features transcribe,vision --test model_quality
+          # D4.3: the transcribe.file capability's lib tests — completion
+          # (streaming vs one-shot golden identity) and cancellation —
+          # live behind the `transcribe` feature (the decode front end)
+          # and run here; the ungated workspace run above covers the
+          # typed-degradation paths.
+          cargo test -p soryn-ai --features transcribe --lib transcribe_file
+          cargo test -p soryn-ai --features transcribe --lib dropping_the_stream
+
+  # D6.5: the egress audit as a first-class CI gate. The registry-wide
+  # suite drives every registered capability (chat, planner, search,
+  # vision, OCR, transcribe, automation paths) under the armed guard —
+  # zero network egress or the job fails; the deliberate-violation
+  # fixture proves the audit can fail; the guard and funnel suites
+  # cover the transport layer; the structural check proves no general
+  # HTTP client is linked in the default build.
+  egress-audit:
+    name: egress audit (D6.5)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (pinned)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Guard unit tests (classification, funnel, suspension)
+        run: cargo test -p soryn-egress
+
+      - name: Transport funnel audit (lab + broker dials)
+        run: cargo test -p soryn-lab --test egress_funnel
+
+      - name: Registry-wide capability audit (armed)
+        run: cargo test -p soryn-ui --test egress_audit
+
+      - name: Structural check — no HTTP client in the default tree
+        run: ./ci/egress_no_http_client.sh
 
   soryn-windows:
     name: windows ${{ matrix.family }} — NASM + ABI family

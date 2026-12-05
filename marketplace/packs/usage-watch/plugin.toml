@@ -1,0 +1,6 @@
+name = "usage-watch"
+version = "0.1.0"
+description = "Nightly, on a schedule: totals the day's usage events and flags the hours that stood out"
+
+[quota]
+operations = 50_000

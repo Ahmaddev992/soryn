@@ -11,7 +11,10 @@ mlua = { version = "0.10", features = ["luajit", "vendored", "serialize"] }
 serde = { workspace = true }
 serde_json = "1"
 sha2 = "0.10"
+soryn-fsevents = { path = "../soryn-fsevents" }
 thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+soryn-plugins = { path = "../soryn-plugins" }

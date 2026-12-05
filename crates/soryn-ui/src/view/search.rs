@@ -6,6 +6,11 @@
 use crate::backend::SearchResponse;
 use soryn_ai::content_type::{content_type, ContentType};
 
+/// The recent-searches row cap (D5.4): the affordance stays one row —
+/// buttons beyond the cap are simply not rendered (the store's own cap
+/// bounds the list itself).
+pub const RECENT_ROW_CAP: usize = 8;
+
 /// Scoped-filter inputs the pane edits (D7.2). Raw strings: the user's
 /// typed values, validated at the capability boundary (unknown type
 /// keys and bad dates fail typed there, and the pane renders the
@@ -109,6 +114,34 @@ pub fn preview_line(hit: &crate::backend::SearchHit) -> String {
         snippet.to_string()
     }
 }
+
+/// The semantic-group summary band (D5.2): one `label · preview` row
+/// per group, above the content-type sections. Empty when the payload
+/// carries no groups (older core, typed degradation) — the band
+/// renders only from real grouping data.
+pub fn semantic_band_rows(
+    grouping: Option<&crate::backend::SearchGrouping>,
+) -> Vec<(String, String)> {
+    match grouping {
+        Some(crate::backend::SearchGrouping::Grouped { groups }) => groups
+            .iter()
+            .map(|group| (group.label.clone(), group.preview.clone()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The typed degradation line (D5.2): why the result set did not
+/// group, when the payload says so. Older payloads (no field) render
+/// nothing — the absence of grouping data is not a reason.
+pub fn ungrouped_reason(grouping: Option<&crate::backend::SearchGrouping>) -> Option<&str> {
+    match grouping {
+        Some(crate::backend::SearchGrouping::Ungrouped { reason }) if !reason.is_empty() => {
+            Some(reason.as_str())
+        }
+        _ => None,
+    }
+}
 /// The four states the pane can be in; illegal states unrepresentable.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SearchStatus {
@@ -135,10 +168,16 @@ pub struct SearchState {
     /// Saved searches (D7.2), oldest first, loaded from the settings
     /// store at pane start and refreshed after each save.
     saved: Vec<soryn_core::SavedSearch>,
+    /// Recent searches (D5.4), oldest first, loaded from the settings
+    /// store at pane start and refreshed after each submit or clear.
+    recent: Vec<soryn_core::SearchHistoryEntry>,
     /// Docs a date-scoped query could not verify (no recorded date),
     /// reported by the core — the pane shows it rather than letting
     /// hits vanish silently.
     date_unknown_skipped: u64,
+    /// Semantic grouping of the current results (D5.2). `None` for
+    /// older payloads — no band renders, nothing invented.
+    grouping: Option<crate::backend::SearchGrouping>,
 }
 
 impl SearchState {
@@ -150,7 +189,9 @@ impl SearchState {
             results_for: String::new(),
             filters: SearchFilterState::default(),
             saved: Vec::new(),
+            recent: Vec::new(),
             date_unknown_skipped: 0,
+            grouping: None,
         }
     }
 
@@ -179,6 +220,11 @@ impl SearchState {
         self.date_unknown_skipped
     }
 
+    /// The semantic grouping of the current results (D5.2).
+    pub fn grouping(&self) -> Option<&crate::backend::SearchGrouping> {
+        self.grouping.as_ref()
+    }
+
     /// One filter input changed.
     pub fn filter_changed(&mut self, field: FilterField, value: String) {
         match field {
@@ -192,6 +238,28 @@ impl SearchState {
     /// after each save).
     pub fn saved_searches_loaded(&mut self, saved: Vec<soryn_core::SavedSearch>) {
         self.saved = saved;
+    }
+
+    /// The recent searches (D5.4), oldest first.
+    pub fn recent_searches(&self) -> &[soryn_core::SearchHistoryEntry] {
+        &self.recent
+    }
+
+    /// Recent searches loaded from the settings store (pane start,
+    /// after each submit or clear).
+    pub fn recent_searches_loaded(&mut self, recent: Vec<soryn_core::SearchHistoryEntry>) {
+        self.recent = recent;
+    }
+
+    /// The recent-search queries to render, newest first, capped at
+    /// [`RECENT_ROW_CAP`] so the pane row stays one row.
+    pub fn recent_query_buttons(&self) -> Vec<String> {
+        self.recent
+            .iter()
+            .rev()
+            .take(RECENT_ROW_CAP)
+            .map(|entry| entry.query.clone())
+            .collect()
     }
 
     /// The current query + filters as a backend request (what submit
@@ -258,11 +326,13 @@ impl SearchState {
         self.results_for = response.query;
         self.hits = response.hits;
         self.date_unknown_skipped = response.date_unknown_skipped;
+        self.grouping = response.grouping;
     }
 
     pub fn failed(&mut self, message: String) {
         self.status = SearchStatus::Error(message);
         self.hits = Vec::new();
+        self.grouping = None;
     }
 
     /// Retry after an error: re-submits the last query text.
@@ -306,6 +376,7 @@ mod tests {
                 })
                 .collect(),
             date_unknown_skipped: 0,
+            grouping: None,
         }
     }
 
@@ -393,6 +464,70 @@ mod tests {
     }
 
     #[test]
+    fn semantic_band_renders_only_from_real_grouping_data() {
+        use crate::backend::{SearchGrouping, SemanticGroup};
+        let grouped = SearchGrouping::Grouped {
+            groups: vec![
+                SemanticGroup {
+                    label: "invoice".to_string(),
+                    members: vec!["~/a.pdf".into()],
+                    preview: "2 results · invoice-1.pdf, invoice-2.pdf".to_string(),
+                },
+                SemanticGroup {
+                    label: "receipt".to_string(),
+                    members: Vec::new(),
+                    preview: "3 results · receipt-1.pdf".to_string(),
+                },
+            ],
+        };
+        assert_eq!(
+            semantic_band_rows(Some(&grouped)),
+            vec![
+                (
+                    "invoice".to_string(),
+                    "2 results · invoice-1.pdf, invoice-2.pdf".to_string()
+                ),
+                (
+                    "receipt".to_string(),
+                    "3 results · receipt-1.pdf".to_string()
+                ),
+            ]
+        );
+        // Older payload / typed degradation: no band, nothing invented.
+        assert!(semantic_band_rows(None).is_empty());
+        assert!(semantic_band_rows(Some(&SearchGrouping::Ungrouped {
+            reason: "no embedded documents in the result set".to_string()
+        }))
+        .is_empty());
+    }
+
+    #[test]
+    fn ungrouped_reason_surfaces_only_when_typed() {
+        use crate::backend::SearchGrouping;
+        assert_eq!(
+            ungrouped_reason(Some(&SearchGrouping::Ungrouped {
+                reason: "results are not similar enough to group".to_string()
+            })),
+            Some("results are not similar enough to group")
+        );
+        assert_eq!(ungrouped_reason(None), None);
+    }
+
+    #[test]
+    fn results_arrival_carries_grouping_and_failure_clears_it() {
+        use crate::backend::SearchGrouping;
+        let mut state = SearchState::new();
+        let mut resp = response("q", 2);
+        resp.grouping = Some(SearchGrouping::Ungrouped {
+            reason: "no embedded documents in the result set".to_string(),
+        });
+        state.results_arrived(resp);
+        assert!(state.grouping().is_some());
+        state.failed("boom".to_string());
+        assert!(state.grouping().is_none());
+    }
+
+    #[test]
     fn group_order_stays_stable_for_empty_input() {
         assert!(group_hits(&[]).is_empty());
     }
@@ -474,6 +609,7 @@ mod tests {
             directory: Some("~/scans".to_string()),
             content_type: Some("document".to_string()),
             after: Some("2026-01-01".to_string()),
+            folder: None,
         }]);
         let submitted = state.run_saved_search("invoices");
         assert_eq!(submitted.as_deref(), Some("invoice total"));
@@ -500,10 +636,48 @@ mod tests {
             directory: None,
             content_type: None,
             after: None,
+            folder: None,
         }]);
         // Same query, no filters → already saved in this exact shape.
         assert!(!state.can_save());
         state.filter_changed(FilterField::Directory, "~/scans".to_string());
         assert!(state.can_save());
+    }
+
+    // ---- D5.4: recent searches ----
+
+    fn history_entry(query: &str, timestamp_ms: u64) -> soryn_core::SearchHistoryEntry {
+        soryn_core::SearchHistoryEntry {
+            query: query.to_string(),
+            timestamp_ms,
+        }
+    }
+
+    #[test]
+    fn recent_buttons_render_newest_first_capped() {
+        let mut state = SearchState::new();
+        // Empty history: no buttons, honest empty state.
+        assert!(state.recent_query_buttons().is_empty());
+        let history: Vec<_> = (0..RECENT_ROW_CAP + 4)
+            .map(|i| history_entry(&format!("q{i}"), i as u64))
+            .collect();
+        state.recent_searches_loaded(history);
+        let buttons = state.recent_query_buttons();
+        assert_eq!(buttons.len(), RECENT_ROW_CAP);
+        // Newest first: the store keeps oldest-last order, the row
+        // reverses it.
+        assert_eq!(buttons[0], "q11");
+        assert_eq!(buttons.last().expect("non-empty"), "q4");
+    }
+
+    #[test]
+    fn pressing_a_recent_entry_refills_and_submits() {
+        let mut state = SearchState::new();
+        state.recent_searches_loaded(vec![history_entry("invoice total", 1_000)]);
+        // The shell's RecentSearchPressed handler: refill, then submit.
+        state.query_changed(state.recent_query_buttons()[0].clone());
+        let staged = state.submit();
+        assert_eq!(staged.as_deref(), Some("invoice total"));
+        assert!(matches!(state.status(), SearchStatus::Loading));
     }
 }

@@ -38,6 +38,15 @@ tokio.workspace = true
 # D9.2: settings-transfer tests run against temp-dir stores — never the
 # developer's real soryn.toml.
 tempfile = "3"
+# D7.3: streaming-transport benches (dev-only — the shipping binary
+# carries none of it).
+[dev-dependencies.criterion]
+version = "0.5"
+features = ["cargo_bench_support"]
+
+[[bench]]
+name = "streaming_throughput"
+harness = false
 
 # D8.4: the deployment provisioning tool. Separate binary, never
 # distributed in the release ZIP — the shipped app never signs.

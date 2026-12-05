@@ -19,8 +19,13 @@
 pub mod acquire;
 pub mod backend;
 pub mod bm25;
+/// The incremental embedding budget (D2.5): idle-first scheduling and a
+/// rolling-hour CPU ceiling for background embedding work — the same
+/// contract for the ONNX encoder and the stub fallback.
+pub mod budget;
 pub mod capability;
 pub mod chat;
+pub mod cluster;
 /// Model-directory configuration (D5.4): `soryn.toml` `[models]` table
 /// with `SORYN_*_MODEL_DIR` env override.
 pub mod config;
@@ -35,10 +40,34 @@ pub mod error;
 /// Runtime device-fallback composite for chat (always compiled; the
 /// kill test and the shell's resilience path exercise it).
 pub mod fallback;
+pub mod folders;
 pub mod hybrid;
+/// Live ingestion (D2.2): the debounced watch→index loop that keeps the
+/// search index current as watched files change, persisting the snapshot
+/// on every flush.
+pub mod ingest;
+/// D4.3: media file decode (symphonia) for the transcribe surface —
+/// compiles only with `transcribe`, the one feature that ships the
+/// symphonia/rubato pair.
+#[cfg(feature = "transcribe")]
+pub mod media;
+/// On-disk index persistence (D2.1): versioned, atomically written
+/// snapshots of the search index in the machine-local data directory.
+pub mod persist;
 /// Pure pre/post-processing math — always compiled; its synthetic tests
 /// are the default-CI proof the pipelines are wired correctly.
 pub mod pipeline;
+
+/// Knowledge notes (D5.3): machine-local, anchored notes indexed into
+/// the search service, persisted beside the index, and exported with
+/// the signed settings transfer.
+pub mod notes;
+/// Feature-gated local-LLM planner (D1.1): reuses the chat backend's
+/// Candle stack, so it compiles behind the `chat` feature (which the
+/// `planner` feature implies) — never a separate runtime.
+#[cfg(feature = "chat")]
+mod planner;
+pub mod query;
 /// Feature-gated backends ( Whisper `transcribe`, CLIP/OCR `vision`);
 /// compile to nothing without their features, exactly like `chat`.
 pub mod transcribe;
@@ -56,25 +85,48 @@ pub use backend::{
     OcrBackend, Transcript, TranscriptionBackend, UnavailableBackend,
 };
 pub use bm25::{Bm25Index, ScoredMatch, DEFAULT_B, DEFAULT_K1};
+pub use budget::{
+    BudgetedEmbeddingBackend, DeferReason, EmbeddingBudget, EmbeddingBudgetConfig, ForegroundGuard,
+    DEFAULT_MAX_CPU_MINUTES_PER_HOUR,
+};
 pub use capability::{
-    chat_backend_from_dirs, embedding_backend_from_dirs, ocr_backend_from_dirs,
-    register_chat_capability, register_embed_text_capability, register_search_capability,
-    register_transcribe_capability, register_vision_embed_capability,
-    register_vision_ocr_capability, transcription_backend_from_dirs,
-    vision_embedding_backend_from_dirs, SearchService, SharedChatBackend, CHAT_CAPABILITY,
-    CHAT_MODEL_DIR_ENV, EMBEDDING_MODEL_DIR_ENV, EMBED_TEXT_CAPABILITY, SEARCH_CAPABILITY,
-    TRANSCRIBE_CAPABILITY, VISION_EMBED_CAPABILITY, VISION_OCR_CAPABILITY,
+    chat_backend_from_dirs, chunk_ranges, embedding_backend_from_dirs, ocr_backend_from_dirs,
+    register_chat_capability, register_embed_text_capability, register_index_health_capability,
+    register_index_reindex_capability, register_search_capability, register_transcribe_capability,
+    register_transcribe_file_capability, register_vision_ask_capability,
+    register_vision_embed_capability, register_vision_ocr_capability, timestamp_label,
+    transcription_backend_from_dirs, vision_embedding_backend_from_dirs, DemoChatBackend, DocMeta,
+    IndexError, IndexHealth, ModelDirUsage, ReindexOutcome, ReindexProgress, ReindexState,
+    SearchService, SharedChatBackend, CHAT_CAPABILITY, CHAT_MODEL_DIR_ENV, EMBEDDING_MODEL_DIR_ENV,
+    EMBED_TEXT_CAPABILITY, INDEX_ERROR_RING_CAPACITY, INDEX_HEALTH_CAPABILITY,
+    INDEX_REINDEX_CAPABILITY, SEARCH_CAPABILITY, TOKEN_CHANNEL_CAPACITY, TRANSCRIBE_CAPABILITY,
+    TRANSCRIBE_FILE_CAPABILITY, VISION_ASK_CAPABILITY, VISION_EMBED_CAPABILITY,
+    VISION_OCR_CAPABILITY,
 };
 pub use config::{default_config_path, load_config_file, ModelDirs, CONFIG_FILE, CONFIG_PATH_ENV};
 pub use embeddings::{StubEmbeddingBackend, VectorIndex};
 pub use error::{AiError, AiResult};
 pub use fallback::FallbackChat;
+pub use folders::{index_folder, register_folders_capability, FolderScan, FOLDERS_CAPABILITY};
 pub use hybrid::{Fusion, HybridOutcome, HybridSearch, ScoredHit, Scorer};
+pub use ingest::{
+    fold_action, IngestConfig, IngestHandle, IngestStats, IngestStatsSnapshot, PendingOp,
+};
+pub use notes::{
+    register_notes_capability, Note, NoteAnchor, NoteStore, NotesLoad, NOTES_CAPABILITY,
+    NOTE_DOC_SCHEME,
+};
+pub use persist::{
+    delete_snapshot, load_snapshot, snapshot_path, write_snapshot_atomic, IndexLoad, IndexSnapshot,
+    INDEX_SNAPSHOT_VERSION, SNAPSHOT_FILE,
+};
 
 #[cfg(feature = "chat")]
 pub use chat::{CandleChatBackend, CandleChatConfig};
 #[cfg(feature = "embeddings")]
 pub use encoder::OnnxEmbeddingBackend;
+#[cfg(feature = "chat")]
+pub use planner::{CandlePlanner, CandlePlannerConfig, ModelPlan, ModelStep};
 #[cfg(feature = "transcribe")]
 pub use transcribe::WhisperBackend;
 #[cfg(feature = "vision")]

@@ -6,10 +6,16 @@ processing happen on the device: no cloud service, no telemetry of file
 content, and no feature that requires a network connection after
 installation.
 
-This repository is a self-contained Cargo workspace for the SORYN spine
-(stage 0), its stage-1 performance layer (native SIMD kernels and
-shared-memory rings), and its stage-2 intelligence layer (Rhai plugin
-host, soryn-lab numerical pipelines, Whisper/vision backends). It was
+This repository is a self-contained Cargo workspace for the SORYN spine,
+its stage-1 performance layer (native SIMD kernels and shared-memory
+rings), its stage-2 intelligence layer (Rhai plugin host, soryn-lab
+numerical pipelines, Whisper/vision backends), and the 0.4 build on top
+of it: a multi-step local planner with plan preview and approval,
+streaming chat, a durable on-disk index with watch-driven ingestion and
+folder scopes, the automation studio, driving surfaces for the
+multimodal backends, the knowledge layer (structured queries, semantic
+grouping, notes), and the trust surfaces (per-capability policies,
+tier enforcement, privacy dashboard, CI-gated egress audit). It was
 migrated from the `soryn/` subtree of `fluffy-enigma` at tree state
 `55c7209` (stage-3 complete); earlier development history remains there.
 
@@ -25,6 +31,10 @@ migrated from the `soryn/` subtree of `fluffy-enigma` at tree state
 | `soryn-lab`        | Numerical pipelines (stage 2): usage analytics, anomaly detection, ranking over gRPC or in-process  |
 | `soryn-ui`         | iced shell + cinematic wgpu scene renderer; plan/execute/result visualization                        |
 | `soryn-native`     | Native kernels (stage 1): scalar oracles, NASM/AVX2 dispatch, benchmark gates, kernel capabilities  |
+| `soryn-fsevents`   | File events: watch rules, event query, and the delivery pump for the shell's `fs.*` capabilities    |
+| `soryn-broker`     | User-mode broker: persistent supervised sidecar holding the minifilter's filter-port connection     |
+| `soryn-egress`     | The egress guard (D6.5): fail-closed tripwire and guarded network-dial funnels                      |
+| `soryn-scene-preset` | Shared, versioned, validated scene-preset loader (renderer + signed packs)                        |
 
 Workspace siblings: `native/include/` (the C ABI kernel header, single
 source of truth), `native/kernels/` (C++/NASM sources, compiled by
@@ -121,6 +131,75 @@ registry-backed bridge, with every grant, denial, and step outcome
 visible in the execution trace — and a denied step interrupts the run
 fail-closed.
 
+## 0.4 — the intelligence core and product surfaces
+
+Everything below runs under the same rules as before: the capability
+registry is the only gate, degradation is the design, and nothing
+downloads a model or touches a network.
+
+- **Planner and plan approval** — a local-LLM planner decomposes an
+  intent into an ordered plan of registry capabilities (each step
+  validated against the catalog), degrading to the deterministic
+  fallback on model failure. The shell previews the plan — steps,
+  capabilities, permission requirements — for approval, reorder, or
+  rejection before anything executes. See
+  [`docs/planner.md`](docs/planner.md).
+- **Streaming chat** — the capability registry carries a
+  caller-driven streaming transport (backpressure-aware, structural
+  cancellation); chat renders tokens as they arrive. See
+  [`docs/chat.md`](docs/chat.md).
+- **Durable index and folder scopes** — the search index persists to a
+  versioned, atomically written snapshot and survives restart; watched
+  folders feed it incrementally; indexed folders are a first-class
+  scope list with per-folder status; background embedding defers to
+  foreground use under a CPU budget. See [`docs/search.md`](docs/search.md).
+- **Automation studio** — automations (LuaJIT script + trigger +
+  declared capabilities) are validated at load, run on manual,
+  scheduled, file-event, or capability-event triggers, prompt on
+  first run or changed permissions, and leave a complete audit trail.
+  A settings editor with a dry-run authors them; five signed
+  first-party automations ship as packs. See
+  [`docs/automation.md`](docs/automation.md).
+- **Multimodal surfaces** — ask-about-image (vision), region-screenshot
+  OCR with index/save actions, and timestamped audio/video
+  transcription, all machine-local, all with typed catalog schemas the
+  planner can compose. See [`docs/multimodal.md`](docs/multimodal.md).
+- **Knowledge layer** — structured queries (`type:`, `folder:`,
+  `date:`, `size:`, `tag:` with AND/OR/NOT), deterministic semantic
+  grouping of results, knowledge notes anchored to files, searches,
+  and transcripts, persistent search history, and signed saved-search
+  sharing — see [`docs/search.md`](docs/search.md) and
+  [`docs/knowledge-notes.md`](docs/knowledge-notes.md).
+- **Trust, tiers, privacy** — per-capability allow/deny/ask policies
+  enforced across palette, chat, and automations; permission prompts
+  and revocable grants for automations and plugins; the free-tier
+  one-folder limit enforced at the folder-scope layer; a privacy
+  dashboard with a working clear for every persistence surface; and
+  the egress guarantee as a CI-enforced audit suite. See
+  [`docs/privacy-dashboard.md`](docs/privacy-dashboard.md).
+
+## Documentation
+
+| Doc | Covers |
+| --- | ------ |
+| [`docs/planner.md`](docs/planner.md) | The multi-step planner, plan preview and approval |
+| [`docs/chat.md`](docs/chat.md) | Streaming chat and the streaming transport |
+| [`docs/search.md`](docs/search.md) | Durable index, folder scopes, structured queries, grouping, history |
+| [`docs/knowledge-notes.md`](docs/knowledge-notes.md) | Notes anchored to files, searches, and transcripts |
+| [`docs/automation.md`](docs/automation.md) | The automation studio: editor, triggers, packs, audit |
+| [`docs/multimodal.md`](docs/multimodal.md) | Vision, OCR, and transcribe surfaces |
+| [`docs/privacy-dashboard.md`](docs/privacy-dashboard.md) | Privacy dashboard, policies, grants, tiers, egress |
+| [`docs/settings.md`](docs/settings.md) | The settings view, env overrides, signed backup |
+| [`docs/first-run.md`](docs/first-run.md) | The first-run welcome tour: steps, skips, completion flag |
+| [`docs/models/models.md`](docs/models/models.md) | Model supply: recommended models and download |
+| [`docs/command-palette.md`](docs/command-palette.md) | The command palette |
+| [`docs/releases/0.4-delivery-report.md`](docs/releases/0.4-delivery-report.md) | The 0.4 delivery report: what shipped, how it was verified, what stays owner-gated |
+| [`docs/driver/README.md`](docs/driver/README.md) | The kernel minifilter driver: signing, distribution, validation |
+| [`docs/marketplace-revenue.md`](docs/marketplace-revenue.md) | Marketplace pipeline and revenue accounting |
+| [`docs/deployment.md`](docs/deployment.md) | Business provisioning and silent install |
+| [`docs/paddle-setup.md`](docs/paddle-setup.md) | Paddle configuration for licensing |
+| [`docs/sysimage-cold-start.md`](docs/sysimage-cold-start.md) | Cold-start measurement conventions |
+
 ## Run on Windows
 
 Download the versioned ZIP (`soryn-<version>-x86_64-windows.zip`) and its
@@ -130,9 +209,12 @@ Download the versioned ZIP (`soryn-<version>-x86_64-windows.zip`) and its
 checksum with `sha256sum -c <zip>.sha256` (or `Get-FileHash` on
 Windows), extract, and run `soryn-ui.exe`.
 
-- **Works out of the box:** local file search (BM25), the iced shell and
-  wgpu scene renderer, automation and plugin hosts, shared-memory rings.
-  The renderer runs on your GPU through wgpu — no software fallback
+- **Works out of the box:** local file search over the durable index
+  (BM25 + structured queries), the iced shell and wgpu scene renderer,
+  the planner with plan preview, the automation studio with its
+  editor, triggers, and audit trail, the knowledge notes, the privacy
+  dashboard and policy editor, and shared-memory rings. The renderer
+  runs on your GPU through wgpu — no software fallback
   (lavapipe/WARP) is shipped, so a machine without a usable GPU/Vulkan
   or D3D12 driver cannot render the scene. No WebView2 or VC++
   redistributable is needed.
@@ -175,5 +257,8 @@ every PR and push: a Linux job guards the pure-Rust spine, and Windows
 jobs (`msvc` + `mingw`) build both ABI families with NASM/MSYS2 and
 verify that a mixed-object link fails the build as designed. A
 path-gated WDK job compiles the C minifilter with the WDK pinned via
-NuGet packages (`driver/packages.config`). The toolchain is pinned in
-`rust-toolchain.toml`.
+NuGet packages (`driver/packages.config`). The egress-audit job (D6.5)
+drives every registered capability under the armed guard and asserts
+zero network egress, and the docs link check verifies that every
+relative link in the tracked markdown resolves. The toolchain is pinned
+in `rust-toolchain.toml`.

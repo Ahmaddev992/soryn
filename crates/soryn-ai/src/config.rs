@@ -25,7 +25,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::capability::{
-    CHAT_MODEL_DIR_ENV, EMBEDDING_MODEL_DIR_ENV, TRANSCRIBE_MODEL_DIR_ENV, VISION_MODEL_DIR_ENV,
+    CHAT_MODEL_DIR_ENV, EMBEDDING_MODEL_DIR_ENV, PLANNER_MODEL_DIR_ENV, TRANSCRIBE_MODEL_DIR_ENV,
+    VISION_MODEL_DIR_ENV,
 };
 use crate::error::{AiError, AiResult};
 
@@ -54,6 +55,11 @@ pub struct ModelDirs {
     /// CLIP / PaddleOCR model directory (`vision` feature).
     #[serde(default)]
     pub vision: Option<PathBuf>,
+    /// Local-LLM planner model directory (`planner` feature, D1.1).
+    /// Same layout contract as `chat`; defaults to the chat directory
+    /// when absent (one model stack serves both roles).
+    #[serde(default)]
+    pub planner: Option<PathBuf>,
 }
 
 /// The `[models]` table — the only section this crate reads from
@@ -75,6 +81,12 @@ impl ModelDirs {
             embedding: from_env(EMBEDDING_MODEL_DIR_ENV).or_else(|| config.embedding.clone()),
             transcribe: from_env(TRANSCRIBE_MODEL_DIR_ENV).or_else(|| config.transcribe.clone()),
             vision: from_env(VISION_MODEL_DIR_ENV).or_else(|| config.vision.clone()),
+            // The planner serves from the chat model unless it has its
+            // own directory configured — one model stack is the norm.
+            planner: from_env(PLANNER_MODEL_DIR_ENV)
+                .or_else(|| config.planner.clone())
+                .or_else(|| from_env(CHAT_MODEL_DIR_ENV))
+                .or_else(|| config.chat.clone()),
         }
     }
 
@@ -87,6 +99,53 @@ impl ModelDirs {
     pub fn load() -> AiResult<Self> {
         let file_dirs = load_config_file(&default_config_path())?;
         Ok(Self::resolve(&file_dirs, |key| std::env::var_os(key)))
+    }
+
+    /// D6.4: delete the model files this configuration points at, and
+    /// return the bytes removed. The privacy dashboard's model-files
+    /// row is the only caller. Deliberately conservative because the
+    /// directories are user-configured: only regular files directly
+    /// inside each directory are removed — never a subdirectory, never
+    /// a symlink, never the directory itself. A directory that does
+    /// not exist is already-clear (skipped); the same directory
+    /// configured twice (planner defaults to chat's) deletes once.
+    /// Re-acquisition re-downloads the models; nothing else on disk
+    /// is touched.
+    pub fn delete_files(&self) -> AiResult<u64> {
+        let mut removed = 0u64;
+        let dirs: [Option<&PathBuf>; 5] = [
+            self.chat.as_ref(),
+            self.embedding.as_ref(),
+            self.transcribe.as_ref(),
+            self.vision.as_ref(),
+            self.planner.as_ref(),
+        ];
+        for dir in dirs.into_iter().flatten() {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                // Already clear — the honest absent state.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(AiError::Io(format!("{}: {error}", dir.display())));
+                }
+            };
+            for entry in entries {
+                let entry =
+                    entry.map_err(|error| AiError::Io(format!("{}: {error}", dir.display())))?;
+                let is_file = entry
+                    .file_type()
+                    .map(|file_type| file_type.is_file())
+                    .map_err(|error| AiError::Io(format!("{}: {error}", dir.display())))?;
+                if !is_file {
+                    continue;
+                }
+                let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                std::fs::remove_file(entry.path())
+                    .map_err(|error| AiError::Io(format!("{}: {error}", entry.path().display())))?;
+                removed += size;
+            }
+        }
+        Ok(removed)
     }
 }
 
@@ -139,6 +198,9 @@ mod tests {
             embedding: Some(embedding.into()),
             transcribe: None,
             vision: None,
+            // Unset here: the resolve() fallback chain (planner dir →
+            // chat dir) is what the precedence tests assert.
+            planner: None,
         }
     }
 
@@ -159,7 +221,9 @@ mod tests {
 
     /// The override-precedence contract: env wins per kind, and only
     /// for the kinds it names — a single `SORYN_CHAT_MODEL_DIR` must
-    /// not blank the file's embedding directory.
+    /// not blank the file's embedding directory. The planner has no
+    /// file value here, so it falls back to the chat directory — one
+    /// model stack serves both roles (D1.1).
     #[test]
     fn env_overrides_config_per_kind() {
         let dirs = ModelDirs::resolve(
@@ -168,6 +232,31 @@ mod tests {
         );
         assert_eq!(dirs.chat, Some(PathBuf::from("models/from-env")));
         assert_eq!(dirs.embedding, Some(PathBuf::from("models/embed")));
+        assert_eq!(dirs.planner, Some(PathBuf::from("models/from-env")));
+    }
+
+    /// The planner keeps its own directory when configured, and the
+    /// explicit planner env var beats the chat directory fallback.
+    #[test]
+    fn planner_dir_resolves_own_config_env_then_chat_fallback() {
+        // Explicit planner config wins over the chat dir.
+        let with_own = ModelDirs {
+            planner: Some("models/planner".into()),
+            ..config_with("models/chat", "models/embed")
+        };
+        let dirs = ModelDirs::resolve(&with_own, env_from(&[]));
+        assert_eq!(dirs.planner, Some(PathBuf::from("models/planner")));
+
+        // The planner env var beats the file's chat dir.
+        let dirs = ModelDirs::resolve(
+            &config_with("models/chat", "models/embed"),
+            env_from(&[(PLANNER_MODEL_DIR_ENV, "models/planner-env")]),
+        );
+        assert_eq!(dirs.planner, Some(PathBuf::from("models/planner-env")));
+
+        // No planner anywhere: the chat dir is the planner's model.
+        let dirs = ModelDirs::resolve(&config_with("models/chat", "models/embed"), env_from(&[]));
+        assert_eq!(dirs.planner, Some(PathBuf::from("models/chat")));
     }
 
     #[test]
@@ -201,6 +290,7 @@ mod tests {
                 embedding: Some("m/embed".into()),
                 transcribe: Some("m/whisper".into()),
                 vision: Some("m/clip".into()),
+                planner: None,
             }
         );
         std::fs::remove_file(&path).ok();

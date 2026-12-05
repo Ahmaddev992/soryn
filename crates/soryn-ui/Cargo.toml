@@ -42,17 +42,48 @@ tokio.workspace = true
 # D6.5: the native file dialog for "Import license…" — the OS picker,
 # no embedded webview, no custom dialog code.
 native-dialog = "0.7"
+# D1.4: stream adapters for the chat token stream (StreamExt on the
+# CapabilityStream poll loop) — iced re-exports `futures`, but the
+# explicit dependency keeps the version pinned here.
+futures = "0.3"
+# D4.2: the capture layer encodes/decodes the PNG transport the
+# `vision.extract_text` capability takes (and the QA evidence writes
+# PNGs with the same crate).
+png = "0.18"
+
+# D4.2: the Windows capture backend — GDI region screenshots. The
+# dependency is target-gated: non-Windows builds compile the typed
+# unavailability path and never link any of it.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+# D1.1: pull the local-LLM planner into the shell build (implies
+# soryn-ai/chat — one Candle model stack serves chat and planning).
+# Without it the shell planner is the deterministic fallback.
+planner = ["soryn-ai/planner"]
 
 [dev-dependencies]
-# D4.1 QA: the golden-render evidence test writes before/after PNGs at
-# equal viewport when SORYN_QA_EVIDENCE_DIR is set.
-png = "0.18"
 # Stage-5 acceptance: the dev publisher key is loaded from its hex
 # fixture to build the trust store.
 hex = "0.4"
 # Stage 9 (D9.2): the settings transfer tests run against temp-dir
 # stores — no machine config file is touched.
 tempfile = "3"
+# D7.4 visual QA: the first-run capture test renders the real shell
+# view offscreen with the tiny-skia backend (no window, no GPU) and
+# writes the frames as PNG evidence. iced_runtime supplies the
+# UserInterface driver; versions must stay in lockstep with iced.
+iced_runtime = "0.13"
+iced_tiny_skia = "0.13"
+tiny-skia = "0.11"
+# D6.5: the egress-audit suite drives every registered capability
+# under the armed guard — the audit is the guard's CI-gated consumer.
+soryn-egress = { path = "../soryn-egress" }
 
 [[bin]]
 name = "soryn-ui"

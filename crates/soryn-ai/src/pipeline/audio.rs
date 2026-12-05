@@ -26,8 +26,10 @@ const FFT_SIZE: usize = 512;
 const SPECTRUM_BINS: usize = FFT_SIZE / 2 + 1;
 /// Number of mel bins the Whisper encoder expects.
 pub const N_MELS: usize = 80;
-/// Whisper pads or trims every clip to exactly 30 s of audio.
-const CLIP_SAMPLES: usize = 30 * TARGET_SAMPLE_RATE as usize;
+/// Whisper pads or trims every clip to exactly 30 s of audio. Public
+/// since D4.3: the transcribe surface chunks long files at this
+/// length — one Whisper clip per chunk, chunk-derived timestamps.
+pub const CLIP_SAMPLES: usize = 30 * TARGET_SAMPLE_RATE as usize;
 /// Whisper emits exactly 3000 frames for a 30 s clip.
 pub const N_FRAMES: usize = 3000;
 
@@ -94,8 +96,10 @@ fn pad_or_trim(samples: &[f32], target: usize) -> Vec<f32> {
 
 /// Straight-line resampler for arbitrary input rates. Good enough as a
 /// fallback for the pure-math tests; the feature-gated backend uses
-/// `rubato`'s polyphase filter for quality. Deterministic.
-fn linear_resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
+/// `rubato`'s polyphase filter for quality. Deterministic. Public since
+/// D4.3: the media decoder shares this one resampling path instead of
+/// keeping its own copy.
+pub fn linear_resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || samples.is_empty() {
         return samples.to_vec();
     }

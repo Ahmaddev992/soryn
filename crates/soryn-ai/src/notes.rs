@@ -1,0 +1,994 @@
+//! Knowledge notes (D5.3): machine-local notes anchored to files, search
+//! results, and transcripts, indexed into the same [`SearchService`] the
+//! file corpus lives in.
+//!
+//! A note is a small, user-authored document that *points at* something
+//! else: a file ("this invoice is the duplicate of the March one"), a
+//! search ("everything under this query needs review"), or a transcript
+//! ("the action items start here"). Anchors are typed, not strings, so a
+//! file anchor can follow its target when the file moves (the ingest
+//! loop calls [`NoteStore::apply_file_move`] on a rename event) and the
+//! UI can render each anchor kind differently later.
+//!
+//! Storage mirrors the index snapshot's discipline (crate::persist):
+//! one versioned JSON document in the data directory, written atomically
+//! (temp file + rename, flushed before the rename), loaded at boot with
+//! a typed degrade — a corrupt file starts empty with a logged reason,
+//! never a failed launch and never a silent loss of the old file (the
+//! corrupt file is left in place for inspection).
+//!
+//! Search integration: every note is indexed under the doc id
+//! `note://{id}`. The content-type classifier (crate::content_type)
+//! maps the `note://` prefix to [`ContentType::Knowledge`], so notes
+//! appear in results with their own distinct type and `type:knowledge`
+//! filters find them — one classification rule, no per-surface drift.
+//! The indexed text is title + body + a rendered anchor, so searching
+//! for an anchored file's name surfaces the note that points at it.
+//!
+//! Everything here is machine-local: notes live in the data directory,
+//! export rides the signed settings transfer as verbatim records (the
+//! audit-trail pattern), and no path touches the network.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use soryn_core::{CapabilityMetadata, RegisteredCapability, Scope};
+
+use crate::capability::{DocMeta, SearchService};
+use crate::error::{AiError, AiResult};
+
+/// Registry name of the notes capability.
+pub const NOTES_CAPABILITY: &str = "notes.manage";
+
+/// The doc-id scheme every note is indexed under. The classifier keys
+/// off this prefix — keep the two in sync by construction (the constant
+/// is the only place the scheme is written).
+pub const NOTE_DOC_SCHEME: &str = "note://";
+
+/// The notes store's on-disk file, inside the index data directory.
+const NOTES_FILE: &str = "notes.json";
+
+/// Storage format version. A breaking change is a new number; an older
+/// file degrades to a rebuild with the found version logged (the index
+/// snapshot's rule).
+const NOTES_FORMAT_VERSION: u32 = 1;
+
+/// What a note is anchored to. Typed, so move-following and rendering
+/// are exhaustive `match`es the compiler checks, not string parsing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NoteAnchor {
+    /// A file in (or plausibly moving within) the watched scope. The
+    /// path is the anchor: a rename of the target retargets the note.
+    File { path: String },
+    /// A search the user ran — the query text is the anchor.
+    Search { query: String },
+    /// A transcript (a media file's transcription result). Anchored to
+    /// the source media path; `start_ms` optionally points into it.
+    Transcript { path: String, start_ms: Option<u64> },
+}
+
+impl NoteAnchor {
+    /// The anchor text indexed alongside title and body — what makes
+    /// "search for the file's name, find the note about it" work.
+    fn indexed_text(&self) -> String {
+        match self {
+            NoteAnchor::File { path } => format!("about: {path}"),
+            NoteAnchor::Search { query } => format!("about search: {query}"),
+            NoteAnchor::Transcript { path, .. } => format!("about transcript: {path}"),
+        }
+    }
+
+    /// The retargeted anchor after a file move, if this anchor is a
+    /// file anchor for `old`. Non-file anchors never match a move.
+    fn retargeted(&self, old: &str, new: &str) -> Option<NoteAnchor> {
+        match self {
+            NoteAnchor::File { path } if path == old => Some(NoteAnchor::File {
+                path: new.to_owned(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// One knowledge note. `id` is stable across edits — it is the doc id
+/// (`note://{id}`) and the storage key; edits rewrite the body, never
+/// the identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub anchor: NoteAnchor,
+    /// Unix ms of creation and last edit — provenance, supplied by the
+    /// caller (the capability layer reads the clock; the store stays
+    /// pure and deterministic for tests).
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+impl Note {
+    /// The doc id this note is indexed under.
+    pub fn doc_id(&self) -> String {
+        format!("{NOTE_DOC_SCHEME}{}", self.id)
+    }
+
+    /// The full text the note is indexed as: title, body, and the
+    /// anchor's rendered text.
+    fn indexed_text(&self) -> String {
+        format!(
+            "{}\n{}\n{}",
+            self.title,
+            self.body,
+            self.anchor.indexed_text()
+        )
+    }
+}
+
+/// The boot outcome for the notes file — the [`crate::persist::IndexLoad`]
+/// pattern: a bad file is a degraded start with a reason, never a panic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotesLoad {
+    Loaded,
+    Absent,
+    /// The file existed but was unusable; the reason is logged and the
+    /// store starts empty. The corrupt file is left on disk untouched.
+    Rebuilt {
+        reason: String,
+    },
+}
+
+/// The versioned on-disk shape.
+#[derive(Debug, Serialize, Deserialize)]
+struct NotesFile {
+    version: u32,
+    notes: Vec<Note>,
+}
+
+/// The machine-local notes store: every note in memory, persisted as
+/// one versioned JSON document with atomic writes.
+pub struct NoteStore {
+    notes: RwLock<BTreeMap<String, Note>>,
+    data_dir: PathBuf,
+}
+
+impl NoteStore {
+    /// Open (or create) the store for a data directory, loading any
+    /// existing notes file. The outcome is returned for the caller to
+    /// surface; a corrupt file degrades typed (empty store, logged).
+    pub fn open_at(data_dir: &Path) -> (Arc<Self>, NotesLoad) {
+        let path = data_dir.join(NOTES_FILE);
+        let outcome = match std::fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => NotesLoad::Absent,
+            Err(e) => NotesLoad::Rebuilt {
+                reason: format!("read failed: {e}"),
+            },
+            Ok(bytes) => match serde_json::from_slice::<NotesFile>(&bytes) {
+                Ok(file) if file.version == NOTES_FORMAT_VERSION => {
+                    let notes = file
+                        .notes
+                        .into_iter()
+                        .map(|note| (note.id.clone(), note))
+                        .collect::<BTreeMap<_, _>>();
+                    return (
+                        Arc::new(Self {
+                            notes: RwLock::new(notes),
+                            data_dir: data_dir.to_path_buf(),
+                        }),
+                        NotesLoad::Loaded,
+                    );
+                }
+                Ok(file) => NotesLoad::Rebuilt {
+                    reason: format!(
+                        "format version {} is not supported (expected {NOTES_FORMAT_VERSION})",
+                        file.version
+                    ),
+                },
+                Err(e) => NotesLoad::Rebuilt {
+                    reason: format!("parse failed: {e}"),
+                },
+            },
+        };
+        if let NotesLoad::Rebuilt { reason } = &outcome {
+            tracing::warn!(
+                reason = %reason,
+                path = %path.display(),
+                "notes file unusable — starting empty; the file is left in place"
+            );
+        }
+        (
+            Arc::new(Self {
+                notes: RwLock::new(BTreeMap::new()),
+                data_dir: data_dir.to_path_buf(),
+            }),
+            outcome,
+        )
+    }
+
+    /// Persist every note atomically (temp file, flush, rename — the
+    /// snapshot's discipline). A failure is typed; the in-memory store
+    /// is untouched either way.
+    pub fn save(&self) -> AiResult<()> {
+        let notes = self.notes.read().expect("notes mutex poisoned");
+        let file = NotesFile {
+            version: NOTES_FORMAT_VERSION,
+            notes: notes.values().cloned().collect(),
+        };
+        let bytes = serde_json::to_vec_pretty(&file)
+            .map_err(|e| AiError::Io(format!("notes serialize failed: {e}")))?;
+        let path = self.data_dir.join(NOTES_FILE);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| AiError::Io(format!("{}: {e}", parent.display())))?;
+        }
+        let temp = temp_sibling(&path);
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&temp)
+                .map_err(|e| AiError::Io(format!("{}: {e}", temp.display())))?;
+            f.write_all(&bytes)
+                .map_err(|e| AiError::Io(format!("{}: {e}", temp.display())))?;
+            // Flush before the rename: the rename is atomic, the bytes
+            // it publishes must already be durable.
+            f.sync_all()
+                .map_err(|e| AiError::Io(format!("{}: {e}", temp.display())))?;
+        }
+        std::fs::rename(&temp, &path)
+            .map_err(|e| AiError::Io(format!("{}: {e}", path.display())))?;
+        Ok(())
+    }
+
+    /// Create a note. The id may be supplied (tests, imports) or
+    /// generated; a duplicate id is a typed error, never an overwrite.
+    /// Indexes the note and persists the store before returning.
+    pub fn create(
+        &self,
+        service: &SearchService,
+        id: Option<String>,
+        title: String,
+        body: String,
+        anchor: NoteAnchor,
+        now_ms: u64,
+    ) -> AiResult<Note> {
+        validate_title(&title)?;
+        validate_body(&body)?;
+        validate_anchor(&anchor)?;
+        let id = match id {
+            Some(id) => {
+                let id = id.trim().to_owned();
+                if id.is_empty() {
+                    return Err(AiError::InvalidInput("note id is empty".to_owned()));
+                }
+                if self
+                    .notes
+                    .read()
+                    .expect("notes mutex poisoned")
+                    .contains_key(&id)
+                {
+                    return Err(AiError::InvalidInput(format!(
+                        "note id `{id}` already exists"
+                    )));
+                }
+                id
+            }
+            None => self.generate_id(now_ms),
+        };
+        let note = Note {
+            id,
+            title,
+            body,
+            anchor,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        self.index_note(service, &note);
+        self.notes
+            .write()
+            .expect("notes mutex poisoned")
+            .insert(note.id.clone(), note.clone());
+        self.save()?;
+        Ok(note)
+    }
+
+    /// Update a note's title, body, and anchor. Unknown ids are typed
+    /// errors. Re-indexes (the text may have changed) and persists.
+    pub fn update(
+        &self,
+        service: &SearchService,
+        id: &str,
+        title: String,
+        body: String,
+        anchor: NoteAnchor,
+        now_ms: u64,
+    ) -> AiResult<Note> {
+        validate_title(&title)?;
+        validate_body(&body)?;
+        validate_anchor(&anchor)?;
+        let mut notes = self.notes.write().expect("notes mutex poisoned");
+        let note = notes
+            .get_mut(id)
+            .ok_or_else(|| AiError::InvalidInput(format!("no note `{id}`")))?;
+        note.title = title;
+        note.body = body;
+        note.anchor = anchor;
+        note.updated_at_ms = now_ms;
+        let note = note.clone();
+        drop(notes);
+        self.index_note(service, &note);
+        self.save()?;
+        Ok(note)
+    }
+
+    /// Delete a note by id, removing it from the index and the store.
+    /// Unknown ids are typed errors (a delete of nothing is a bug in
+    /// the caller, not a no-op to swallow). Persists.
+    pub fn delete(&self, service: &SearchService, id: &str) -> AiResult<Note> {
+        let mut notes = self.notes.write().expect("notes mutex poisoned");
+        let note = notes
+            .remove(id)
+            .ok_or_else(|| AiError::InvalidInput(format!("no note `{id}`")))?;
+        drop(notes);
+        service.remove_document(&note.doc_id());
+        self.save()?;
+        Ok(note)
+    }
+
+    /// One note by id, cloned.
+    pub fn get(&self, id: &str) -> Option<Note> {
+        self.notes
+            .read()
+            .expect("notes mutex poisoned")
+            .get(id)
+            .cloned()
+    }
+
+    /// Every note, ordered by id (the store's stable order).
+    pub fn list(&self) -> Vec<Note> {
+        self.notes
+            .read()
+            .expect("notes mutex poisoned")
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// D6.4: remove every note, unindex its document, and persist the
+    /// now-empty store. Returns the notes removed — the privacy
+    /// dashboard surfaces the count so a clear is never silent. The
+    /// search service is the same instance the notes were indexed
+    /// into, so the index empties in the same call.
+    ///
+    /// The in-memory clear always happens; a persist failure is the
+    /// returned error, because a stale file would resurrect the notes
+    /// at the next boot — the caller must render that as a failed
+    /// clear, never paper over it.
+    pub fn clear_all(&self, service: &SearchService) -> AiResult<usize> {
+        let mut notes = self.notes.write().expect("notes mutex poisoned");
+        let cleared = notes.len();
+        for note in notes.values() {
+            service.remove_document(&note.doc_id());
+        }
+        notes.clear();
+        drop(notes);
+        self.save()?;
+        Ok(cleared)
+    }
+
+    /// Retarget every file anchor pointing at `old` to `new`, re-index
+    /// the moved notes (their anchor text changed), and persist. The
+    /// ingest loop calls this on a rename event, before the batch's
+    /// snapshot save — a note follows its file within the watched
+    /// scope. Returns the notes that moved.
+    pub fn apply_file_move(&self, service: &SearchService, old: &str, new: &str) -> Vec<Note> {
+        let mut moved = Vec::new();
+        {
+            let mut notes = self.notes.write().expect("notes mutex poisoned");
+            for note in notes.values_mut() {
+                if let Some(retargeted) = note.anchor.retargeted(old, new) {
+                    note.anchor = retargeted;
+                    // A move is not an edit: updated_at_ms is unchanged.
+                    moved.push(note.clone());
+                }
+            }
+        }
+        for note in &moved {
+            self.index_note(service, note);
+        }
+        if moved.is_empty() {
+            return moved;
+        }
+        if let Err(error) = self.save() {
+            // The anchor update is in memory; the next successful save
+            // persists it. Never fatal to the ingest path.
+            tracing::warn!(error = %error, "moved-note anchors could not be persisted yet");
+        }
+        moved
+    }
+
+    /// Index (or re-index) one note into the search service. The doc
+    /// carries no date/size meta — notes are not files; `type:` and
+    /// text predicates are how they are found.
+    fn index_note(&self, service: &SearchService, note: &Note) {
+        service.add_document_with_meta(note.doc_id(), &note.indexed_text(), DocMeta::default());
+    }
+
+    /// Index every note — the boot path after the store loads and the
+    /// search service is up (a note restored from disk is searchable
+    /// again without a reindex of anything else).
+    pub fn index_all(&self, service: &SearchService) {
+        for note in self.list() {
+            self.index_note(service, &note);
+        }
+    }
+
+    /// A fresh, unique id: `note-<hex nanos>` with a numeric suffix if
+    /// that id somehow exists. The clock is the caller's (the
+    /// capability layer's), keeping the store deterministic in tests.
+    fn generate_id(&self, now_ms: u64) -> String {
+        let base = format!("note-{:x}", now_ms);
+        let exists = |id: &str| {
+            self.notes
+                .read()
+                .expect("notes mutex poisoned")
+                .contains_key(id)
+        };
+        if !exists(&base) {
+            return base;
+        }
+        (1..)
+            .map(|n| format!("{base}-{n}"))
+            .find(|id| !exists(id))
+            .unwrap_or_else(|| format!("{base}-overflow"))
+    }
+
+    /// The signed-export view: every note as a verbatim JSON record —
+    /// the audit-trail pattern. The records round-trip through
+    /// [`Self::import_records`] on another machine.
+    pub fn export_records(&self) -> Vec<Value> {
+        self.list()
+            .iter()
+            .map(|note| serde_json::to_value(note).expect("a Note serializes"))
+            .collect()
+    }
+
+    /// Restore notes from signed-export records. Merge semantics match
+    /// the audit trail's: a record that parses and whose id is new is
+    /// inserted and indexed; a duplicate id keeps the local note (the
+    /// machine's own state wins); an unparseable record is skipped
+    /// with a log. Returns the count restored. Persists.
+    pub fn import_records(&self, service: &SearchService, records: &[Value]) -> usize {
+        let mut restored = 0usize;
+        for record in records {
+            match serde_json::from_value::<Note>(record.clone()) {
+                Ok(note) => {
+                    let mut notes = self.notes.write().expect("notes mutex poisoned");
+                    if notes.contains_key(&note.id) {
+                        continue;
+                    }
+                    notes.insert(note.id.clone(), note.clone());
+                    drop(notes);
+                    self.index_note(service, &note);
+                    restored += 1;
+                }
+                Err(error) => {
+                    tracing::warn!("imported note record skipped: {error}");
+                }
+            }
+        }
+        if restored == 0 {
+            return restored;
+        }
+        if let Err(error) = self.save() {
+            tracing::warn!(error = %error, "restored notes could not be persisted yet");
+        }
+        restored
+    }
+}
+
+/// `${NOTES_FILE}.tmp-<pid>-<nanos>` — the snapshot's temp-sibling
+/// pattern, local to this store's file name.
+fn temp_sibling(path: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    path.with_extension(format!(
+        "{}.tmp-{}-{}",
+        path.extension().and_then(|e| e.to_str()).unwrap_or(""),
+        std::process::id(),
+        nanos
+    ))
+}
+
+fn validate_title(title: &str) -> AiResult<()> {
+    if title.trim().is_empty() {
+        return Err(AiError::InvalidInput("note title is empty".to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_body(body: &str) -> AiResult<()> {
+    if body.trim().is_empty() {
+        return Err(AiError::InvalidInput("note body is empty".to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_anchor(anchor: &NoteAnchor) -> AiResult<()> {
+    match anchor {
+        NoteAnchor::File { path } | NoteAnchor::Transcript { path, .. } => {
+            if path.trim().is_empty() {
+                return Err(AiError::InvalidInput(
+                    "file/transcript anchor needs a path".to_owned(),
+                ));
+            }
+        }
+        NoteAnchor::Search { query } => {
+            if query.trim().is_empty() {
+                return Err(AiError::InvalidInput(
+                    "search anchor needs a query".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Register the `notes.manage` capability: the one registry surface for
+/// note CRUD, listing, and file-move retargeting. The single
+/// `operation` switch is the whole protocol, mirroring `folders.manage`.
+pub fn register_notes_capability(
+    registry: &soryn_core::CapabilityRegistry,
+    service: Arc<SearchService>,
+    store: Arc<NoteStore>,
+    scope: Scope,
+) -> Result<(), soryn_core::CoreError> {
+    let metadata = CapabilityMetadata::new(
+        NOTES_CAPABILITY,
+        "0.4.0",
+        "Manage knowledge notes: create, get, update, delete, list, move (D5.3)",
+    )
+    .requiring(scope);
+
+    let capability = RegisteredCapability::new(metadata, move |input: Value| {
+        let service = Arc::clone(&service);
+        let store = Arc::clone(&store);
+        async move { notes_manage(&service, &store, input).await }
+    });
+
+    pollster::block_on(registry.register(capability))
+}
+
+/// Unix ms for note timestamps. Notes are user actions, not events —
+/// the lab determinism rule (no wall clock on event paths) does not
+/// apply here; provenance wants the real time.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Parse the anchor out of capability input: `{"anchor": {"kind": "file",
+/// "path": ...}}` / `{"kind": "search", "query": ...}` / `{"kind":
+/// "transcript", "path": ..., "start_ms": ...}`.
+fn parse_anchor(value: Option<&Value>) -> Result<NoteAnchor, String> {
+    let anchor = value.ok_or("notes.manage needs an anchor object")?;
+    let kind = anchor["kind"]
+        .as_str()
+        .ok_or("anchor.kind must be a string")?;
+    match kind {
+        "file" => Ok(NoteAnchor::File {
+            path: anchor["path"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("file anchor needs a path")?,
+        }),
+        "search" => Ok(NoteAnchor::Search {
+            query: anchor["query"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("search anchor needs a query")?,
+        }),
+        "transcript" => Ok(NoteAnchor::Transcript {
+            path: anchor["path"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("transcript anchor needs a path")?,
+            start_ms: anchor["start_ms"].as_u64(),
+        }),
+        other => Err(format!(
+            "anchor.kind '{other}' is not one of file, search, transcript"
+        )),
+    }
+}
+
+/// One `notes.manage` invocation. Every path answers the note (or the
+/// list) so callers render one shape.
+async fn notes_manage(
+    service: &Arc<SearchService>,
+    store: &Arc<NoteStore>,
+    input: Value,
+) -> Result<Value, String> {
+    let operation = input["operation"]
+        .as_str()
+        .map(str::trim)
+        .filter(|op| !op.is_empty())
+        .ok_or("notes.manage needs an operation (create, get, update, delete, list, move)")?;
+    let id = input["id"].as_str().map(str::to_owned);
+    let now = now_ms();
+
+    match operation {
+        "create" => {
+            let title = input["title"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("notes.manage create needs a title")?;
+            let body = input["body"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("notes.manage create needs a body")?;
+            let anchor = parse_anchor(input.get("anchor"))?;
+            let note = store
+                .create(service, id, title, body, anchor, now)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "note": serde_json::to_value(note).expect("a Note serializes") }))
+        }
+        "get" => {
+            let id = id.ok_or("notes.manage get needs an id")?;
+            let note = store.get(&id).ok_or_else(|| format!("no note `{id}`"))?;
+            Ok(json!({ "note": serde_json::to_value(note).expect("a Note serializes") }))
+        }
+        "update" => {
+            let id = id.ok_or("notes.manage update needs an id")?;
+            let title = input["title"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("notes.manage update needs a title")?;
+            let body = input["body"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("notes.manage update needs a body")?;
+            let anchor = parse_anchor(input.get("anchor"))?;
+            let note = store
+                .update(service, &id, title, body, anchor, now)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "note": serde_json::to_value(note).expect("a Note serializes") }))
+        }
+        "delete" => {
+            let id = id.ok_or("notes.manage delete needs an id")?;
+            let note = store.delete(service, &id).map_err(|e| e.to_string())?;
+            Ok(json!({ "deleted": note.id }))
+        }
+        "list" => {
+            let notes = store
+                .list()
+                .iter()
+                .map(|note| serde_json::to_value(note).expect("a Note serializes"))
+                .collect::<Vec<_>>();
+            Ok(json!({ "notes": notes }))
+        }
+        "move" => {
+            // The ingest loop owns automatic move-following; this
+            // operation is the manual path (the UI's "re-anchor"
+            // action): retarget every file anchor from `from` to `to`.
+            let from = input["from"]
+                .as_str()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .ok_or("notes.manage move needs a from path")?;
+            let to = input["to"]
+                .as_str()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .ok_or("notes.manage move needs a to path")?;
+            let moved = store.apply_file_move(service, from, to);
+            Ok(json!({
+                "moved": moved.iter()
+                    .map(|note| serde_json::to_value(note).expect("a Note serializes"))
+                    .collect::<Vec<_>>(),
+            }))
+        }
+        other => Err(format!(
+            "notes.manage operation '{other}' is not one of create, get, update, delete, list, move"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> Arc<NoteStore> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Leak the tempdir for the test's lifetime — the store holds
+        // the path and the tests never restart the process.
+        let dir = std::mem::ManuallyDrop::new(dir);
+        let (store, load) = NoteStore::open_at(dir.path());
+        assert_eq!(load, NotesLoad::Absent);
+        store
+    }
+
+    fn file_anchor(path: &str) -> NoteAnchor {
+        NoteAnchor::File {
+            path: path.to_owned(),
+        }
+    }
+
+    #[test]
+    fn crud_round_trips_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = SearchService::new();
+        let (store, load) = NoteStore::open_at(dir.path());
+        assert_eq!(load, NotesLoad::Absent);
+
+        let note = store
+            .create(
+                &service,
+                Some("n1".into()),
+                "Duplicate invoice".into(),
+                "This is the copy of the March scan".into(),
+                file_anchor("~/scans/invoice.pdf"),
+                1_000,
+            )
+            .expect("create");
+        assert_eq!(note.id, "n1");
+        assert_eq!(note.created_at_ms, 1_000);
+
+        // Update rewrites body and bumps updated_at, keeps created_at.
+        let updated = store
+            .update(
+                &service,
+                "n1",
+                "Duplicate invoice".into(),
+                "Copy of the March scan — verified".into(),
+                file_anchor("~/scans/invoice.pdf"),
+                2_000,
+            )
+            .expect("update");
+        assert_eq!(updated.updated_at_ms, 2_000);
+        assert_eq!(updated.created_at_ms, 1_000);
+
+        // A fresh store over the same directory sees the persisted note.
+        store.save().expect("save");
+        let (reopened, load) = NoteStore::open_at(dir.path());
+        assert_eq!(load, NotesLoad::Loaded);
+        let restored = reopened.get("n1").expect("note survives restart");
+        assert_eq!(restored.body, "Copy of the March scan — verified");
+        assert_eq!(restored.updated_at_ms, 2_000);
+
+        // Delete removes from store and index.
+        reopened.delete(&service, "n1").expect("delete");
+        assert!(reopened.get("n1").is_none());
+        assert!(!service.doc_ids().iter().any(|id| id == "note://n1"));
+    }
+
+    #[test]
+    fn duplicate_id_and_unknown_ids_are_typed() {
+        let store = store();
+        let service = SearchService::new();
+        store
+            .create(
+                &service,
+                Some("n1".into()),
+                "t".into(),
+                "b".into(),
+                file_anchor("~/a.txt"),
+                1,
+            )
+            .expect("first create");
+        let dup = store.create(
+            &service,
+            Some("n1".into()),
+            "t".into(),
+            "b".into(),
+            file_anchor("~/a.txt"),
+            2,
+        );
+        assert!(dup.is_err(), "duplicate id must be typed-rejected");
+        assert!(store
+            .update(
+                &service,
+                "missing",
+                "t".into(),
+                "b".into(),
+                file_anchor("~/a"),
+                3
+            )
+            .is_err());
+        assert!(store.delete(&service, "missing").is_err());
+    }
+
+    #[test]
+    fn anchored_note_follows_its_file() {
+        let store = store();
+        let service = SearchService::new();
+        store
+            .create(
+                &service,
+                Some("n1".into()),
+                "About the invoice".into(),
+                "check the total".into(),
+                file_anchor("~/docs/invoice.pdf"),
+                1,
+            )
+            .expect("create");
+        store
+            .create(
+                &service,
+                Some("n2".into()),
+                "About something else".into(),
+                "other file".into(),
+                file_anchor("~/docs/other.pdf"),
+                2,
+            )
+            .expect("create other");
+
+        let moved =
+            store.apply_file_move(&service, "~/docs/invoice.pdf", "~/docs/2024/invoice.pdf");
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].id, "n1");
+        match &store.get("n1").expect("note exists").anchor {
+            NoteAnchor::File { path } => assert_eq!(path, "~/docs/2024/invoice.pdf"),
+            other => panic!("anchor should be a file anchor, got {other:?}"),
+        }
+        // The untouched note keeps its anchor.
+        match &store.get("n2").expect("note exists").anchor {
+            NoteAnchor::File { path } => assert_eq!(path, "~/docs/other.pdf"),
+            other => panic!("anchor should be a file anchor, got {other:?}"),
+        }
+        // A move matching nothing is a no-op.
+        assert!(store
+            .apply_file_move(&service, "~/nowhere", "~/elsewhere")
+            .is_empty());
+    }
+
+    #[test]
+    fn notes_index_under_the_knowledge_type() {
+        let store = store();
+        let service = SearchService::new();
+        store
+            .create(
+                &service,
+                Some("n1".into()),
+                "Invoice follow-up".into(),
+                "the duplicate of the March scan needs review".into(),
+                file_anchor("~/scans/invoice.pdf"),
+                1,
+            )
+            .expect("create");
+
+        // The note is searchable, under its note:// doc id.
+        let (hits, _skipped) = service.query_filtered("invoice follow-up", 10, None);
+        assert!(
+            hits.iter().any(|hit| hit.doc_id == "note://n1"),
+            "note content must be indexed, hits: {hits:?}"
+        );
+
+        // The classifier types it as knowledge — the distinct type.
+        assert_eq!(
+            crate::content_type::content_type("note://n1"),
+            crate::content_type::ContentType::Knowledge
+        );
+    }
+
+    #[test]
+    fn export_import_round_trips_notes() {
+        let dir_a = tempfile::tempdir().expect("tempdir");
+        let dir_b = tempfile::tempdir().expect("tempdir");
+        let service_a = SearchService::new();
+        let service_b = SearchService::new();
+        let (store_a, _) = NoteStore::open_at(dir_a.path());
+        let (store_b, _) = NoteStore::open_at(dir_b.path());
+
+        store_a
+            .create(
+                &service_a,
+                Some("n1".into()),
+                "Meeting actions".into(),
+                "budget decision at 12:30".into(),
+                NoteAnchor::Transcript {
+                    path: "~/media/standup.mp3".into(),
+                    start_ms: Some(753_000),
+                },
+                1,
+            )
+            .expect("create");
+        store_a
+            .create(
+                &service_a,
+                Some("n2".into()),
+                "Search follow-up".into(),
+                "review everything here".into(),
+                NoteAnchor::Search {
+                    query: "type:invoice total".into(),
+                },
+                2,
+            )
+            .expect("create search-anchored");
+
+        let records = store_a.export_records();
+        assert_eq!(records.len(), 2);
+        let restored = store_b.import_records(&service_b, &records);
+        assert_eq!(restored, 2);
+        assert_eq!(store_b.list().len(), 2);
+        // The restored note is searchable on the importing machine.
+        assert!(service_b.doc_ids().iter().any(|id| id == "note://n1"));
+
+        // Import is merge-not-clobber: a duplicate id keeps the local
+        // note; a garbage record is skipped, not fatal.
+        let local_before = store_b.get("n1").expect("local note");
+        let restored_again = store_b.import_records(
+            &service_b,
+            &[records[0].clone(), serde_json::json!({ "not": "a note" })],
+        );
+        assert_eq!(restored_again, 0);
+        assert_eq!(store_b.get("n1").expect("local note"), local_before);
+    }
+
+    #[test]
+    fn corrupt_notes_file_degrades_typed_and_keeps_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(NOTES_FILE);
+        std::fs::write(&path, "{ not json").expect("write corrupt file");
+
+        let (_, load) = NoteStore::open_at(dir.path());
+        match load {
+            NotesLoad::Rebuilt { reason } => {
+                assert!(reason.contains("parse failed"), "{reason}");
+            }
+            other => panic!("corrupt file must degrade typed, got {other:?}"),
+        }
+        // The corrupt file is left in place for inspection.
+        assert!(path.exists(), "the corrupt file must not be deleted");
+    }
+
+    #[test]
+    fn future_version_degrades_with_the_version_logged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(NOTES_FILE);
+        let future = serde_json::json!({ "version": 999, "notes": [] });
+        std::fs::write(&path, future.to_string()).expect("write future file");
+
+        let (_, load) = NoteStore::open_at(dir.path());
+        match load {
+            NotesLoad::Rebuilt { reason } => {
+                assert!(reason.contains("999"), "{reason}");
+            }
+            other => panic!("future version must degrade typed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_fields_are_typed_rejections() {
+        let store = store();
+        let service = SearchService::new();
+        assert!(store
+            .create(
+                &service,
+                None,
+                "  ".into(),
+                "b".into(),
+                file_anchor("~/a"),
+                1
+            )
+            .is_err());
+        assert!(store
+            .create(&service, None, "t".into(), "".into(), file_anchor("~/a"), 1)
+            .is_err());
+        assert!(store
+            .create(
+                &service,
+                None,
+                "t".into(),
+                "b".into(),
+                NoteAnchor::File { path: " ".into() },
+                1
+            )
+            .is_err());
+    }
+}

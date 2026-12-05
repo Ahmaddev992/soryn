@@ -12,6 +12,7 @@ mojo = []
 
 [dependencies]
 soryn-core = { path = "../soryn-core" }
+soryn-egress = { path = "../soryn-egress" }
 soryn-ipc = { path = "../soryn-ipc" }
 pollster = { workspace = true }
 serde_json.workspace = true

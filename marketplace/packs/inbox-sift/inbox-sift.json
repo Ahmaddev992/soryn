@@ -1,0 +1,10 @@
+{
+  "format_version": 1,
+  "name": "inbox-sift",
+  "trigger": {
+    "type": "file-event",
+    "path": "~/Downloads",
+    "events": ["created"]
+  },
+  "capabilities": ["ai"]
+}

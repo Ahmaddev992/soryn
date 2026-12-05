@@ -5,13 +5,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::Value;
+use tokio::sync::mpsc;
 use tokio::sync::RwLock;
 use tracing::instrument;
 
-use crate::capability::{CapabilityMetadata, RegisteredCapability};
+use crate::capability::{CapabilityMetadata, HandlerFuture, RegisteredCapability};
 use crate::entitlement::Entitlements;
 use crate::permission::{PermissionStore, Principal, Scope};
 use crate::policy::EnforcedPolicy;
+use crate::streaming::{CapabilityStream, STREAM_CHANNEL_CAPACITY};
 use crate::{CoreError, CoreResult};
 
 /// Registry of what SORYN can do: core built-ins now, native kernels and
@@ -30,6 +32,15 @@ pub struct CapabilityRegistry {
     /// and tier would both allow the call. Swapped as a whole (policy
     /// evaluation happens once at assembly), never mutated in place.
     policy: Arc<std::sync::RwLock<Option<EnforcedPolicy>>>,
+    /// The user's own capability policy (0.4 D6.2), authored in the
+    /// settings surface and enforced after the admin policy at the
+    /// shared gate. Swapped as a whole (a settings edit rebuilds it),
+    /// never mutated in place.
+    user_policy: Arc<std::sync::RwLock<Option<crate::capability_policy::UserPolicy>>>,
+    /// Session-scoped `ask` approvals (0.4 D6.2): capability names the
+    /// user approved through the approval bridge this session. Never
+    /// persisted — the persisted choice is an explicit policy edit.
+    ask_grants: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
 }
 
 impl CapabilityRegistry {
@@ -88,21 +99,56 @@ impl CapabilityRegistry {
         self.policy.read().expect("policy mutex poisoned").clone()
     }
 
-    /// Invoke a capability on behalf of a principal: the admin policy's
-    /// deny rules first (D8.2 — machine-level authority, checked even
-    /// when scopes and tier would allow), then the permission check,
-    /// typed `PermissionDenied` when a required scope is missing, typed
-    /// `TierDenied` when the install's entitlement does not satisfy the
-    /// capability's tier requirement, handler failure as typed
-    /// `CapabilityFailed` — a capability's error message never becomes
-    /// an untyped crash.
-    #[instrument(name = "registry.invoke", skip(self, input))]
-    pub async fn invoke(
+    /// The user-policy handle (0.4 D6.2), for assembly and the settings
+    /// bridge to install the authored policy into. Read side is
+    /// `current_user_policy`.
+    pub fn user_policy(
+        &self,
+    ) -> Arc<std::sync::RwLock<Option<crate::capability_policy::UserPolicy>>> {
+        Arc::clone(&self.user_policy)
+    }
+
+    /// The user's policy as of this call — `None` is the zero-policy
+    /// state, where every capability is governed by the admin policy,
+    /// scopes, and tier exactly as before 0.4.
+    pub fn current_user_policy(&self) -> Option<crate::capability_policy::UserPolicy> {
+        self.user_policy
+            .read()
+            .expect("user policy mutex poisoned")
+            .clone()
+    }
+
+    /// Approve an `ask` policy for `capability` for this session —
+    /// the approval bridge's action after the user accepts the prompt.
+    /// Session-scoped by design: a restart re-asks, and the persisted
+    /// choice is an explicit policy edit (set the capability to
+    /// `allow`), not a remembered grant.
+    pub fn approve_capability_ask(&self, capability: &str) {
+        self.ask_grants
+            .write()
+            .expect("ask grants mutex poisoned")
+            .insert(capability.to_string());
+    }
+
+    /// Whether `capability`'s ask effect was approved this session.
+    pub fn ask_approved(&self, capability: &str) -> bool {
+        self.ask_grants
+            .read()
+            .expect("ask grants mutex poisoned")
+            .contains(capability)
+    }
+
+    /// The shared gate sequence (0.4 D1.3): the admin policy's deny
+    /// rules first (D8.2 — machine-level authority, checked even when
+    /// scopes and tier would allow), then the first missing scope, then
+    /// tier. Both invocation transports — one-shot [`invoke`](Self::invoke)
+    /// and [`invoke_streaming`](Self::invoke_streaming) — call exactly
+    /// this, so a gate change cannot land on one path and miss the other.
+    async fn authorized(
         &self,
         name: &str,
         principal: &Principal,
-        input: Value,
-    ) -> CoreResult<Value> {
+    ) -> CoreResult<RegisteredCapability> {
         let (capability, missing, tier_unmet) = {
             let capabilities = self.capabilities.read().await;
             let capability =
@@ -142,6 +188,32 @@ impl CapabilityRegistry {
             }
         }
 
+        // The user's own capability policy second (0.4 D6.2): the
+        // effect the user authored in the settings surface, enforced on
+        // every invocation path (palette, chat, plan execution, the
+        // automation bridge) because every one of them drives this
+        // gate. Deny refuses typed; ask refuses until the session
+        // approval lands; allow falls through to the ordinary gates.
+        if let Some(user_policy) = self.current_user_policy() {
+            if let Some(entry) = user_policy.decides(name) {
+                match entry.effect {
+                    crate::capability_policy::PolicyEffect::Deny => {
+                        return Err(CoreError::CapabilityPolicyDenied {
+                            capability: name.to_string(),
+                            pattern: entry.capability.clone(),
+                        });
+                    }
+                    crate::capability_policy::PolicyEffect::Ask if !self.ask_approved(name) => {
+                        return Err(CoreError::CapabilityPolicyAsk {
+                            capability: name.to_string(),
+                        });
+                    }
+                    crate::capability_policy::PolicyEffect::Ask
+                    | crate::capability_policy::PolicyEffect::Allow => {}
+                }
+            }
+        }
+
         if let Some(scope) = missing {
             return Err(CoreError::PermissionDenied {
                 capability: name.to_string(),
@@ -157,6 +229,24 @@ impl CapabilityRegistry {
             });
         }
 
+        Ok(capability)
+    }
+
+    /// Invoke a capability on behalf of a principal: policy, scope, and
+    /// tier gates in the shared [`authorized`](Self::authorized) order,
+    /// typed `PermissionDenied` when a required scope is missing, typed
+    /// `TierDenied` when the install's entitlement does not satisfy the
+    /// capability's tier requirement, handler failure as typed
+    /// `CapabilityFailed` — a capability's error message never becomes
+    /// an untyped crash.
+    #[instrument(name = "registry.invoke", skip(self, input))]
+    pub async fn invoke(
+        &self,
+        name: &str,
+        principal: &Principal,
+        input: Value,
+    ) -> CoreResult<Value> {
+        let capability = self.authorized(name, principal).await?;
         capability
             .invoke(input)
             .await
@@ -164,6 +254,37 @@ impl CapabilityRegistry {
                 capability: name.to_string(),
                 message,
             })
+    }
+
+    /// Invoke a capability as a stream (0.4 D1.3): the same
+    /// [`authorized`](Self::authorized) gates — a denial is a typed
+    /// `CoreError` returned before any stream exists — then a bounded,
+    /// backpressure-aware [`CapabilityStream`] the caller polls.
+    /// Capabilities built with a streaming handler emit chunks as they
+    /// produce; every other capability runs its one-shot handler and
+    /// the stream carries its result as a single final chunk. No
+    /// runtime is required: the caller's polling drives the producer,
+    /// and dropping the stream cancels it (the producer future frees
+    /// its resources at that drop).
+    #[instrument(name = "registry.invoke_streaming", skip(self, input))]
+    pub async fn invoke_streaming(
+        &self,
+        name: &str,
+        principal: &Principal,
+        input: Value,
+    ) -> CoreResult<CapabilityStream> {
+        let capability = self.authorized(name, principal).await?;
+        let (sender, receiver) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let producer: HandlerFuture = match capability.stream_handler() {
+            Some(stream) => stream(input, sender.clone()),
+            None => {
+                // Compat path: the one-shot handler's future is the
+                // producer; the shared state machine wraps its result
+                // as the single terminal event.
+                Box::pin(async move { capability.invoke(input).await })
+            }
+        };
+        Ok(CapabilityStream::new(producer, sender, receiver))
     }
 }
 
@@ -193,6 +314,19 @@ pub fn install_entitlements(registry: &CapabilityRegistry, entitlements: Entitle
 pub fn install_policy(registry: &CapabilityRegistry, policy: Option<EnforcedPolicy>) {
     let handle = registry.policy();
     *handle.write().expect("policy mutex poisoned") = policy;
+}
+
+/// Install the user's capability policy (0.4 D6.2) on the registry.
+/// Shell assembly builds it from the settings store's authored entries
+/// once at boot; the settings bridge re-installs after every policy
+/// edit, so a save and the gate agree without a restart. The default
+/// registry carries no user policy — the zero-policy state.
+pub fn install_user_policy(
+    registry: &CapabilityRegistry,
+    policy: Option<crate::capability_policy::UserPolicy>,
+) {
+    let handle = registry.user_policy();
+    *handle.write().expect("user policy mutex poisoned") = policy;
 }
 
 #[cfg(test)]
@@ -618,5 +752,174 @@ mod tests {
             .invoke("test.echo", &user, json!(null))
             .await
             .unwrap();
+    }
+
+    // --- User capability policy (0.4 D6.2) ---
+
+    fn user_policy(
+        capability: &str,
+        effect: crate::capability_policy::PolicyEffect,
+    ) -> crate::capability_policy::UserPolicy {
+        crate::capability_policy::UserPolicy::new(vec![
+            crate::capability_policy::CapabilityPolicyEntry {
+                capability: capability.to_string(),
+                effect,
+            },
+        ])
+    }
+
+    /// The user's deny effect blocks the invocation at the shared gate —
+    /// through `invoke` (palette, plan execution, the automation bridge)
+    /// and `invoke_streaming` (chat) alike — ahead of the scope check,
+    /// with the handler never running.
+    #[tokio::test]
+    async fn user_policy_deny_blocks_both_invocation_transports() {
+        let ran = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&ran);
+        let registry = CapabilityRegistry::new();
+        let metadata = CapabilityMetadata::new("test.echo", "0.1.0", "Echo")
+            .requiring(Scope::new("test.echo"));
+        registry
+            .register(RegisteredCapability::new(metadata, move |input: Value| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(json!({ "echoed": input })) }
+            }))
+            .await
+            .unwrap();
+        let user = Principal::new("user");
+        grant_scope(&registry, user.clone(), Scope::new("test.echo"));
+        install_user_policy(
+            &registry,
+            Some(user_policy(
+                "test.echo",
+                crate::capability_policy::PolicyEffect::Deny,
+            )),
+        );
+
+        let err = registry
+            .invoke("test.echo", &user, json!(null))
+            .await
+            .unwrap_err();
+        match err {
+            CoreError::CapabilityPolicyDenied {
+                capability,
+                pattern,
+            } => {
+                assert_eq!(capability, "test.echo");
+                assert_eq!(pattern, "test.echo");
+            }
+            other => panic!("expected CapabilityPolicyDenied, got {other:?}"),
+        }
+        // The streaming transport runs the same gate: the denial is a
+        // typed error before any stream exists.
+        assert!(matches!(
+            registry
+                .invoke_streaming("test.echo", &user, json!(null))
+                .await
+                .unwrap_err(),
+            CoreError::CapabilityPolicyDenied { .. }
+        ));
+        assert_eq!(
+            ran.load(Ordering::SeqCst),
+            0,
+            "handler must not run on a policy denial"
+        );
+    }
+
+    /// An ask effect refuses with the typed ask error until the session
+    /// approval lands; the approval is session state, and an explicit
+    /// policy removal restores the ungated behavior.
+    #[tokio::test]
+    async fn user_policy_ask_gates_until_session_approval() {
+        let registry = CapabilityRegistry::new();
+        registry.register(echo_capability()).await.unwrap();
+        let user = Principal::new("user");
+        grant_scope(&registry, user.clone(), Scope::new("test.echo"));
+        install_user_policy(
+            &registry,
+            Some(user_policy(
+                "test.echo",
+                crate::capability_policy::PolicyEffect::Ask,
+            )),
+        );
+
+        // Ask: refused typed, handler never ran.
+        assert!(matches!(
+            registry
+                .invoke("test.echo", &user, json!(null))
+                .await
+                .unwrap_err(),
+            CoreError::CapabilityPolicyAsk { .. }
+        ));
+        // Approval: the same invocation passes.
+        registry.approve_capability_ask("test.echo");
+        assert!(registry.ask_approved("test.echo"));
+        registry
+            .invoke("test.echo", &user, json!(null))
+            .await
+            .unwrap();
+        // Policy removed (the editor's deletion): the ungated behavior
+        // returns without a restart.
+        install_user_policy(&registry, None);
+        registry
+            .invoke("test.echo", &user, json!(null))
+            .await
+            .unwrap();
+    }
+
+    /// The admin policy still speaks first: where both layers deny, the
+    /// typed admin denial wins — the two layers compose in authority
+    /// order, they do not merge.
+    #[tokio::test]
+    async fn admin_policy_denial_wins_over_the_user_policy() {
+        let registry = CapabilityRegistry::new();
+        registry.register(echo_capability()).await.unwrap();
+        let user = Principal::new("user");
+        grant_scope(&registry, user.clone(), Scope::new("test.echo"));
+        install_policy(&registry, Some(deny_all("test.echo")));
+        install_user_policy(
+            &registry,
+            Some(user_policy(
+                "test.echo",
+                crate::capability_policy::PolicyEffect::Allow,
+            )),
+        );
+
+        let err = registry
+            .invoke("test.echo", &user, json!(null))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::PolicyDenied { .. }),
+            "the admin layer decides when it denies, got {err:?}"
+        );
+    }
+
+    /// An unlisted capability is untouched: allow and a glob that misses
+    /// leave the ordinary gates in charge, exactly as before 0.4.
+    #[tokio::test]
+    async fn user_policy_leaves_unlisted_capabilities_untouched() {
+        let registry = CapabilityRegistry::new();
+        registry.register(echo_capability()).await.unwrap();
+        let user = Principal::new("user");
+        grant_scope(&registry, user.clone(), Scope::new("test.echo"));
+        install_user_policy(
+            &registry,
+            Some(user_policy(
+                "fs.*",
+                crate::capability_policy::PolicyEffect::Deny,
+            )),
+        );
+
+        registry
+            .invoke("test.echo", &user, json!(null))
+            .await
+            .unwrap();
+        // Missing scope still denies typed — allow is not a grant.
+        let err = registry
+            .invoke("test.echo", &Principal::new("stranger"), json!(null))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::PermissionDenied { .. }));
     }
 }

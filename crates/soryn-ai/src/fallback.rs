@@ -20,7 +20,7 @@
 
 use std::sync::Mutex;
 
-use crate::backend::{BackendStatus, ChatBackend, ChatDelta};
+use crate::backend::{BackendStatus, ChatBackend, ChatDelta, StopFlag};
 use crate::{AiError, AiResult};
 
 /// One chain entry: the backend plus whether it has ever served.
@@ -99,12 +99,17 @@ impl ChatBackend for FallbackChat {
         }
     }
 
-    fn generate(&self, prompt: &str, on_delta: &mut dyn FnMut(ChatDelta)) -> AiResult<String> {
+    fn generate(
+        &self,
+        prompt: &str,
+        stop: &StopFlag,
+        on_delta: &mut dyn FnMut(ChatDelta),
+    ) -> AiResult<String> {
         let mut guard = self.lock();
         let mut failures: Vec<String> = Vec::new();
         for index in 0..guard.len() {
             let was_warmed = guard[index].warmed;
-            let outcome = guard[index].backend.generate(prompt, on_delta);
+            let outcome = guard[index].backend.generate(prompt, stop, on_delta);
             match outcome {
                 Ok(text) => {
                     guard[index].warmed = true;
@@ -133,6 +138,7 @@ impl ChatBackend for FallbackChat {
 mod tests {
     use super::*;
     use crate::backend::BackendInfo;
+    use crate::backend::StopFlag;
 
     /// A scripted backend: serves `succeed_after` generations, then
     /// fails with `failure` (BackendUnavailable vs Inference).
@@ -176,7 +182,12 @@ mod tests {
         fn status(&self) -> BackendStatus {
             self.status.clone()
         }
-        fn generate(&self, _prompt: &str, on_delta: &mut dyn FnMut(ChatDelta)) -> AiResult<String> {
+        fn generate(
+            &self,
+            _prompt: &str,
+            _stop: &StopFlag,
+            on_delta: &mut dyn FnMut(ChatDelta),
+        ) -> AiResult<String> {
             let mut calls = self.calls.lock().expect("calls mutex");
             let call = *calls;
             *calls += 1;
@@ -205,7 +216,9 @@ mod tests {
             Box::new(ScriptedBackend::ready("cpu")),
         ]);
         assert_eq!(chain.status(), BackendStatus::Ready);
-        let text = chain.generate("hi", &mut no_deltas()).expect("serves");
+        let text = chain
+            .generate("hi", &StopFlag::default(), &mut no_deltas())
+            .expect("serves");
         assert_eq!(text, "cpu");
         assert_eq!(chain.status(), BackendStatus::Ready);
     }
@@ -221,7 +234,9 @@ mod tests {
             Box::new(ScriptedBackend::ready("cpu")),
         ]);
 
-        let first = chain.generate("hi", &mut no_deltas()).expect("first turn");
+        let first = chain
+            .generate("hi", &StopFlag::default(), &mut no_deltas())
+            .expect("first turn");
         assert_eq!(first, "gpu");
 
         // "Kill" the GPU provider: it now fails every call.
@@ -234,7 +249,7 @@ mod tests {
         }
 
         let second = chain
-            .generate("hi again", &mut no_deltas())
+            .generate("hi again", &StopFlag::default(), &mut no_deltas())
             .expect("chain survives the kill");
         assert_eq!(second, "cpu");
         // A healthy remaining leg keeps the chain Ready — the documented
@@ -253,7 +268,7 @@ mod tests {
         }
         assert!(matches!(chain.status(), BackendStatus::Degraded(_)));
         let err = chain
-            .generate("hi again", &mut no_deltas())
+            .generate("hi again", &StopFlag::default(), &mut no_deltas())
             .expect_err("no leg can serve");
         assert!(matches!(err, AiError::BackendUnavailable(_)));
     }
@@ -271,7 +286,7 @@ mod tests {
             )),
         ]);
         let err = chain
-            .generate("hi", &mut no_deltas())
+            .generate("hi", &StopFlag::default(), &mut no_deltas())
             .expect_err("nothing can serve");
         match err {
             AiError::BackendUnavailable(reason) => {
@@ -287,6 +302,8 @@ mod tests {
     fn empty_chain_is_typed_unavailable() {
         let chain = FallbackChat::new(vec![]);
         assert!(chain.status().is_unavailable());
-        assert!(chain.generate("hi", &mut no_deltas()).is_err());
+        assert!(chain
+            .generate("hi", &StopFlag::default(), &mut no_deltas())
+            .is_err());
     }
 }

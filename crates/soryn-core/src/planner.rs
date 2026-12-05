@@ -1,5 +1,6 @@
-//! Planning: the LLM-agnostic planner contract and the deterministic
-//! fallback that ships in stage 0 until the local chat model takes over.
+//! Planning: the LLM-agnostic planner contract, catalog validation, and
+//! the deterministic fallback that the local-LLM planner (soryn-ai, D1.1)
+//! degrades to on model failure.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,11 +47,106 @@ pub struct Plan {
     pub steps: Vec<PlanStep>,
 }
 
-/// The planning contract. Implementations: the deterministic fallback now,
-/// the local LLM planner once stage 0's model choice is measured.
+/// The planning contract. Implementations: the deterministic fallback
+/// and the local-LLM planner (soryn-ai, `chat` feature), which composes
+/// multi-step plans and degrades to the fallback on model failure.
 pub trait Planner: Send + Sync {
     /// Turn an intent plus the capability catalog into an executable plan.
     fn plan(&self, intent: &Intent, catalog: &[CapabilityMetadata]) -> CoreResult<Plan>;
+}
+
+/// Validate a plan against the capability catalog: every step must name
+/// a registered capability. D1.1's contract — the executor would fail
+/// the run at invoke time otherwise; validation surfaces the same truth
+/// before any capability runs, with a typed error naming the step.
+///
+/// Pure, shared by the fallback and the LLM planner: neither may emit a
+/// plan the catalog cannot resolve.
+pub fn validate_plan(plan: &Plan, catalog: &[CapabilityMetadata]) -> CoreResult<()> {
+    for (index, step) in plan.steps.iter().enumerate() {
+        let capability = catalog
+            .iter()
+            .find(|c| c.name == step.capability)
+            .ok_or_else(|| {
+                CoreError::InvalidPlan(format!(
+                    "plan step {index} names unregistered capability `{}`",
+                    step.capability
+                ))
+            })?;
+        validate_step_input(
+            index,
+            &step.capability,
+            &step.input,
+            &capability.input_schema,
+        )?;
+    }
+    Ok(())
+}
+
+/// Check one planned step's input against its capability's declared
+/// input schema (D4.5). Pure, and deliberately shallow: the check walks
+/// the schema's `properties` — every listed key with a truthy "required"
+/// marker must be present and type-compatible in the step input. Unknown
+/// properties pass (handlers own their full validation, per capability);
+/// a schemaless card (no properties) never constrains its input —
+/// validation is permissive about inputs it has no contract for. Any
+/// violation is a typed `InvalidPlan` naming the step and the parameter.
+fn validate_step_input(
+    index: usize,
+    capability: &str,
+    input: &Value,
+    schema: &Value,
+) -> CoreResult<()> {
+    let Some(properties) = schema.get("properties").and_then(|p| p.as_object()) else {
+        return Ok(()); // No declared contract — nothing to enforce.
+    };
+    let input = input.as_object();
+    for (name, spec) in properties {
+        let required = spec
+            .get("required")
+            .and_then(|r| r.as_bool())
+            .unwrap_or(false);
+        let Some(value) = input.as_ref().and_then(|map| map.get(name)) else {
+            if required {
+                return Err(CoreError::InvalidPlan(format!(
+                    "plan step {index} ({capability}) is missing required parameter `{name}`"
+                )));
+            }
+            continue; // Optional parameter, absent: fine.
+        };
+        // A present value must at least be type-compatible (a JSON string
+        // for a "string" parameter, …) when the schema names a type.
+        if let Some(expected) = spec.get("type").and_then(|t| t.as_str()) {
+            let compatible = match expected {
+                "string" => value.is_string(),
+                "number" => value.is_number(),
+                "boolean" => value.is_boolean(),
+                "array" => value.is_array(),
+                "object" => value.is_object(),
+                "null" => value.is_null(),
+                _ => true, // Unknown type marker: not ours to enforce.
+            };
+            if !compatible {
+                return Err(CoreError::InvalidPlan(format!(
+                    "plan step {index} ({capability}) passes parameter `{name}` as {} where the schema requires {expected}",
+                    json_type_name(value)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The JSON type name of a value, for typed plan-validation messages.
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
 }
 
 /// Stage-0 planner: deterministic keyword match. An intent that names a
@@ -128,6 +224,171 @@ mod tests {
         assert_eq!(
             FallbackPlanner.plan(&intent, &[card("scan")]).unwrap_err(),
             CoreError::UnknownIntent
+        );
+    }
+
+    #[test]
+    fn validation_accepts_a_registered_plan() {
+        let plan = FallbackPlanner
+            .plan(&Intent::new("run scan"), &[card("scan")])
+            .unwrap();
+        assert!(validate_plan(&plan, &[card("scan")]).is_ok());
+    }
+
+    #[test]
+    fn validation_rejects_an_unregistered_capability_by_step_index() {
+        let plan = Plan {
+            steps: vec![
+                PlanStep {
+                    capability: "scan".to_owned(),
+                    input: Value::Null,
+                },
+                PlanStep {
+                    capability: "ghost.capability".to_owned(),
+                    input: Value::Null,
+                },
+            ],
+        };
+        let err = validate_plan(&plan, &[card("scan")]).unwrap_err();
+        match err {
+            CoreError::InvalidPlan(message) => {
+                assert!(message.contains("step 1"), "{message}");
+                assert!(message.contains("ghost.capability"), "{message}");
+            }
+            other => panic!("expected InvalidPlan, got {other:?}"),
+        }
+    }
+
+    // ---- D4.5: schema-aware step validation ----
+
+    /// A card with a typed parameter contract: image bytes as a number
+    /// array (required), question as a string (optional) — the `vision.ask`
+    /// shape.
+    fn schema_card(name: &str) -> CapabilityMetadata {
+        CapabilityMetadata::new(name, "0.1.0", "schema-carrying test card")
+            .requiring(Scope::new("test"))
+            .with_input_schema(serde_json::json!({
+                "properties": {
+                    "image": {"type": "array", "required": true},
+                    "question": {"type": "string", "required": false}
+                }
+            }))
+    }
+
+    #[test]
+    fn schema_validation_accepts_a_step_meeting_the_contract() {
+        let plan = Plan {
+            steps: vec![PlanStep {
+                capability: "vision.ask".to_owned(),
+                input: serde_json::json!({"image": [137, 80], "question": "what is the total?"}),
+            }],
+        };
+        assert!(validate_plan(&plan, &[schema_card("vision.ask")]).is_ok());
+    }
+
+    #[test]
+    fn schema_validation_rejects_a_missing_required_parameter() {
+        let plan = Plan {
+            steps: vec![PlanStep {
+                capability: "vision.ask".to_owned(),
+                input: serde_json::json!({"question": "what is the total?"}),
+            }],
+        };
+        let err = validate_plan(&plan, &[schema_card("vision.ask")]).unwrap_err();
+        match err {
+            CoreError::InvalidPlan(message) => {
+                assert!(message.contains("step 0"), "{message}");
+                assert!(message.contains("vision.ask"), "{message}");
+                assert!(message.contains("image"), "{message}");
+            }
+            other => panic!("expected InvalidPlan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn schema_validation_rejects_a_type_mismatched_parameter() {
+        let plan = Plan {
+            steps: vec![PlanStep {
+                capability: "vision.ask".to_owned(),
+                input: serde_json::json!({"image": "not-an-array", "question": "what?"}),
+            }],
+        };
+        let err = validate_plan(&plan, &[schema_card("vision.ask")]).unwrap_err();
+        match err {
+            CoreError::InvalidPlan(message) => {
+                assert!(message.contains("image"), "{message}");
+                assert!(message.contains("array"), "{message}");
+            }
+            other => panic!("expected InvalidPlan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn schema_validation_is_permissive_without_a_schema() {
+        // A schemaless card (input_schema left Null) never constrains
+        // its input — the pre-D4.5 behavior is preserved.
+        let plan = Plan {
+            steps: vec![PlanStep {
+                capability: "scan".to_owned(),
+                input: serde_json::json!({"anything": [1, 2, 3]}),
+            }],
+        };
+        assert!(validate_plan(&plan, &[card("scan")]).is_ok());
+    }
+
+    #[test]
+    fn schema_validation_allows_absent_optional_parameters() {
+        // `question` omitted: optional in the fixture schema, so the
+        // required `image` alone passes.
+        let plan = Plan {
+            steps: vec![PlanStep {
+                capability: "vision.ask".to_owned(),
+                input: serde_json::json!({"image": [137, 80]}),
+            }],
+        };
+        assert!(validate_plan(&plan, &[schema_card("vision.ask")]).is_ok());
+    }
+
+    #[test]
+    fn schema_validation_covers_multi_step_plans_per_step() {
+        // Step 0 passes; step 1 (the schema-carrying one) is the step
+        // named in the error — per-step checking, not plan-level.
+        let plan = Plan {
+            steps: vec![
+                PlanStep {
+                    capability: "scan".to_owned(),
+                    input: Value::Null,
+                },
+                PlanStep {
+                    capability: "vision.ask".to_owned(),
+                    input: serde_json::json!({"question": "missing the image"}),
+                },
+            ],
+        };
+        let catalog = &[card("scan"), schema_card("vision.ask")];
+        let err = validate_plan(&plan, catalog).unwrap_err();
+        match err {
+            CoreError::InvalidPlan(message) => assert!(message.contains("step 1"), "{message}"),
+            other => panic!("expected InvalidPlan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fallback_plan_for_a_schema_capability_is_validated_against_the_schema() {
+        // The fallback passes the intent payload through as the step
+        // input: schema-aware validation sees exactly what execution
+        // would see, so a payload missing a required parameter is a
+        // typed error at plan time.
+        let intent = Intent::new("ask vision.ask about it").with_payload(serde_json::json!({
+            "question": "what is the total?"
+        }));
+        let plan = FallbackPlanner
+            .plan(&intent, &[schema_card("vision.ask")])
+            .unwrap();
+        let err = validate_plan(&plan, &[schema_card("vision.ask")]).unwrap_err();
+        assert!(
+            matches!(err, CoreError::InvalidPlan(ref m) if m.contains("image")),
+            "{err:?}"
         );
     }
 }

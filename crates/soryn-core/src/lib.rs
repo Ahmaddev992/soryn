@@ -7,6 +7,7 @@
 //! a trace the shell can show in the plan/execute/result strip.
 
 pub mod capability;
+pub mod capability_policy;
 pub mod checkout;
 pub mod config_path;
 pub mod engine;
@@ -14,15 +15,19 @@ pub mod entitlement;
 pub mod error;
 pub mod license;
 pub mod permission;
+pub mod permission_prompts;
 pub mod planner;
 pub mod policy;
 pub mod registry;
+pub mod search_transfer;
 pub mod settings;
 pub mod settings_transfer;
+pub mod streaming;
 
 pub use capability::{
     parse_input, CapabilityMetadata, HandlerFn, HandlerFuture, RegisteredCapability,
 };
+pub use capability_policy::{CapabilityPolicyEntry, PolicyEffect, UserPolicy};
 pub use checkout::{
     import_license_bytes, open_checkout, resolve_checkout_url, tier_after_import, CheckoutError,
     CheckoutOutcome, ImportError, ImportOutcome, LicenseDestination, CHECKOUT_URL_ENV,
@@ -36,16 +41,32 @@ pub use license::{
     LicenseValidator,
 };
 pub use permission::{PendingGrant, PermissionStore, Principal, Scope};
-pub use planner::{FallbackPlanner, Intent, Plan, PlanStep, Planner};
-pub use policy::{
-    evaluate_policy_from_env, sign_policy, EnforcedPolicy, PolicyError, PolicyFile,
-    PolicyInactiveReason, PolicyPayload, PolicyRule, PolicyState, PolicyValidator,
+pub use permission_prompts::{
+    decide_permission_prompt, enforce_permission_prompt, file_permission_prompts,
+    PermissionGrantRecord, PermissionPromptDecision, PermissionPromptError, PermissionSubject,
+    PermissionSubjectKind, PERMISSION_GRANTS_CAP,
 };
-pub use registry::{grant_scope, install_entitlements, install_policy, CapabilityRegistry};
-pub use settings::{SavedSearch, Settings, SettingsStore, Tier};
+pub use planner::{validate_plan, FallbackPlanner, Intent, Plan, PlanStep, Planner};
+pub use policy::{
+    evaluate_policy_from_env, migrate_policy_payload, sign_policy, EnforcedPolicy, MigratedPolicy,
+    PolicyError, PolicyFile, PolicyInactiveReason, PolicyPayload, PolicyRule, PolicyState,
+    PolicyValidator,
+};
+pub use registry::{
+    grant_scope, install_entitlements, install_policy, install_user_policy, CapabilityRegistry,
+};
+pub use search_transfer::{
+    apply_saved_search_snippet, export_saved_search_snippet_bytes,
+    verify_saved_search_snippet_bytes, SavedSearchSnippet, SavedSearchSnippetError,
+    SAVED_SEARCH_SNIPPET_VERSION,
+};
+pub use settings::{
+    FolderStatus, IndexedFolder, SavedSearch, SearchHistoryEntry, Settings, SettingsStore, Tier,
+};
 pub use settings_transfer::{
     apply_imported_settings, export_settings_bytes, verify_settings_bytes, SettingsTransferError,
 };
+pub use streaming::{CapabilityStream, StreamEvent, StreamHandlerFn, STREAM_CHANNEL_CAPACITY};
 
 use serde::Serialize;
 

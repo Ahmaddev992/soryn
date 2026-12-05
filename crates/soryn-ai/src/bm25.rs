@@ -13,7 +13,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::hybrid::{ScoredHit, Scorer};
-use crate::AiResult;
+use crate::{AiError, AiResult};
 
 /// One scored hit with the query terms that produced it (D7.1). Same
 /// ranking and score as [`ScoredHit`] — the terms are extra surface,
@@ -30,6 +30,11 @@ pub struct ScoredMatch {
 pub const DEFAULT_K1: f64 = 1.2;
 /// Default Okapi `b` length-normalization strength.
 pub const DEFAULT_B: f64 = 0.75;
+
+/// One document's canonical index state: id, `(term, frequency)` pairs,
+/// total token length. The shape persistence writes and reloads (D2.1)
+/// — postings and total length are pure functions of it.
+type IndexEntry = (String, Vec<(String, u32)>, u32);
 
 /// A token-frequency entry for one indexed document.
 #[derive(Debug, Default, Clone)]
@@ -88,6 +93,36 @@ impl Bm25Index {
         self.docs.contains_key(doc_id)
     }
 
+    /// The Okapi parameters in force — persistence records them with
+    /// the snapshot so a rebuild never blends parameter regimes.
+    pub fn params(&self) -> (f64, f64) {
+        (self.k1, self.b)
+    }
+
+    /// Every indexed document as `(id, term frequencies, token length)` —
+    /// the canonical state `add_document` consumes. Persistence writes
+    /// this; a snapshot reload reconstructs the exact index from it
+    /// (postings and total length are derived, never stored).
+    pub fn entries(&self) -> Vec<IndexEntry> {
+        let mut entries: Vec<_> = self
+            .docs
+            .iter()
+            .map(|(doc_id, entry)| {
+                // Sorted term order keeps the snapshot byte-stable for a
+                // given logical index (golden tests and diffs).
+                let mut freqs: Vec<(String, u32)> = entry
+                    .term_freqs
+                    .iter()
+                    .map(|(term, tf)| (term.clone(), *tf))
+                    .collect();
+                freqs.sort();
+                (doc_id.clone(), freqs, entry.length)
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
     /// Add (or replace) a document. Re-adding an id replaces the old
     /// content exactly — index statistics never double-count.
     pub fn add_document(&mut self, doc_id: impl Into<String>, text: &str) {
@@ -97,6 +132,39 @@ impl Bm25Index {
         if self.docs.contains_key(&doc_id) {
             self.remove_document(&doc_id);
         }
+        self.insert_entry(doc_id, term_freqs);
+    }
+
+    /// Rebuild from canonical entries — the exact shape
+    /// [`Bm25Index::entries`] emits. This is the snapshot-restore path
+    /// (D2.1): the reconstructed index is identical to the one the
+    /// entries came from, because postings and total length are pure
+    /// functions of the entries.
+    ///
+    /// Entries failing internal consistency (length ≠ Σ term frequencies)
+    /// are rejected typed by the caller before reaching here; the
+    /// persistence layer treats a rejected snapshot as a corrupt one and
+    /// rebuilds from source paths.
+    pub fn from_entries(entries: Vec<IndexEntry>) -> AiResult<Self> {
+        let mut index = Self::new();
+        for (doc_id, freqs, length) in entries {
+            let computed: u32 = freqs.iter().map(|(_, tf)| *tf).sum();
+            if computed != length {
+                return Err(AiError::InvalidInput(format!(
+                    "index entry `{doc_id}` is inconsistent: recorded length {length} \
+                     != sum of term frequencies {computed}"
+                )));
+            }
+            let freqs = freqs.into_iter().collect::<HashMap<String, u32>>();
+            index.insert_entry(doc_id, freqs);
+        }
+        Ok(index)
+    }
+
+    /// Shared write path for `add_document` and `from_entries`: update
+    /// postings and totals from one document's term frequencies. Callers
+    /// have already removed any previous version of `doc_id`.
+    fn insert_entry(&mut self, doc_id: String, term_freqs: HashMap<String, u32>) {
         let length: u32 = term_freqs.values().sum();
         self.total_length += u64::from(length);
         for (term, tf) in &term_freqs {
@@ -126,6 +194,21 @@ impl Bm25Index {
         true
     }
 
+    /// Docs containing at least one token of `text` — the planner's
+    /// resolution for a text atom, so `NOT invoice` excludes exactly the
+    /// docs that match the term (and a text-only query's candidate set
+    /// equals the scored set). Read-only over the postings; df/idf are
+    /// untouched.
+    pub(crate) fn docs_with_any_term(&self, text: &str) -> BTreeSet<String> {
+        let mut docs = BTreeSet::new();
+        for term in term_frequencies(text).into_keys() {
+            if let Some(postings) = self.postings.get(&term) {
+                docs.extend(postings.keys().cloned());
+            }
+        }
+        docs
+    }
+
     /// Query the index, returning up to `limit` hits, best first.
     /// An empty index or a query with no indexed terms returns no hits —
     /// never an error.
@@ -144,22 +227,53 @@ impl Bm25Index {
     /// from the same accumulation loop `search` projects, so the two
     /// can never drift; a pinning test in this module asserts it.
     pub fn search_with_terms(&self, query: &str, limit: usize) -> Vec<ScoredMatch> {
+        self.search_restricted(query, limit, None).0
+    }
+
+    /// The same ranking, restricted to a candidate doc-id set (D5.1).
+    /// Docs outside `allowed` are skipped before any score accumulates;
+    /// document frequencies (and so idf) stay global, so a candidate's
+    /// score is exactly its unrestricted score. Returns the hits plus
+    /// the number of docs score was accumulated for — the planner's
+    /// structural proof that scoring tracked the candidates, not the
+    /// corpus. `None` means every doc is allowed (the plain path).
+    pub fn search_restricted(
+        &self,
+        query: &str,
+        limit: usize,
+        allowed: Option<&std::collections::BTreeSet<String>>,
+    ) -> (Vec<ScoredMatch>, usize) {
         let doc_count = self.docs.len();
         if doc_count == 0 {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let avg_len = self.total_length as f64 / doc_count as f64;
 
         let mut scores: HashMap<&str, f64> = HashMap::new();
         // Per-doc matched terms, in sorted (deterministic) order.
         let mut matched: HashMap<&str, BTreeSet<String>> = HashMap::new();
-        for term in term_frequencies(query).into_keys() {
+        // Query terms in sorted order: per-document score accumulation
+        // then happens in a fixed term order, so scores are bit-identical
+        // across processes and restarts — the D2.1 persistence golden test
+        // relies on it (HashMap iteration order would otherwise reorder
+        // the floating-point additions and wiggle low bits).
+        let mut query_terms: Vec<String> = term_frequencies(query).into_keys().collect();
+        query_terms.sort();
+        for term in query_terms {
             let Some(postings) = self.postings.get(&term) else {
                 continue;
             };
             let df = postings.len() as f64;
             let idf = (1.0 + (doc_count as f64 - df + 0.5) / (df + 0.5)).ln();
             for (doc_id, tf) in postings {
+                if let Some(allowed) = allowed {
+                    if !allowed.contains(doc_id.as_str()) {
+                        // The planner's candidate set — never scored, so
+                        // a selective predicate cannot pay full-corpus
+                        // scoring cost.
+                        continue;
+                    }
+                }
                 let length = self.docs[&**doc_id].length as f64;
                 let norm = self.k1 * (1.0 - self.b + self.b * length / avg_len);
                 let tf = *tf as f64;
@@ -168,6 +282,7 @@ impl Bm25Index {
                 matched.entry(&**doc_id).or_default().insert(term.clone());
             }
         }
+        let scored = scores.len();
 
         let mut hits: Vec<ScoredMatch> = scores
             .into_iter()
@@ -187,7 +302,7 @@ impl Bm25Index {
                 .then_with(|| a.doc_id.cmp(&b.doc_id))
         });
         hits.truncate(limit);
-        hits
+        (hits, scored)
     }
 }
 

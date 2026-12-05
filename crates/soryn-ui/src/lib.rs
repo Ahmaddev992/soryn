@@ -13,6 +13,7 @@
 //! all animation.
 
 pub mod backend;
+pub mod capture;
 pub mod headless;
 pub mod scene;
 pub mod shell;

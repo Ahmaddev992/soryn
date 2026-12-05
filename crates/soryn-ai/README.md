@@ -12,6 +12,7 @@ time, no model downloads in the default build.
 | `bm25`        | In-memory Okapi BM25 lexical index with incremental add/remove and scored queries             |
 | `embeddings`  | `VectorIndex` (cosine similarity), the deterministic stage-0 `StubEmbeddingBackend`, and the real `OnnxEmbeddingBackend` (`embeddings` feature) |
 | `backend`     | `EmbeddingBackend` / `ChatBackend` / `TranscriptionBackend` / `ImageEmbeddingBackend` / `OcrBackend` traits and the `BackendStatus` degradation contract |
+| `budget`      | `EmbeddingBudget` and the `BudgetedEmbeddingBackend` wrapper (D2.5): idle-first scheduling and a rolling-hour CPU ceiling for background embedding work |
 | `hybrid`      | `HybridSearch` fusing scorer outputs (reciprocal-rank or weighted) with per-scorer weights    |
 | `pipeline`    | Pure pre/post-processing: log-mel spectrogram + FFT, resampling, tokenizer fixtures, CLIP preprocessing, OCR CTC decode |
 | `chat`        | Candle chat generation (`chat` feature only)                                                 |

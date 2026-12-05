@@ -5,6 +5,7 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use iced::Subscription;
 use soryn_core::Principal;
 use soryn_ui::backend::core_bridge::{self, CoreBackend};
 use soryn_ui::shell::{self, ShellState};
@@ -25,7 +26,19 @@ fn main() -> ExitCode {
 }
 
 fn gui_main() -> iced::Result {
-    let search_service = Arc::new(soryn_ai::SearchService::new());
+    // D2.1: boot from the on-disk index snapshot when one exists. A
+    // corrupt or foreign-version snapshot degrades typed (logged reason,
+    // fresh index, re-index from source paths) — never a failed launch.
+    let (search_service, index_load) = soryn_ai::SearchService::open();
+    match &index_load {
+        soryn_ai::IndexLoad::Loaded(state) => {
+            tracing::info!(docs = state.index.len(), "search index restored from disk");
+        }
+        soryn_ai::IndexLoad::Rebuilt { reason, .. } => {
+            tracing::warn!(%reason, "search index rebuilt from source paths");
+        }
+        soryn_ai::IndexLoad::Absent => {}
+    }
     // Dogfood seed (off by default): `SORYN_DEMO_CORPUS=1` seeds the same
     // scripted documents the headless session uses, so the search pane
     // can be exercised in a live shell before folder indexing ships.
@@ -40,11 +53,28 @@ fn gui_main() -> iced::Result {
             "Invoice 0013 from Globex, total due 900, due April 11",
         );
     }
-    let backend = CoreBackend::new(
-        core_bridge::stage1_registry(search_service),
-        Arc::new(soryn_core::FallbackPlanner),
+    // D2.3: one assembly — the registry (with folders.manage registered
+    // against its settings store) plus that same store, so the backend's
+    // settings surface and the folder capability share one store.
+    let assembly = core_bridge::stage1_assembly(search_service);
+    let mut backend = CoreBackend::with_settings(
+        assembly.registry.clone(),
+        // D1.1: planner selection follows the assembly contract — the
+        // local-LLM planner when built and configured, the fallback
+        // otherwise (both catalog-validated). The default config path
+        // is the same read assemble_shell performs; an unparsable
+        // soryn.toml is a startup failure naming the path.
+        core_bridge::shell_planner_from_config(),
         Principal::new("soryn.shell"),
+        Arc::clone(&assembly.settings),
     );
+    // D4.1: the backend owns the SAME search instance the assembly
+    // registered `vision.ask` against — the save-exchange path needs it.
+    backend.with_search(Arc::clone(&assembly.search));
+    // D5.3: the backend owns the SAME notes store the assembly
+    // registered `notes.manage` against — the settings export carries
+    // its notes and an import restores into it.
+    backend.with_notes(Arc::clone(&assembly.notes));
     backend.grant_shell_scope();
 
     let state = ShellState::new(Arc::new(backend), Principal::new("soryn.shell"));
@@ -52,7 +82,13 @@ fn gui_main() -> iced::Result {
 
     iced::application("SORYN", shell::update, shell::view)
         .theme(|_| soryn_ui::shell::theme())
-        .subscription(|_| shell::keyboard_subscription())
+        .subscription(|_| {
+            Subscription::batch([
+                soryn_ui::shell::keyboard_subscription(),
+                // D4.1: window file drops feed the vision surface.
+                soryn_ui::shell::file_drop_subscription(),
+            ])
+        })
         .run_with(move || (state, boot))
 }
 

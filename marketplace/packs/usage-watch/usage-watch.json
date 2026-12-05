@@ -1,0 +1,9 @@
+{
+  "format_version": 1,
+  "name": "usage-watch",
+  "trigger": {
+    "type": "schedule",
+    "schedule": "0 22 * * *"
+  },
+  "capabilities": ["ai"]
+}

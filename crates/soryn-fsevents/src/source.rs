@@ -404,6 +404,7 @@ mod tests {
             path: "~/scans/invoice.pdf".into(),
             action: "modified".into(),
             timestamp_ms: 42,
+            previous_path: None,
         });
         let batch = source
             .events(EventsQuery {

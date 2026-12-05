@@ -18,16 +18,38 @@
 //! stage-2 concern (Rhai host + helper process); this crate hosts
 //! *trusted* user automations under policy enforcement.
 
+mod audit;
+mod file_event;
 mod hotreload;
+mod model;
+mod runner;
 mod runtime;
+mod schedule;
+mod scheduler;
+mod store;
 
+pub use audit::{AuditLog, AuditRecord, AuditTrail, MemoryAuditTrail, TeeAuditTrail};
+pub use file_event::{action_to_event_kind, route, EventSkip, WatchEvent};
 pub use hotreload::{
     checksums_for_dir, read_script_source, reload_plan, script_checksum, sync_scripts_dir,
     ReloadAction, ScriptChecksum, ScriptChecksums, SyncError,
 };
+pub use model::{
+    validate_manifest, Automation, AutomationManifest, FileEventKind, LoadError, Trigger,
+    TriggerEvent, MANIFEST_FORMAT_VERSION,
+};
+pub use runner::{run, RunOutcome, RunStatus, TriggerMismatch};
 pub use runtime::{ScriptRuntime, TimeoutConfig};
+pub use schedule::{parse as parse_schedule, Schedule, ScheduleError};
+pub use scheduler::{
+    record_missed, Clock, FixedClock, MissedRun, ScheduleState, Scheduler, SchedulerError,
+    TickOutcome, WallClock,
+};
+pub use store::AutomationStore;
 
 use std::fmt;
+
+use serde::{Deserialize, Serialize};
 
 use serde_json::Value as Json;
 
@@ -55,6 +77,18 @@ pub enum Capability {
 }
 
 impl Capability {
+    /// Every capability, in stable display order — the editor's
+    /// permission checklist and any surface that offers the full
+    /// grant vocabulary render from this, never a hand-copied list.
+    pub const ALL: [Capability; 6] = [
+        Capability::Files,
+        Capability::Events,
+        Capability::Timers,
+        Capability::Ui,
+        Capability::Ai,
+        Capability::Scene,
+    ];
+
     /// Stable wire name, used on the Lua side as the namespace table key
     /// (`automation.files`, `automation.ai`, ...).
     pub fn as_str(&self) -> &'static str {
@@ -79,6 +113,15 @@ impl Capability {
             "scene" => Some(Capability::Scene),
             _ => None,
         }
+    }
+
+    /// The permission-prompt scope name this capability declares
+    /// (D6.3): `automation.<capability>` — the string the run gate
+    /// compares against the remembered grant record and the prompt
+    /// shows the user. `parse` does not accept it back: the manifest
+    /// speaks the bare wire names; this is the scope vocabulary.
+    pub fn scope_name(&self) -> String {
+        format!("automation.{}", self.as_str())
     }
 }
 
@@ -173,7 +216,9 @@ impl From<mlua::Error> for AutomationError {
 pub const DENIED_ERROR_TAG: &str = "automation.denied";
 
 /// One recorded capability invocation, for the plan/execute/result strip.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Serialized into automation audit records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub struct InvocationRecord {
     /// Capability namespace, e.g. `"files"`.
     pub capability: String,

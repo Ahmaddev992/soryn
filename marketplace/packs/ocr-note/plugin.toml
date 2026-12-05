@@ -1,0 +1,6 @@
+name = "ocr-note"
+version = "0.1.0"
+description = "Reads text out of an attached image with the local PaddleOCR backend, lines in reading order"
+
+[quota]
+operations = 50_000

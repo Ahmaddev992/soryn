@@ -8,11 +8,25 @@ authors.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+# D1.1: the planner's degrade path logs its reason (warn/info) — the
+# same structured-logging contract the shell and core follow.
+tracing.workspace = true
 # The real `search.query` capability registers through soryn-core's
 # registry (owning-crate registration, stage-1 spec).
 soryn-core = { path = "../soryn-core" }
 serde_json.workspace = true
 serde = { version = "1.0", features = ["derive"] }
+# D1.4: the chat capability's stream handler runs the synchronous Candle
+# loop on `spawn_blocking` and sends StreamEvents over the registry's
+# tokio mpsc channel. `rt` is the minimum spawn_blocking needs; `sync`
+# is the channel (soryn-core already carries it).
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+# D2.2: the watch→index ingest loop consumes the fs-event sources (the
+# env-selected driver/broker path, the user-mode watcher, or the
+# unavailable stub) through the same FileEventSource trait the pump
+# drives. The owning-crate direction: the index consumes events; the
+# events crate never depends back.
+soryn-fsevents = { path = "../soryn-fsevents" }
 # Model-directory config file (D5.4): `soryn.toml` `[models]` table.
 toml = "0.8"
 pollster.workspace = true
@@ -35,6 +49,8 @@ tokio.workspace = true
 # chat-kill test registers `chat.respond` and invokes it).
 soryn-core = { path = "../soryn-core" }
 serde_json.workspace = true
+# D2.2 tests: tempdir watched folders and snapshot data directories.
+tempfile = "3"
 
 # Heavy local-inference runtimes are feature-gated: the default build has
 # no native runtimes and no model downloads, keeping CI offline-safe.
@@ -49,6 +65,10 @@ embeddings = ["dep:ort", "dep:tokenizers"]
 download = ["dep:reqwest"]
 # Candle chat generation (candle-core + candle-transformers)
 chat = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
+# Local-LLM planner (D1.1): the planner reuses the chat backend's Candle
+# stack, so the feature implies `chat`. CI's planner test job enables
+# this flag; the shell build gets the planner with `chat` for free.
+planner = ["chat"]
 # GPU passthrough for chat: builds Candle's CUDA backend (requires the
 # CUDA toolchain at build time; the device fallback chain then serves
 # chat from GPU and degrades to CPU without one).
@@ -76,6 +96,19 @@ name = "chat_tokens"
 harness = false
 required-features = ["chat"]
 
+# D7.3: the index hot-path bench runs in the default build (the
+# deterministic stub needs no features).
+[[bench]]
+name = "index_hot_paths"
+harness = false
+
+# D7.3: planner latency. The fallback + validate legs run in the
+# default build; the Candle llm leg is cfg-gated on `planner` inside
+# the file, so no required-features is needed.
+[[bench]]
+name = "planner_latency"
+harness = false
+
 [dependencies.ort]
 # Exactly rc.10: the rc series breaks between releases and rc.15 requires
 # a newer rustc than the workspace pin (1.90.0).
@@ -91,7 +124,10 @@ features = ["std", "load-dynamic"]
 version = "0.5"
 optional = true
 default-features = false
-features = ["wav", "mp3"]
+# `wav`/`mp3` are the container formats; `pcm` is the codec that
+# decodes a WAV's PCM payload (D4.3) — without it the format probes
+# fine and the codec lookup fails.
+features = ["wav", "mp3", "pcm"]
 
 [dependencies.rubato]
 version = "0.16"

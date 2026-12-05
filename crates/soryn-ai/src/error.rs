@@ -25,6 +25,13 @@ pub enum AiError {
     #[error("inference failed: {0}")]
     Inference(String),
 
+    /// Background embedding work was paused by the D2.5 budget scheduler
+    /// (foreground load active, or the hourly CPU budget spent). A
+    /// deferral is a pause, not a failure: nothing was lost, the caller
+    /// retries when the reason clears.
+    #[error("embedding deferred: {0}")]
+    EmbeddingDeferred(String),
+
     /// A downloaded model file's SHA-256 did not match the manifest. The
     /// install is refused — a corrupted model never presents as installed.
     #[error("checksum mismatch for {name}: expected {expected}, got {actual}")]
@@ -37,6 +44,12 @@ pub enum AiError {
     /// Filesystem failure during model acquisition or verification.
     #[error("io error: {0}")]
     Io(String),
+
+    /// A structured query string failed to parse (D5.1). Typed — the
+    /// shell shows the reason and the character position, never a
+    /// silent "no results" for a malformed query.
+    #[error("query syntax error at position {position}: {message}")]
+    QuerySyntax { message: String, position: usize },
 }
 
 /// Result alias used throughout the AI crate.
