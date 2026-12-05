@@ -3168,6 +3168,8 @@ mod tests {
                 soryn_ai::NoteAnchor::File {
                     path: "~/scans/invoice.pdf".into(),
                 },
+                vec![],
+                None,
                 1_700_000_000_000,
             )
             .expect("create");
@@ -3181,6 +3183,8 @@ mod tests {
                     path: "~/media/interview.wav".into(),
                     start_ms: Some(90_000),
                 },
+                vec![],
+                None,
                 1_700_000_001_000,
             )
             .expect("create other");
@@ -5201,6 +5205,8 @@ mod tests {
                 soryn_ai::NoteAnchor::File {
                     path: "~/scans/invoice-2024-002.pdf".to_string(),
                 },
+                vec![],
+                None,
                 0,
             )
             .expect("note created");
@@ -5324,6 +5330,8 @@ mod tests {
                 soryn_ai::NoteAnchor::Search {
                     query: "invoice".to_string(),
                 },
+                vec![],
+                None,
                 0,
             )
             .expect("note created");

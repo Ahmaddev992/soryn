@@ -158,6 +158,8 @@ async fn anchored_note_follows_its_file_through_the_ingest_loop() {
             soryn_ai::NoteAnchor::File {
                 path: old_path.to_string_lossy().to_string(),
             },
+            vec![],
+            None,
             1,
         )
         .expect("note create");
@@ -237,6 +239,8 @@ async fn rename_without_previous_path_does_not_move_anchors() {
             soryn_ai::NoteAnchor::File {
                 path: old_path.to_string_lossy().to_string(),
             },
+            vec![],
+            None,
             1,
         )
         .expect("note create");
