@@ -407,7 +407,6 @@ mod tests {
             vec![
                 "chat.respond",
                 soryn_ai::FOLDERS_CAPABILITY,
-                soryn_ai::NOTES_CAPABILITY,
                 soryn_fsevents::EVENTS_CAPABILITY,
                 soryn_fsevents::WATCH_START_CAPABILITY,
                 soryn_fsevents::WATCH_STOP_CAPABILITY,
@@ -418,6 +417,7 @@ mod tests {
                 soryn_native::CHUNK_HASH_CAPABILITY,
                 soryn_native::DOT_F32_CAPABILITY,
                 soryn_native::SCAN_TOKENS_CAPABILITY,
+                soryn_ai::NOTES_CAPABILITY,
                 crate::backend::scene_bridge::SCENE_PRESET_APPLY_CAPABILITY,
                 "search.query",
                 soryn_ai::TRANSCRIBE_CAPABILITY,
