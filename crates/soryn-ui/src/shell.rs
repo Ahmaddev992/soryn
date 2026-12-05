@@ -2999,6 +2999,19 @@ fn settings_section_body<'a>(
                 }
             }]
         }
+        SettingsSection::AutomationAudit => {
+            // The rows render below; the text lines carry the honest
+            // empty state. Every row's values come from the backend's
+            // read of the machine-local log — nothing invented here.
+            if snapshot.audit.is_empty() {
+                vec![
+                    "No automation runs recorded yet — runs, failures, and denials land here."
+                        .to_string(),
+                ]
+            } else {
+                Vec::new()
+            }
+        }
     };
 
     let mut body = column![].spacing(6);
@@ -3050,6 +3063,27 @@ fn settings_section_body<'a>(
                         .padding(6),
                 ]
                 .spacing(8),
+            );
+        }
+    }
+
+    // D3.5: the AutomationAudit section's rows — one per recorded run,
+    // oldest first, each naming the automation, trigger, status,
+    // invoked capabilities, and duration. Rendered from the snapshot;
+    // the section is read-only (the trail is the record, not a queue).
+    if section == SettingsSection::AutomationAudit {
+        for run in &snapshot.audit {
+            let mut line = format!(
+                "{} · {} · {} · {} ms",
+                run.automation, run.trigger, run.status, run.duration_ms
+            );
+            for step in &run.steps {
+                line.push_str(&format!("\n    {step}"));
+            }
+            body = body.push(
+                text(line)
+                    .size(13)
+                    .style(|_| text::Style { color: Some(MUTED) }),
             );
         }
     }
@@ -3121,6 +3155,10 @@ fn settings_section_body<'a>(
                     ))
                     .padding(8),
             );
+        }
+        SettingsSection::AutomationAudit => {
+            // Read-only — the trail is the record. The export action
+            // lives in Backup, where the signed file is assembled.
         }
     }
     body = body.push(actions);
@@ -3212,6 +3250,7 @@ mod tests {
                 usage_recording: false,
                 lab_endpoint_configured: false,
                 folders: Vec::new(),
+                audit: Vec::new(),
             })),
         );
         let snapshot = state.settings.snapshot().expect("snapshot loaded");
@@ -3239,6 +3278,7 @@ mod tests {
                 usage_recording: true,
                 lab_endpoint_configured: false,
                 folders: Vec::new(),
+                audit: Vec::new(),
             })),
         );
         state
@@ -3288,6 +3328,50 @@ mod tests {
             Message::SettingsSectionSelected(SettingsSection::Folders),
         );
         assert_eq!(state.settings.active_section(), SettingsSection::Folders);
+    }
+
+    /// D3.5: the audit section is reachable in the settings index, and
+    /// the snapshot's audit rows land in the view — the state dump
+    /// afterwards carries exactly the backend-read records, nothing
+    /// invented by the shell.
+    #[test]
+    fn audit_section_is_selectable_and_rows_land_with_the_snapshot() {
+        let mut state = shell();
+        step(
+            &mut state,
+            Message::SettingsDeepLink(SettingsSection::AutomationAudit),
+        );
+        assert!(state.settings.is_open());
+        assert_eq!(
+            state.settings.active_section(),
+            SettingsSection::AutomationAudit
+        );
+
+        let rows = vec![crate::view::settings::AuditRowSnapshot {
+            automation: "tidy-downloads".to_string(),
+            trigger: "file-event".to_string(),
+            status: "ok".to_string(),
+            steps: vec!["files/watch · ok".to_string()],
+            duration_ms: 12,
+            recorded_at_unix: 1_700_000_000,
+        }];
+        step(
+            &mut state,
+            Message::SettingsSnapshotLoaded(Ok(SettingsSnapshot {
+                theme: None,
+                checkout_configured: false,
+                catalog_url: None,
+                usage_recording: true,
+                lab_endpoint_configured: false,
+                folders: Vec::new(),
+                audit: rows.clone(),
+            })),
+        );
+        let snapshot = state.settings.snapshot().expect("snapshot loaded");
+        assert_eq!(
+            snapshot.audit, rows,
+            "the rendered rows are the recorded ones"
+        );
     }
 
     /// The analytics-privacy stop: pressing it flips the gate

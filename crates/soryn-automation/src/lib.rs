@@ -28,7 +28,7 @@ mod schedule;
 mod scheduler;
 mod store;
 
-pub use audit::{AuditLog, AuditRecord, AuditTrail, MemoryAuditTrail};
+pub use audit::{AuditLog, AuditRecord, AuditTrail, MemoryAuditTrail, TeeAuditTrail};
 pub use file_event::{action_to_event_kind, route, EventSkip, WatchEvent};
 pub use hotreload::{
     checksums_for_dir, read_script_source, reload_plan, script_checksum, sync_scripts_dir,
