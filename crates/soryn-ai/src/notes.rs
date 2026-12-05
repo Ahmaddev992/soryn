@@ -143,15 +143,11 @@ impl BacklinkKey {
     /// without a call-site change.
     fn anchors_of(anchor: &NoteAnchor) -> [BacklinkKey; 1] {
         match anchor {
-            NoteAnchor::File { path } => [BacklinkKey::File {
-                path: path.clone(),
-            }],
+            NoteAnchor::File { path } => [BacklinkKey::File { path: path.clone() }],
             NoteAnchor::Search { query } => [BacklinkKey::Search {
                 query: query.clone(),
             }],
-            NoteAnchor::Transcript { path, .. } => [BacklinkKey::Transcript {
-                path: path.clone(),
-            }],
+            NoteAnchor::Transcript { path, .. } => [BacklinkKey::Transcript { path: path.clone() }],
         }
     }
 }
@@ -187,11 +183,7 @@ impl NoteStore {
         index
             .ids
             .get(key)
-            .map(|ids| {
-                ids.iter()
-                    .filter_map(|id| notes.get(id).cloned())
-                    .collect()
-            })
+            .map(|ids| ids.iter().filter_map(|id| notes.get(id).cloned()).collect())
             .unwrap_or_default()
     }
 }
@@ -813,12 +805,7 @@ pub fn backlinks_for<'a>(notes: &'a [Note], key: &BacklinkKey) -> Vec<&'a Note> 
     index
         .ids
         .get(key)
-        .map(|ids| {
-            notes
-                .iter()
-                .filter(|note| ids.contains(&note.id))
-                .collect()
-        })
+        .map(|ids| notes.iter().filter(|note| ids.contains(&note.id)).collect())
         .unwrap_or_default()
 }
 
@@ -1852,9 +1839,8 @@ mod tests {
                 )
                 .expect("create");
         }
-        let ids = |notes: &[Note]| -> Vec<String> {
-            notes.iter().map(|note| note.id.clone()).collect()
-        };
+        let ids =
+            |notes: &[Note]| -> Vec<String> { notes.iter().map(|note| note.id.clone()).collect() };
         assert_eq!(
             ids(&store.backlinks_for_file("/shared/a.pdf")),
             vec!["n1".to_string(), "n2".to_string()]
@@ -1918,9 +1904,7 @@ mod tests {
             ),
             note("d", NoteAnchor::Search { query: "q".into() }),
         ];
-        let key = BacklinkKey::File {
-            path: "/f".into(),
-        };
+        let key = BacklinkKey::File { path: "/f".into() };
         let rows = backlinks_for(&notes, &key);
         assert_eq!(
             rows.iter().map(|note| note.id.as_str()).collect::<Vec<_>>(),

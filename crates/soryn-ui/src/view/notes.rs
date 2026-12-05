@@ -133,6 +133,9 @@ pub struct NotesLibrary {
     /// D1.3: repairs drained from the store's journal — newest last,
     /// shown as a banner and per-row markers until the session ends.
     repairs: Vec<AnchorRepairNotice>,
+    /// D1.4: a backlink press on a not-yet-loaded library — held
+    /// until `notes_loaded` applies it (see `request_select`).
+    select_request: Option<String>,
 }
 
 impl NotesLibrary {
@@ -149,6 +152,7 @@ impl NotesLibrary {
             search_error: None,
             selected: None,
             repairs: Vec::new(),
+            select_request: None,
         }
     }
 
@@ -161,6 +165,17 @@ impl NotesLibrary {
         self.notes = notes;
         self.loaded = true;
         self.load_error = None;
+        // D1.4: a backlink opened the library on a specific note —
+        // the request wins over keep-or-first (the note exists in
+        // the store or it could not have been a backlink). A stale
+        // request (the note vanished between fetch and load) falls
+        // through to the keep-or-first logic.
+        if let Some(requested) = self.select_request.take() {
+            if self.notes.iter().any(|note| note.id == requested) {
+                self.selected = Some(requested);
+                return;
+            }
+        }
         let keep = self
             .selected
             .as_ref()
@@ -310,6 +325,19 @@ impl NotesLibrary {
         }
     }
 
+    /// D1.4: open a backlink — the library lands on this note. When
+    /// the list is already loaded the selection applies immediately;
+    /// otherwise the request is held and applied when `notes_loaded`
+    /// arrives (the search-pane entry path, where the list may never
+    /// have loaded).
+    pub fn request_select(&mut self, id: &str) {
+        if self.is_loaded() {
+            self.select(id);
+        } else {
+            self.select_request = Some(id.to_string());
+        }
+    }
+
     /// Whether a ranked search result set is active (the list shows
     /// retrieval-ranked ids instead of the show-all order). Drives
     /// the overlay's "full-text results" hint line.
@@ -451,6 +479,39 @@ pub fn date_label(unix_ms: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// D1.4: one note anchored to a target — the backlink row's display
+/// data (press it and the library opens on that note).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BacklinkRow {
+    pub id: String,
+    pub title: String,
+}
+
+/// D1.4: the notes anchored to a target, over the loaded summaries —
+/// the target→note direction (the anchor row beside it is the
+/// note→target one). `except` drops a note from its own target's row
+/// set — the preview reads "also anchored here", never "anchored
+/// here" pointing at itself.
+pub fn backlink_rows(
+    notes: &[NoteSummary],
+    kind: NoteAnchorKind,
+    target: &str,
+    except: Option<&str>,
+) -> Vec<BacklinkRow> {
+    notes
+        .iter()
+        .filter(|note| {
+            note.anchor_kind == kind
+                && note.anchor_label == target
+                && except.is_none_or(|id| note.id != id)
+        })
+        .map(|note| BacklinkRow {
+            id: note.id.clone(),
+            title: note.title.clone(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -747,5 +808,37 @@ mod tests {
         assert_eq!(date_label(1_700_000_000_000), "2023-11-14");
         assert_eq!(date_label(1_767_139_200_000), "2025-12-31");
         assert_eq!(date_label(1_767_225_600_000), "2026-01-01");
+    }
+
+    /// D1.4: backlink_rows — same-kind, same-target matches only
+    /// (a search anchor with the same label is a different key), the
+    /// `except` note dropped from its own target's rows, order
+    /// following the input (the store's id order).
+    #[test]
+    fn backlink_rows_match_kind_and_target_and_drop_the_except_note() {
+        let mut notes = fixture();
+        // Two notes on the same file, plus same-label decoys.
+        notes[1].anchor_kind = NoteAnchorKind::File;
+        notes[1].anchor_label = notes[0].anchor_label.clone();
+        notes.push(note("n4", "Decoy search", NoteAnchorKind::Search, 4, 4));
+        notes[3].anchor_label = notes[0].anchor_label.clone();
+
+        let target = notes[0].anchor_label.clone();
+        let rows = backlink_rows(&notes, NoteAnchorKind::File, &target, None);
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["n1", "n2"],
+            "same kind, same target; the search-anchor decoy is a different key"
+        );
+
+        let except_self = backlink_rows(&notes, NoteAnchorKind::File, &target, Some("n1"));
+        assert_eq!(
+            except_self
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["n2"],
+            "the selected note never points at itself"
+        );
     }
 }

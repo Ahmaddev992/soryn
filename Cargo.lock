@@ -5735,6 +5735,7 @@ dependencies = [
  "image",
  "ort",
  "pollster",
+ "proptest",
  "reqwest",
  "rubato",
  "serde",
