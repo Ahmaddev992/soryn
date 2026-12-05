@@ -206,6 +206,19 @@ pub enum FolderStatus {
     Error,
 }
 
+impl Tier {
+    /// The indexed-folder scope size this tier grants (D6.1): Free
+    /// promises one folder; Pro is unlimited (`None`). Pure so the
+    /// folder-scope gate is table-testable per tier — the same shape
+    /// as [`crate::entitlement::Entitlements::satisfies`].
+    pub fn folder_limit(self) -> Option<usize> {
+        match self {
+            Tier::Free => Some(1),
+            Tier::Pro => None,
+        }
+    }
+}
+
 impl FolderStatus {
     /// The stable string the capability protocol and the settings UI
     /// both render (`indexed` / `indexing` / `error`).
@@ -677,11 +690,17 @@ impl Settings {
         Ok(())
     }
 
-    /// Add an indexed folder in memory; [`SettingsStore::update`]
-    /// persists it. The path is trimmed and must be non-empty; a
-    /// duplicate add is a typed error (the caller re-scans instead of
-    /// silently stacking a second record on the same path).
-    pub fn add_indexed_folder(&mut self, path: &str) -> Result<(), SettingsError> {
+    /// D6.1: the tier-gated add — enforcement reads the *entitlement*
+    /// tier (the license), never the display tier. `SORYN_TIER` is the
+    /// CI convenience for what the tier surface shows; an environment
+    /// variable that lifted a gate would be a license bypass (the
+    /// entitlement model's standing rule), so the folder-scope
+    /// capability passes the entitlements tier here explicitly.
+    pub fn add_indexed_folder_for_tier(
+        &mut self,
+        path: &str,
+        tier: Tier,
+    ) -> Result<(), SettingsError> {
         let path = path.trim();
         if path.is_empty() {
             return Err(SettingsError::InvalidFolder(
@@ -697,12 +716,28 @@ impl Settings {
                 "'{path}' is already in the indexed-folder list"
             )));
         }
+        if let Some(limit) = tier.folder_limit() {
+            if self.indexed_folders.len() >= limit {
+                return Err(SettingsError::FolderLimitReached { tier, limit });
+            }
+        }
         self.indexed_folders.push(IndexedFolder {
             path: path.to_string(),
             paused: false,
             status: FolderStatus::Indexing,
         });
         Ok(())
+    }
+
+    /// Add an indexed folder in memory, gated by this settings file's
+    /// own tier (the display tier). The folder-scope capability does
+    /// not use this path — it enforces against the entitlements tier
+    /// via [`Settings::add_indexed_folder_for_tier`] — but anything
+    /// holding only the settings model gets the limit as defense in
+    /// depth, so no add path can silently bypass the tier promise.
+    pub fn add_indexed_folder(&mut self, path: &str) -> Result<(), SettingsError> {
+        let tier = self.tier;
+        self.add_indexed_folder_for_tier(path, tier)
     }
 
     /// Remove an indexed folder by path. Returns whether a record was
@@ -990,6 +1025,13 @@ pub enum SettingsError {
     /// the list.
     #[error("invalid indexed folder: {0}")]
     InvalidFolder(String),
+    /// The tier's indexed-folder limit is full (D6.1): the Free tier
+    /// grants one folder; adding another is blocked until a folder is
+    /// removed or the tier is upgraded. Typed — never a stringly
+    /// "something went wrong" — and paired in the UI with the upgrade
+    /// affordance (the Folders section's one calm link, no nagging).
+    #[error("indexed-folder limit reached: the {tier} tier grants {limit} indexed folder(s); remove one or upgrade to add more")]
+    FolderLimitReached { tier: Tier, limit: usize },
     /// A quick-action pin was invalid: a blank capability id.
     #[error("invalid quick-action pin: {0}")]
     InvalidQuickAction(String),
@@ -1580,6 +1622,12 @@ mod tests {
         std::fs::remove_file(&path).ok();
 
         let mut settings = load_settings_file(&path).expect("absent file is defaults");
+        // CRUD is tier-independent, but the list it exercises is
+        // two-folder — above Free's D6.1 limit. Pro tier keeps this
+        // test about CRUD; the limit's own behavior is covered by
+        // `folder_limit_is_enforced_per_tier` and the pre-0.4
+        // migration test.
+        settings.set_tier(Tier::Pro);
         assert!(settings.indexed_folders().is_empty());
 
         settings
@@ -1645,6 +1693,98 @@ mod tests {
         assert!(!reloaded.remove_indexed_folder("/home/user/scans"));
         assert_eq!(reloaded.indexed_folders().len(), 1);
         std::fs::remove_file(&path).ok();
+    }
+
+    /// D6.1 AC 1 + 2, parametrized across tiers: the folder limit on
+    /// the settings model itself — the one choke point every add path
+    /// flows through. Free blocks the second add with the typed
+    /// `FolderLimitReached`; Pro has no limit; removing a folder frees
+    /// the slot (the calm path, no nagging).
+    #[test]
+    fn folder_limit_is_enforced_per_tier() {
+        // Free: one folder, then the typed block.
+        let mut free = Settings::default();
+        assert_eq!(Tier::Free.folder_limit(), Some(1));
+        free.add_indexed_folder("/home/user/scans")
+            .expect("first add is free");
+        match free.add_indexed_folder("/home/user/notes") {
+            Err(SettingsError::FolderLimitReached { tier, limit }) => {
+                assert_eq!(tier, Tier::Free);
+                assert_eq!(limit, 1);
+            }
+            other => panic!("second add must be the typed tier denial, got {other:?}"),
+        }
+        // The block must not have half-applied: one folder, still.
+        assert_eq!(free.indexed_folders().len(), 1);
+
+        // Removing the folder frees the slot — a calm recovery path,
+        // never an upsell wall.
+        free.remove_indexed_folder("/home/user/scans");
+        free.add_indexed_folder("/home/user/notes")
+            .expect("freed slot adds again");
+
+        // Pro: unlimited (`None`), exercised past the free limit.
+        let mut pro = Settings::default();
+        pro.set_tier(Tier::Pro);
+        assert_eq!(Tier::Pro.folder_limit(), None);
+        for i in 0..3 {
+            pro.add_indexed_folder(&format!("/home/user/folder-{i}"))
+                .expect("pro adds without a limit");
+        }
+        assert_eq!(pro.indexed_folders().len(), 3);
+    }
+
+    /// D6.1 AC 3, the migration rule: a pre-0.4 Free install restored
+    /// with several folders keeps working — no data loss, no lockout
+    /// (the entitlement model's standing rule) — and enforcement
+    /// applies only to new additions.
+    #[test]
+    fn pre_04_free_multi_folder_installs_keep_working() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.tier(), Tier::Free);
+        // Simulate the pre-0.4 state directly through the model the
+        // import path uses: several folders on a Free tier, as the
+        // old (limit-less) binary wrote them.
+        settings
+            .add_indexed_folder("/home/user/scans")
+            .expect("first add");
+        settings.indexed_folders.push(IndexedFolder {
+            path: "/home/user/notes".to_string(),
+            paused: false,
+            status: FolderStatus::Indexed,
+        });
+        settings.indexed_folders.push(IndexedFolder {
+            path: "/home/user/records".to_string(),
+            paused: false,
+            status: FolderStatus::Indexed,
+        });
+        assert_eq!(settings.indexed_folders().len(), 3);
+
+        // The existing folders all keep working: pause and status
+        // writes still land on every record.
+        settings
+            .set_folder_paused("/home/user/notes", true)
+            .expect("pre-0.4 folder still pauseable");
+        settings
+            .set_folder_status("/home/user/records", FolderStatus::Indexed)
+            .expect("pre-0.4 folder still status-writable");
+
+        // Enforcement applies to new additions only: the next add is
+        // the typed tier denial.
+        match settings.add_indexed_folder("/home/user/more") {
+            Err(SettingsError::FolderLimitReached { .. }) => {}
+            other => panic!("new additions are tier-gated, got {other:?}"),
+        }
+        // And the legacy folders were untouched by the denial.
+        assert_eq!(settings.indexed_folders().len(), 3);
+
+        // Upgrading the tier (D6.3's license flow) lifts the block on
+        // the same install — the existing folders stay, the add lands.
+        settings.set_tier(Tier::Pro);
+        settings
+            .add_indexed_folder("/home/user/more")
+            .expect("pro lifts the limit for the same install");
+        assert_eq!(settings.indexed_folders().len(), 4);
     }
 
     #[test]
