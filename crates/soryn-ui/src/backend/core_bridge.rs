@@ -1777,7 +1777,80 @@ fn permission_state_for(
     PermissionState::Allowed
 }
 
+/// D1.1: the store's `Note` as the display-ready summary the notes
+/// library renders — the one place soryn-ai's anchor types convert
+/// to the shell's view-model types (the view stays soryn-ai-free).
+fn note_summary(note: soryn_ai::Note) -> crate::view::notes::NoteSummary {
+    use crate::view::notes::{NoteAnchorKind, NoteSummary};
+    let (anchor_kind, anchor_label) = match &note.anchor {
+        soryn_ai::NoteAnchor::File { path } => (NoteAnchorKind::File, path.clone()),
+        soryn_ai::NoteAnchor::Search { query } => (NoteAnchorKind::Search, query.clone()),
+        soryn_ai::NoteAnchor::Transcript { path, start_ms } => (
+            NoteAnchorKind::Transcript,
+            match start_ms {
+                Some(at_ms) => format!("{path} @ {at_ms} ms"),
+                None => path.clone(),
+            },
+        ),
+    };
+    NoteSummary {
+        id: note.id,
+        title: note.title,
+        body: note.body,
+        anchor_kind,
+        anchor_label,
+        created_at_ms: note.created_at_ms,
+        updated_at_ms: note.updated_at_ms,
+    }
+}
+
 impl ShellBackend for CoreBackend {
+    /// D1.1: every stored knowledge note, display-ready, in the
+    /// store's stable order. Without the store attached the read is a
+    /// typed unavailable error — the overlay renders the degraded
+    /// state, never a silent empty library. A local read, never a
+    /// network call.
+    fn notes_list(&self) -> BackendFuture<Vec<crate::view::notes::NoteSummary>> {
+        let notes = self.notes.clone();
+        Box::pin(async move {
+            let store = notes.ok_or_else(|| BackendError::Unavailable {
+                reason: "notes store not attached to the shell backend".to_string(),
+            })?;
+            Ok(store.list().into_iter().map(note_summary).collect())
+        })
+    }
+
+    /// D1.1: the notes library's full-text search — the same
+    /// `search.query` invocation the search pane drives (same gate,
+    /// same history recording), scoped to the knowledge type: the
+    /// notes-only filter, since `note://` docs are exactly the
+    /// knowledge type and nothing else classifies as it. Hits map to
+    /// note ids in retrieval rank order; a hit outside the scheme
+    /// (none today) is skipped rather than mislabeled.
+    fn notes_search(&self, query: String) -> BackendFuture<Vec<String>> {
+        let response = self.search(SearchRequest {
+            query,
+            directory: None,
+            // The key vocabulary lives in soryn-ai's content_type
+            // (`from_key` accepts `knowledge`; `note` would also
+            // match .md/.txt files).
+            content_type: Some("knowledge".to_string()),
+            after: None,
+        });
+        Box::pin(async move {
+            let response = response.await?;
+            Ok(response
+                .hits
+                .iter()
+                .filter_map(|hit| {
+                    hit.path
+                        .strip_prefix(soryn_ai::NOTE_DOC_SCHEME)
+                        .map(str::to_string)
+                })
+                .collect())
+        })
+    }
+
     fn search(&self, request: SearchRequest) -> BackendFuture<SearchResponse> {
         let settings = Arc::clone(&self.settings);
         let invocation = self.invoke_typed(SEARCH_CAPABILITY, request.to_capability_input());
@@ -3072,6 +3145,78 @@ mod tests {
         // no stemming.
         assert_eq!(response.hits.len(), 1);
         assert_eq!(response.hits[0].path, "~/scans/invoice-2024-002.pdf");
+    }
+
+    #[test]
+    fn notes_list_serves_the_library_and_search_ranks_note_ids() {
+        let _index_dir = soryn_index_dir_guard();
+        // ONE service, the way the real assembly builds it: the
+        // notes' indexed text and the backend's notes_search share
+        // the same instance search.query reads.
+        let service = Arc::new(soryn_ai::SearchService::new());
+        let mut backend = backend_with_service(Arc::clone(&service));
+        backend.with_search(Arc::clone(&service));
+        let (store, load) =
+            soryn_ai::NoteStore::open_at(soryn_ai::SearchService::default_data_dir().as_path());
+        assert_eq!(load, soryn_ai::NotesLoad::Absent);
+        store
+            .create(
+                &service,
+                Some("n1".into()),
+                "Invoice follow-up".into(),
+                "check the total".into(),
+                soryn_ai::NoteAnchor::File {
+                    path: "~/scans/invoice.pdf".into(),
+                },
+                1_700_000_000_000,
+            )
+            .expect("create");
+        store
+            .create(
+                &service,
+                Some("n2".into()),
+                "Standup".into(),
+                "weekly notes".into(),
+                soryn_ai::NoteAnchor::Transcript {
+                    path: "~/media/interview.wav".into(),
+                    start_ms: Some(90_000),
+                },
+                1_700_000_001_000,
+            )
+            .expect("create other");
+        backend.with_notes(store);
+
+        // The list answers every note, metadata verbatim — anchor
+        // kinds and labels mapped by the backend's one conversion.
+        let summaries = pollster::block_on(backend.notes_list()).expect("notes list");
+        assert_eq!(summaries.len(), 2);
+        let n1 = summaries.iter().find(|s| s.id == "n1").expect("n1");
+        assert_eq!(n1.title, "Invoice follow-up");
+        assert_eq!(n1.anchor_kind, crate::view::notes::NoteAnchorKind::File);
+        assert_eq!(n1.anchor_label, "~/scans/invoice.pdf");
+        assert_eq!(n1.created_at_ms, 1_700_000_000_000);
+        let n2 = summaries.iter().find(|s| s.id == "n2").expect("n2");
+        assert_eq!(
+            n2.anchor_kind,
+            crate::view::notes::NoteAnchorKind::Transcript
+        );
+        assert_eq!(n2.anchor_label, "~/media/interview.wav @ 90000 ms");
+
+        // The full-text search rides the same search.query gate the
+        // pane drives, scoped to knowledge, mapped to note ids.
+        let ranked =
+            pollster::block_on(backend.notes_search("total".into())).expect("notes search");
+        assert_eq!(ranked, vec!["n1".to_string()]);
+    }
+
+    #[test]
+    fn notes_list_without_a_store_fails_typed() {
+        let backend = backend();
+        let error = pollster::block_on(backend.notes_list()).unwrap_err();
+        assert!(
+            matches!(error, BackendError::Unavailable { .. }),
+            "a missing store is a typed unavailable, got: {error}"
+        );
     }
 
     #[test]

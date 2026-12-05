@@ -925,6 +925,48 @@ mod tests {
         );
     }
 
+    /// D1.1 regression: the notes-only filter is `type:knowledge` —
+    /// a `note://` doc is exactly the knowledge type, while a .md
+    /// file is a `type:note` (document) hit and never a knowledge
+    /// hit. The two types must never blur, or the notes library's
+    /// full-text search would mix files into the note list.
+    #[test]
+    fn knowledge_scoped_full_text_search_returns_notes_not_markdown() {
+        let store = store();
+        let service = SearchService::new();
+        service.add_document("~/docs/scratch.md", "check the total due on the invoice");
+        store
+            .create(
+                &service,
+                Some("n1".into()),
+                "Invoice follow-up".into(),
+                "check the total".into(),
+                file_anchor("~/scans/invoice.pdf"),
+                1,
+            )
+            .expect("create");
+
+        let (knowledge_hits, _) = service
+            .query_structured("type:knowledge AND total", 10)
+            .expect("structured query");
+        assert_eq!(knowledge_hits.len(), 1);
+        assert_eq!(knowledge_hits[0].doc_id, "note://n1");
+
+        let (note_type_hits, _) = service
+            .query_structured("type:note AND total", 10)
+            .expect("structured query");
+        assert!(
+            note_type_hits.iter().all(|hit| hit.doc_id != "note://n1"),
+            "type:note must not catch knowledge notes; hits: {note_type_hits:?}"
+        );
+        assert!(
+            note_type_hits
+                .iter()
+                .any(|hit| hit.doc_id == "~/docs/scratch.md"),
+            "the .md file is the type:note hit; hits: {note_type_hits:?}"
+        );
+    }
+
     #[test]
     fn export_import_round_trips_notes() {
         let dir_a = tempfile::tempdir().expect("tempdir");

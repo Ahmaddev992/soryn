@@ -708,6 +708,22 @@ pub trait ShellBackend: Send + Sync {
     /// saved.
     fn automations_list(&self) -> BackendFuture<Vec<Automation>>;
 
+    /// D1.1 — the notes library's list: every stored knowledge note,
+    /// display-ready, in the store's stable order (the view-model
+    /// sorts and filters). A store that is not attached is a typed
+    /// unavailable error — the overlay renders the degraded state,
+    /// never a silent empty library. A local read, never a network
+    /// call.
+    fn notes_list(&self) -> BackendFuture<Vec<crate::view::notes::NoteSummary>>;
+
+    /// D1.1 — the notes library's full-text search: the same
+    /// `search.query` capability the search pane drives, scoped to
+    /// the knowledge type (the notes-only filter — `note://` docs are
+    /// exactly the knowledge type), with the hits mapped to note ids
+    /// in retrieval rank order. A failure is typed; the caller keeps
+    /// its previous list.
+    fn notes_search(&self, query: String) -> BackendFuture<Vec<String>>;
+
     /// D3.2 — persist an authored automation (the editor's Save). The
     /// store validates before writing; an invalid automation is
     /// rejected typed and nothing touches the disk.

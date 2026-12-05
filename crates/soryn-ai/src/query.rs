@@ -13,7 +13,7 @@
 //! atom    := '(' or_expr ')' | field_pred | phrase | term
 //!
 //! field_pred := field ':' value
-//!   type:<document|note|image|code|other>
+//!   type:<document|note|knowledge|image|code|other>
 //!   folder:<path-prefix>            (quoted values allowed: folder:"my docs")
 //!   date:(>|>=|<|<=)?YYYY-MM-DD     (bare date = that UTC day)
 //!   size:(>|>=|<|<=)?<n>[b|kb|mb|gb] (bare = bytes; kb/mb/gb are 1024-based)
@@ -842,6 +842,10 @@ mod tests {
         assert_eq!(
             parse("type:NOTE"),
             Ok(QueryNode::Field(FieldPred::Type(ContentType::Note)))
+        );
+        assert_eq!(
+            parse("type:knowledge"),
+            Ok(QueryNode::Field(FieldPred::Type(ContentType::Knowledge)))
         );
         assert_eq!(
             parse("folder:~/scans"),
