@@ -74,6 +74,10 @@ impl EventSink for BrokerEventBridge {
                 path: event.path.clone(),
                 action: proto_action_label(event.action),
                 timestamp_ms: event.timestamp_ms,
+                // The broker proto carries no old-path field — a rename
+                // arrives without its previous path (the driver-side
+                // watcher is the source that knows it).
+                previous_path: None,
             });
         }
     }
@@ -198,6 +202,8 @@ impl FileEventSource for BrokerBackedSource {
                     path: event.path.clone(),
                     action: proto_action_label(event.action),
                     timestamp_ms: event.timestamp_ms,
+                    // Same proto limitation as the live bridge above.
+                    previous_path: None,
                 })
                 .collect();
             Ok(EventBatch { events })

@@ -123,6 +123,11 @@ pub struct CoreBackend {
     /// service attach it (`with_search`); registry-only constructions
     /// (tests, tooling) run without it and the save degrades typed.
     search: Option<Arc<soryn_ai::SearchService>>,
+    /// The knowledge-notes store (D5.3), for the settings export's
+    /// notes records and the import's restoration. Optional like
+    /// `search`: without it the notes ride the export as an empty list
+    /// and an import's notes records degrade to a logged skip.
+    notes: Option<Arc<soryn_ai::NoteStore>>,
 }
 
 impl CoreBackend {
@@ -161,6 +166,10 @@ impl CoreBackend {
             // Assemblies that own the search index attach it
             // (with_search); without it the vision save degrades typed.
             search: None,
+            // Assemblies that own the notes store attach it
+            // (with_notes); without it notes export empty and imports
+            // skip the carried records (logged).
+            notes: None,
         }
     }
 
@@ -179,6 +188,15 @@ impl CoreBackend {
     /// — it goes through the registry, not this handle).
     pub fn with_search(&mut self, search: Arc<soryn_ai::SearchService>) {
         self.search = Some(search);
+    }
+
+    /// Attach the knowledge-notes store (D5.3) — the same `Arc` the
+    /// assembly registered `notes.manage` against. Called by the
+    /// composition root right after the backend's construction; without
+    /// it notes ride the signed export as an empty list and an import's
+    /// note records are skipped with a log (the settings still apply).
+    pub fn with_notes(&mut self, notes: Arc<soryn_ai::NoteStore>) {
+        self.notes = Some(notes);
     }
 
     /// The built-in scene preset names, for the shell's theme row.
@@ -623,6 +641,7 @@ impl CoreBackend {
     pub fn export_settings(&self) -> BackendFuture<Vec<u8>> {
         let settings = Arc::clone(&self.settings);
         let audit_log = self.automation_audit_log();
+        let notes = self.notes.clone();
         Box::pin(async move {
             let live = settings.get().await;
             let key =
@@ -652,11 +671,19 @@ impl CoreBackend {
                     Vec::new()
                 }
             };
+            // D5.3: the knowledge notes ride the signed export as
+            // verbatim records. A backend without an attached store
+            // (registry-only tests, tooling) exports an empty list —
+            // the settings backup never fails on the notes surface.
+            let notes_records = notes
+                .map(|store| store.export_records())
+                .unwrap_or_default();
             soryn_core::settings_transfer::export_settings_bytes(
                 &live,
                 &key,
                 crate::view::usage::now_ms(),
                 audit,
+                notes_records,
             )
             .map_err(|e| BackendError::Unavailable {
                 reason: format!("settings export failed: {e}"),
@@ -673,11 +700,15 @@ impl CoreBackend {
     pub fn import_settings(&self, bytes: Vec<u8>) -> BackendFuture<String> {
         let settings = Arc::clone(&self.settings);
         let audit_log = self.automation_audit_log();
+        let notes = self.notes.clone();
+        let search = self.search.clone();
         Box::pin(async move {
-            let (imported, audit) = soryn_core::settings_transfer::verify_settings_bytes(&bytes)
-                .map_err(|e| BackendError::CapabilityFailed {
-                    capability: "settings.import".to_string(),
-                    message: e.to_string(),
+            let (imported, audit, note_records) =
+                soryn_core::settings_transfer::verify_settings_bytes(&bytes).map_err(|e| {
+                    BackendError::CapabilityFailed {
+                        capability: "settings.import".to_string(),
+                        message: e.to_string(),
+                    }
                 })?;
             // D3.5: the carried audit trail restores the machine-local
             // log — appended, never replacing what this machine
@@ -710,15 +741,36 @@ impl CoreBackend {
                 }
             }
             let summary = settings_import_summary(&imported);
+            // D5.3: the carried notes restore through the notes store —
+            // merge semantics (a duplicate id keeps the local note),
+            // each restored note indexed into the live search service.
+            // A backend without an attached store skips them with a log;
+            // the settings still applied either way.
+            let mut notes_restored = 0usize;
+            if let Some(store) = &notes {
+                if !note_records.is_empty() {
+                    if let Some(service) = &search {
+                        notes_restored = store.import_records(service, &note_records);
+                    } else {
+                        tracing::warn!("imported note records skipped: no search service attached");
+                    }
+                }
+            } else if !note_records.is_empty() {
+                tracing::warn!("imported note records skipped: no notes store attached");
+            }
             soryn_core::settings_transfer::apply_imported_settings(&settings, imported)
                 .await
                 .map_err(|e| BackendError::Unavailable {
                     reason: format!("imported settings could not be applied: {e}"),
                 })?;
-            if restored > 0 {
-                return Ok(format!("{summary} · {restored} audit record(s) restored"));
+            match (restored, notes_restored) {
+                (0, 0) => Ok(summary),
+                (r, 0) => Ok(format!("{summary} · {r} audit record(s) restored")),
+                (0, n) => Ok(format!("{summary} · {n} note(s) restored")),
+                (r, n) => Ok(format!(
+                    "{summary} · {r} audit record(s) restored · {n} note(s) restored"
+                )),
             }
-            Ok(summary)
         })
     }
 
@@ -832,6 +884,13 @@ impl CoreBackend {
             &self.registry,
             self.principal.clone(),
             soryn_core::Scope::new(soryn_ai::TRANSCRIBE_FILE_CAPABILITY),
+        );
+        // D5.3: the knowledge-notes surface drives note CRUD through
+        // the capability (the one gate) — same grant convention.
+        soryn_core::grant_scope(
+            &self.registry,
+            self.principal.clone(),
+            soryn_core::Scope::new(soryn_ai::NOTES_CAPABILITY),
         );
     }
 
@@ -1831,6 +1890,11 @@ pub struct ShellAssembly {
     /// saved vision exchange into this same service, one instance, no
     /// drift.
     pub search: Arc<soryn_ai::SearchService>,
+    /// The knowledge-notes store (D5.3), opened beside the index in the
+    /// same data directory and registered as `notes.manage` against the
+    /// assembly's registry. The backend's export/import paths read it
+    /// through the same instance the capability drives.
+    pub notes: Arc<soryn_ai::NoteStore>,
 }
 
 /// Stage-1 registry: the owning crates' capabilities assembled for the
@@ -1927,7 +1991,22 @@ pub fn assemble_shell_with_lab(
     // the assembly hands the service to the backend too (save path).
     let vision_service = Arc::clone(&search_service);
     let assembly_search = Arc::clone(&search_service);
+    // D5.3: the notes capability and the backend's export/import paths
+    // all drive the same index instance.
+    let notes_service = Arc::clone(&search_service);
     let shell = soryn_core::Scope::new(SHELL_SCOPE);
+
+    // D5.3: the knowledge-notes store, opened beside the index in the
+    // same data directory. A corrupt notes file degrades typed (logged
+    // reason, empty store, the file left in place) — never a failed
+    // launch. Every restored note is indexed into the search service
+    // so notes are searchable from the first frame.
+    let notes_store =
+        soryn_ai::NoteStore::open_at(soryn_ai::SearchService::default_data_dir().as_path());
+    if let soryn_ai::NotesLoad::Rebuilt { reason } = &notes_store.1 {
+        tracing::warn!(%reason, "knowledge notes rebuilt — the notes file was unusable");
+    }
+    notes_store.0.index_all(&search_service);
 
     // Owning-crate registrations (stage-1 locked decision): the UI bridge
     // only assembles, it never defines another crate's capabilities.
@@ -2098,12 +2177,24 @@ pub fn assemble_shell_with_lab(
     )
     .expect("folders.manage must register");
 
+    // D5.3: the knowledge-notes capability — note CRUD, listing, and
+    // move-following through the one registry gate, its own scope like
+    // every other capability (the D1.5 lesson: never the shell scope).
+    soryn_ai::register_notes_capability(
+        &registry,
+        notes_service,
+        Arc::clone(&notes_store.0),
+        soryn_core::Scope::new(soryn_ai::NOTES_CAPABILITY),
+    )
+    .expect("notes.manage must register");
+
     ShellAssembly {
         registry,
         scene: scene_state,
         planner: shell_planner_from_dirs(&model_dirs),
         settings,
         search: assembly_search,
+        notes: notes_store.0,
     }
 }
 
@@ -3500,7 +3591,7 @@ mod tests {
 
         // The signed export carries the same trail.
         let bytes = pollster::block_on(backend.export_settings()).unwrap();
-        let (_settings, audit) =
+        let (_settings, audit, _notes) =
             soryn_core::settings_transfer::verify_settings_bytes(&bytes).unwrap();
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0]["automation"], "on-request");

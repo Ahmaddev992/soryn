@@ -36,13 +36,28 @@ pub struct PassResult {
 pub fn apply_records(watch_id: u64, records: &[RawUsnRecord], map: &mut FrnMap) -> PassResult {
     let mut result = PassResult::default();
     for record in records {
+        // The old path of a rename, captured before the FRN map is
+        // updated and carried on the emitted event.
+        let mut previous_path: Option<String> = None;
         let Some(action) = action_from_reason(record.reason) else {
             continue;
         };
         // Maintain the FRN map first: the emitted event's path comes from
         // it, and later records may resolve through this one.
         let path = match action {
-            "created" | "renamed" => map.insert(record.frn, record.parent_frn, &record.filename),
+            "created" | "renamed" => {
+                // A rename over an FRN the map already holds: the old
+                // path is about to be replaced — capture it so the event
+                // can carry it (the ingest retires the old document and
+                // follows note anchors; D5.3).
+                let previous = if action == "renamed" {
+                    map.path_of(record.frn).map(str::to_owned)
+                } else {
+                    None
+                };
+                previous_path = previous;
+                map.insert(record.frn, record.parent_frn, &record.filename)
+            }
             "deleted" => {
                 let path = map.path_of(record.frn).map(str::to_owned);
                 map.remove(record.frn);
@@ -62,6 +77,7 @@ pub fn apply_records(watch_id: u64, records: &[RawUsnRecord], map: &mut FrnMap) 
             path,
             action: action.to_owned(),
             timestamp_ms: filetime_to_ms(record.timestamp_filetime),
+            previous_path: previous_path.take(),
         });
     }
     result

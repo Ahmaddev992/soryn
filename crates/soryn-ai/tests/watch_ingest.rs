@@ -34,6 +34,7 @@ fn event(action: &str, path: &str, ts: u64) -> FileEvent {
         path: path.to_owned(),
         action: action.to_owned(),
         timestamp_ms: ts,
+        previous_path: None,
     }
 }
 
@@ -66,6 +67,7 @@ async fn e2e_watched_folder_create_modify_delete_within_debounce() {
         Arc::clone(&service),
         roots,
         Some(data_dir.path().to_path_buf()),
+        None,
         config(),
     )
     .await
@@ -129,6 +131,152 @@ async fn e2e_watched_folder_create_modify_delete_within_debounce() {
     ingest.stop().await.unwrap();
 }
 
+/// AC (D5.3): a note anchored to a file follows that file when it is
+/// renamed within the watched scope — the ingest loop retires the old
+/// document, upserts the new one, and retargets the note's file anchor
+/// through the notes store, all inside the debounce window. The moved
+/// note is re-indexed: the new anchor text is what a query for it hits.
+#[tokio::test]
+async fn anchored_note_follows_its_file_through_the_ingest_loop() {
+    let folder = tempfile::tempdir().expect("watched tempdir");
+    let (source, handle) = ScriptedSource::new();
+
+    let service = Arc::new(SearchService::new());
+    let notes_dir = tempfile::tempdir().expect("notes tempdir");
+    let (notes, _load) = soryn_ai::NoteStore::open_at(notes_dir.path());
+
+    // The note exists before the file does: the anchor is a claim
+    // about the path, and the move-following must not care that the
+    // note predates the watched file's arrival.
+    let old_path = folder.path().join("invoice-0012.txt");
+    notes
+        .create(
+            &service,
+            Some("n1".into()),
+            "Total check".into(),
+            "verify 1500 against the March statement".into(),
+            soryn_ai::NoteAnchor::File {
+                path: old_path.to_string_lossy().to_string(),
+            },
+            1,
+        )
+        .expect("note create");
+
+    let roots = vec![folder.path().to_string_lossy().to_string()];
+    let ingest = spawn(
+        Arc::new(source),
+        Arc::clone(&service),
+        roots,
+        None,
+        Some(Arc::clone(&notes)),
+        config(),
+    )
+    .await
+    .expect("live source spawns");
+
+    let window = Duration::from_secs(5);
+    let anchor_of = |store: &soryn_ai::NoteStore| match store.get("n1").expect("note").anchor {
+        soryn_ai::NoteAnchor::File { path } => path,
+        other => panic!("file anchor expected, got {other:?}"),
+    };
+
+    // CREATE the target file, then RENAME it — one event, carrying the
+    // previous path the way the Windows coalescer emits a rename.
+    let new_path = folder.path().join("2026/invoice-0012.txt");
+    std::fs::create_dir_all(new_path.parent().unwrap()).unwrap();
+    std::fs::write(&old_path, "Invoice 0012 from Acme Corp, total due 1500").unwrap();
+    handle.deliver(event("created", &old_path.to_string_lossy(), 1));
+    wait_until(window, || {
+        service
+            .query("invoice", 10)
+            .iter()
+            .any(|hit| hit.doc_id == old_path.to_string_lossy())
+    })
+    .await;
+
+    std::fs::rename(&old_path, &new_path).unwrap();
+    let mut rename_event = event("renamed", &new_path.to_string_lossy(), 2);
+    rename_event.previous_path = Some(old_path.to_string_lossy().to_string());
+    handle.deliver(rename_event);
+
+    // The note's anchor moved, within the window.
+    wait_until(window, || anchor_of(&notes) == new_path.to_string_lossy()).await;
+    // ...and the re-indexed note hits under the new anchor text.
+    wait_until(window, || {
+        service
+            .query("2026", 10)
+            .iter()
+            .any(|hit| hit.doc_id == "note://n1")
+    })
+    .await;
+
+    let stats = ingest.stats();
+    assert_eq!(stats.notes_followed, 1);
+    ingest.stop().await.unwrap();
+}
+
+/// A rename without a previous path (the broker proto's shape) upserts
+/// the new path and leaves anchors untouched — the driver path is the
+/// only source that knows the old name, and the notes store must not
+/// guess at moves it cannot see.
+#[tokio::test]
+async fn rename_without_previous_path_does_not_move_anchors() {
+    let folder = tempfile::tempdir().expect("watched tempdir");
+    let (source, handle) = ScriptedSource::new();
+
+    let service = Arc::new(SearchService::new());
+    let notes_dir = tempfile::tempdir().expect("notes tempdir");
+    let (notes, _load) = soryn_ai::NoteStore::open_at(notes_dir.path());
+    let old_path = folder.path().join("ledger.txt");
+    notes
+        .create(
+            &service,
+            Some("n1".into()),
+            "Ledger note".into(),
+            "keep an eye on the totals".into(),
+            soryn_ai::NoteAnchor::File {
+                path: old_path.to_string_lossy().to_string(),
+            },
+            1,
+        )
+        .expect("note create");
+
+    let roots = vec![folder.path().to_string_lossy().to_string()];
+    let ingest = spawn(
+        Arc::new(source),
+        Arc::clone(&service),
+        roots,
+        None,
+        Some(Arc::clone(&notes)),
+        config(),
+    )
+    .await
+    .expect("live source spawns");
+
+    let new_path = folder.path().join("ledger-2026.txt");
+    std::fs::write(&new_path, "Ledger totals for the year, lorem ipsum").unwrap();
+    handle.deliver(event("renamed", &new_path.to_string_lossy(), 1));
+
+    let window = Duration::from_secs(5);
+    wait_until(window, || {
+        service
+            .query("totals", 10)
+            .iter()
+            .any(|hit| hit.doc_id == new_path.to_string_lossy())
+    })
+    .await;
+    // The anchor is untouched: no previous path, no move to follow.
+    match notes.get("n1").expect("note").anchor {
+        soryn_ai::NoteAnchor::File { path } => {
+            assert_eq!(path, old_path.to_string_lossy());
+        }
+        other => panic!("file anchor expected, got {other:?}"),
+    }
+    let stats = ingest.stats();
+    assert_eq!(stats.notes_followed, 0);
+    ingest.stop().await.unwrap();
+}
+
 /// AC (2): 1000 rapid changes coalesce — every duplicate for a path
 /// collapses into the one pending op (the debounce window outlasts the
 /// delivery burst), the pending high-water mark stays at the watched
@@ -144,6 +292,7 @@ async fn event_storm_of_1000_coalesces_without_unbounded_growth() {
         Arc::new(source),
         Arc::clone(&service),
         roots,
+        None,
         None,
         // The default 500 ms debounce outlasts the delivery burst: the
         // whole storm parks before the first flush fires.
@@ -200,6 +349,7 @@ async fn pending_cap_forces_inline_flushes_and_loses_nothing() {
         Arc::clone(&service),
         roots,
         None,
+        None,
         IngestConfig {
             max_pending_paths: 8,
             ..config()
@@ -245,6 +395,7 @@ async fn driver_present_source_fails_spawn_typed() {
         Arc::new(SearchService::new()),
         vec!["~/docs".to_owned()],
         None,
+        None,
         config(),
     )
     .await
@@ -274,6 +425,7 @@ async fn driver_absent_source_fails_spawn_typed() {
         Arc::clone(&service),
         vec!["~/docs".to_owned()],
         None,
+        None,
         config(),
     )
     .await
@@ -296,6 +448,7 @@ async fn spawning_twice_on_one_source_fails_typed() {
         Arc::new(SearchService::new()),
         roots.clone(),
         None,
+        None,
         config(),
     )
     .await
@@ -304,6 +457,7 @@ async fn spawning_twice_on_one_source_fails_typed() {
         source,
         Arc::new(SearchService::new()),
         roots,
+        None,
         None,
         config(),
     )
@@ -333,6 +487,7 @@ async fn spawn_path_registration_is_repeatable_across_sources() {
         Arc::clone(&source),
         Arc::new(SearchService::new()),
         vec!["~/docs".to_owned()],
+        None,
         None,
         config(),
     )

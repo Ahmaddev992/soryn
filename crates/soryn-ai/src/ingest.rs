@@ -37,6 +37,7 @@ use soryn_fsevents::event::{FileEvent, WatchRequest};
 use soryn_fsevents::source::{EventStream, FileEventSource};
 
 use crate::capability::{DocMeta, SearchService};
+use crate::notes::NoteStore;
 
 /// What one file event folds into for its path. A delete never carries
 /// content, so it is its own op; everything else re-reads the file.
@@ -95,6 +96,8 @@ struct FlushCounts {
     /// Re-reads that could not index: missing file, non-UTF-8 content,
     /// over the size cap. Never silent — counted here, logged at debug.
     skipped: u64,
+    /// Note anchors that followed a renamed file (D5.3).
+    notes_followed: u64,
 }
 
 /// Counters the shell's health surface (D2.4) reads. All atomics: the
@@ -109,6 +112,8 @@ pub struct IngestStats {
     pub upserts: AtomicU64,
     pub removals: AtomicU64,
     pub skipped: AtomicU64,
+    /// Note anchors that followed a renamed file (D5.3).
+    pub notes_followed: AtomicU64,
     pub flushes: AtomicU64,
     /// Snapshot saves that failed — logged, never fatal (the next
     /// successful flush re-persists everything).
@@ -126,6 +131,7 @@ pub struct IngestStatsSnapshot {
     pub upserts: u64,
     pub removals: u64,
     pub skipped: u64,
+    pub notes_followed: u64,
     pub flushes: u64,
     pub save_failures: u64,
     pub max_pending_observed: u64,
@@ -140,6 +146,7 @@ impl IngestStats {
             upserts: self.upserts.load(Ordering::SeqCst),
             removals: self.removals.load(Ordering::SeqCst),
             skipped: self.skipped.load(Ordering::SeqCst),
+            notes_followed: self.notes_followed.load(Ordering::SeqCst),
             flushes: self.flushes.load(Ordering::SeqCst),
             save_failures: self.save_failures.load(Ordering::SeqCst),
             max_pending_observed: self.max_pending_observed.load(Ordering::SeqCst),
@@ -148,6 +155,11 @@ impl IngestStats {
 }
 
 type PendingMap = HashMap<String, (PendingOp, u64)>;
+
+/// Renames seen since the last flush: new path → the previous path the
+/// source reported. The flush retires the old document, upserts the new
+/// one, and follows note anchors (D5.3) from the old path to the new.
+type PendingRenames = HashMap<String, String>;
 
 /// The host's end of the ingest loop: live stats, the pending-path
 /// count, the flush trigger, and the task handle.
@@ -198,12 +210,16 @@ impl IngestHandle {
 ///
 /// `data_dir`, when given, is where every flush persists the snapshot
 /// (`SearchService::save_at`); `None` indexes in memory only (tests,
-/// ephemeral sessions).
+/// ephemeral sessions). `notes`, when given, is the knowledge-notes
+/// store (D5.3): a rename whose event carries the previous path
+/// retargets every file anchor pointing at the old path, so a note
+/// follows its file within the watched scope.
 pub async fn spawn(
     source: Arc<dyn FileEventSource>,
     service: Arc<SearchService>,
     roots: Vec<String>,
     data_dir: Option<PathBuf>,
+    notes: Option<Arc<NoteStore>>,
     config: IngestConfig,
 ) -> Result<IngestHandle, soryn_fsevents::FsError> {
     let _ack = source.watch_start(WatchRequest { paths: roots }).await?;
@@ -211,6 +227,7 @@ pub async fn spawn(
 
     let stats = Arc::new(IngestStats::default());
     let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
+    let renames: Arc<Mutex<PendingRenames>> = Arc::new(Mutex::new(HashMap::new()));
     let flush_notify = Arc::new(tokio::sync::Notify::new());
     let stop_notify = Arc::new(tokio::sync::Notify::new());
 
@@ -218,9 +235,11 @@ pub async fn spawn(
         IngestLoop {
             service,
             data_dir,
+            notes,
             config,
             stats: Arc::clone(&stats),
             pending: Arc::clone(&pending),
+            renames,
             flush_notify: Arc::clone(&flush_notify),
             stop_notify: Arc::clone(&stop_notify),
         }
@@ -241,9 +260,13 @@ pub async fn spawn(
 struct IngestLoop {
     service: Arc<SearchService>,
     data_dir: Option<PathBuf>,
+    /// The knowledge-notes store (D5.3) when the assembly owns one:
+    /// renames retarget file anchors through it at flush.
+    notes: Option<Arc<NoteStore>>,
     config: IngestConfig,
     stats: Arc<IngestStats>,
     pending: Arc<Mutex<PendingMap>>,
+    renames: Arc<Mutex<PendingRenames>>,
     flush_notify: Arc<tokio::sync::Notify>,
     stop_notify: Arc<tokio::sync::Notify>,
 }
@@ -274,6 +297,16 @@ impl IngestLoop {
                     match fold_action(&event.action) {
                         Some(op) => {
                             self.park(&event, op);
+                            // A rename that knows its old path records
+                            // the mapping; the flush consumes it.
+                            if let ("renamed", Some(previous)) =
+                                (event.action.as_str(), &event.previous_path)
+                            {
+                                self.renames
+                                    .lock()
+                                    .expect("pending renames mutex poisoned")
+                                    .insert(event.path.clone(), previous.clone());
+                            }
                             deadline = Some(tokio::time::Instant::now() + self.config.debounce);
                             // The bound: a full map cannot take another path.
                             if self.pending_len() >= self.config.max_pending_paths {
@@ -351,6 +384,25 @@ impl IngestLoop {
         drop(map);
         batch.sort_by(|a, b| a.0.cmp(&b.0));
 
+        // Renames first: the old document is retired before the new
+        // path upserts (a same-name re-create after a delete must not
+        // resurrect the old doc), and note anchors follow the file.
+        let renames: Vec<(String, String)> = self
+            .renames
+            .lock()
+            .expect("pending renames mutex poisoned")
+            .drain()
+            .collect();
+        for (new_path, old_path) in &renames {
+            if self.service.remove_document(old_path) {
+                counts.removals += 1;
+            }
+            if let Some(notes) = &self.notes {
+                let moved = notes.apply_file_move(&self.service, old_path, new_path);
+                counts.notes_followed += moved.len() as u64;
+            }
+        }
+
         for (path, op) in batch {
             match op {
                 PendingOp::Upsert => match upsert_from_disk(&self.service, &path, &self.config) {
@@ -381,6 +433,9 @@ impl IngestLoop {
         self.stats
             .skipped
             .fetch_add(counts.skipped, Ordering::SeqCst);
+        self.stats
+            .notes_followed
+            .fetch_add(counts.notes_followed, Ordering::SeqCst);
         self.stats.flushes.fetch_add(1, Ordering::SeqCst);
 
         if let Some(dir) = &self.data_dir {
@@ -455,6 +510,7 @@ mod tests {
             path: path.to_owned(),
             action: action.to_owned(),
             timestamp_ms: ts,
+            previous_path: None,
         }
     }
 
@@ -476,9 +532,11 @@ mod tests {
         let loop_state = IngestLoop {
             service: Arc::new(SearchService::new()),
             data_dir: None,
+            notes: None,
             config: IngestConfig::default(),
             stats: Arc::new(IngestStats::default()),
             pending: Arc::clone(&pending),
+            renames: Arc::new(Mutex::new(HashMap::new())),
             flush_notify: Arc::new(tokio::sync::Notify::new()),
             stop_notify: Arc::new(tokio::sync::Notify::new()),
         };

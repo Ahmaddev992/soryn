@@ -152,6 +152,7 @@ async fn watch_intent_starts_a_watch_and_synthetic_event_reaches_the_reaction_th
         path: "~/scans/invoice-0012.pdf".to_string(),
         action: "created".to_string(),
         timestamp_ms: 1_000,
+        previous_path: None,
     });
 
     let executed = eventually(|| ran.load(Ordering::SeqCst) == 1).await;
@@ -218,6 +219,7 @@ async fn revoked_scope_turns_delivery_into_a_typed_fail_closed_denial() {
         path: "~/scans/invoice-0013.pdf".to_string(),
         action: "modified".to_string(),
         timestamp_ms: 2_000,
+        previous_path: None,
     });
 
     let denied = eventually(|| !fs_events.deliveries().is_empty()).await;
@@ -277,6 +279,7 @@ async fn watch_stop_ends_delivery_and_later_events_are_dropped() {
         path: "~/scans/invoice-0014.pdf".to_string(),
         action: "created".to_string(),
         timestamp_ms: 3_000,
+        previous_path: None,
     });
 
     let dropped = eventually(|| !fs_events.deliveries().is_empty()).await;

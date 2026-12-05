@@ -58,6 +58,10 @@ pub mod persist;
 /// are the default-CI proof the pipelines are wired correctly.
 pub mod pipeline;
 
+/// Knowledge notes (D5.3): machine-local, anchored notes indexed into
+/// the search service, persisted beside the index, and exported with
+/// the signed settings transfer.
+pub mod notes;
 /// Feature-gated local-LLM planner (D1.1): reuses the chat backend's
 /// Candle stack, so it compiles behind the `chat` feature (which the
 /// `planner` feature implies) — never a separate runtime.
@@ -104,6 +108,10 @@ pub use folders::{index_folder, register_folders_capability, FolderScan, FOLDERS
 pub use hybrid::{Fusion, HybridOutcome, HybridSearch, ScoredHit, Scorer};
 pub use ingest::{
     fold_action, IngestConfig, IngestHandle, IngestStats, IngestStatsSnapshot, PendingOp,
+};
+pub use notes::{
+    register_notes_capability, Note, NoteAnchor, NoteStore, NotesLoad, NOTES_CAPABILITY,
+    NOTE_DOC_SCHEME,
 };
 pub use persist::{
     delete_snapshot, load_snapshot, snapshot_path, write_snapshot_atomic, IndexLoad, IndexSnapshot,
