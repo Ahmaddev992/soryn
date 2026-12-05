@@ -33,6 +33,9 @@ pub enum SettingsSection {
     /// events only; off means the quick actions render their honest
     /// empty state.
     AnalyticsPrivacy,
+    /// Indexed folders (D2.3) — the machine-local folder scope: add,
+    /// remove, pause, and the per-folder status the indexer reports.
+    Folders,
     /// Lab endpoint — the `SORYN_LAB_ENDPOINT` configuration the lab
     /// sidecar registers behind (unset is the honest unavailable state,
     /// not an error).
@@ -44,11 +47,12 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// Every section, in display/index order.
-    pub const ALL: [SettingsSection; 6] = [
+    pub const ALL: [SettingsSection; 7] = [
         SettingsSection::TierUpgrade,
         SettingsSection::Catalog,
         SettingsSection::Presets,
         SettingsSection::AnalyticsPrivacy,
+        SettingsSection::Folders,
         SettingsSection::LabEndpoint,
         SettingsSection::Backup,
     ];
@@ -69,6 +73,7 @@ impl SettingsSection {
             SettingsSection::Catalog => "Plugin catalog",
             SettingsSection::Presets => "Scene presets",
             SettingsSection::AnalyticsPrivacy => "Analytics privacy",
+            SettingsSection::Folders => "Indexed folders",
             SettingsSection::LabEndpoint => "Lab endpoint",
             SettingsSection::Backup => "Backup & migration",
         }
@@ -83,6 +88,7 @@ impl SettingsSection {
             SettingsSection::Catalog => "SORYN_CATALOG_URL overrides the persisted catalog URL at browse time; SORYN_CONFIG moves the whole soryn.toml",
             SettingsSection::Presets => "SORYN_CONFIG moves the whole soryn.toml (the persisted theme lives in its [settings] section)",
             SettingsSection::AnalyticsPrivacy => "SORYN_USAGE_OFF=1 stops usage recording for the run, file or no file",
+            SettingsSection::Folders => "SORYN_CONFIG moves the whole soryn.toml (the indexed-folder list lives in its [settings] section)",
             SettingsSection::LabEndpoint => "SORYN_LAB_ENDPOINT configures the lab sidecar (unix socket path or host:port); unset is the honest unavailable state",
             SettingsSection::Backup => "SORYN_CONFIG moves the settings file and the machine-local export key together; SORYN_LICENSE_PUBKEY stays license-side and is never read here",
         }
@@ -100,6 +106,9 @@ impl SettingsSection {
             }
             SettingsSection::AnalyticsPrivacy => {
                 "usage-recording stop: session events stay in memory and stop being recorded"
+            }
+            SettingsSection::Folders => {
+                "folder scope manager: add, remove, or pause indexed folders, with each folder's indexer-reported status"
             }
             SettingsSection::LabEndpoint => {
                 "lab sidecar configuration: analytics pipelines register behind the endpoint"
@@ -125,6 +134,22 @@ pub struct SettingsSnapshot {
     /// Whether a lab sidecar endpoint is configured (env only — the
     /// lab reads `SORYN_LAB_ENDPOINT` at assembly).
     pub lab_endpoint_configured: bool,
+    /// The indexed-folder scope (D2.3): one row per folder, in add
+    /// order, with the indexer's last-known status. Empty is the
+    /// honest zero-folder state — the section says so.
+    pub folders: Vec<FolderSnapshot>,
+}
+
+/// One indexed folder as the settings surface renders it (D2.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderSnapshot {
+    /// The folder path as stored.
+    pub path: String,
+    /// Whether the folder is paused (kept, but skipped by scans).
+    pub paused: bool,
+    /// The indexer's last-known status: `indexed`, `indexing`, or
+    /// `error` — rendered as reported, never decided here.
+    pub status: String,
 }
 
 /// The signed transfer's last outcome (D9.2). Each state maps to a
@@ -152,13 +177,22 @@ pub enum TransferState {
 }
 
 /// The settings view's state: open/closed, the active section, the
-/// snapshot the sections render, and the transfer state.
+/// snapshot the sections render, the transfer state, and the folder
+/// section's draft state (D2.3).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SettingsView {
     open: bool,
     active: SettingsSection,
     snapshot: Option<SettingsSnapshot>,
     transfer: TransferState,
+    /// The Folders section's path-input draft (D2.3). Lives here, not
+    /// in the snapshot — it is the user's in-progress typing, not
+    /// backend state.
+    folder_draft: String,
+    /// The Folders section's last operation outcome line: a typed
+    /// failure reason, or None after a clean op (the refreshed list is
+    /// the success display).
+    folder_notice: Option<String>,
 }
 
 impl SettingsView {
@@ -217,6 +251,38 @@ impl SettingsView {
     pub fn transfer_finished(&mut self, state: TransferState) {
         self.transfer = state;
     }
+
+    /// The Folders section's path-input draft (D2.3).
+    pub fn folder_draft(&self) -> &str {
+        &self.folder_draft
+    }
+
+    /// Record the user's folder-path typing.
+    pub fn set_folder_draft(&mut self, draft: String) {
+        self.folder_draft = draft;
+    }
+
+    /// The Folders section's last operation outcome line, if any.
+    pub fn folder_notice(&self) -> Option<&str> {
+        self.folder_notice.as_deref()
+    }
+
+    /// Record a folder-operation outcome. A clean op clears the
+    /// notice — the refreshed list is the success display; a failure
+    /// renders its typed reason.
+    pub fn set_folder_notice(&mut self, notice: Option<String>) {
+        self.folder_notice = notice;
+    }
+
+    /// Patch the snapshot's folder list (D2.3): a folder operation's
+    /// fresh list lands here without a full snapshot reload. No
+    /// snapshot yet (the op raced the boot read) is a no-op — the next
+    /// settings open reads the full snapshot anyway.
+    pub fn folders_updated(&mut self, folders: Vec<FolderSnapshot>) {
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.folders = folders;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -226,9 +292,10 @@ mod tests {
     #[test]
     fn index_lists_every_section_in_order() {
         let sections = SettingsSection::ALL;
-        assert_eq!(sections.len(), 6);
+        assert_eq!(sections.len(), 7);
         assert_eq!(sections[0], SettingsSection::TierUpgrade);
-        assert_eq!(sections[5], SettingsSection::Backup);
+        assert_eq!(sections[4], SettingsSection::Folders);
+        assert_eq!(sections[6], SettingsSection::Backup);
         // Index numbers are 1-based and complete.
         for (position, section) in sections.iter().enumerate() {
             assert_eq!(section.index_number(), position + 1);
@@ -275,11 +342,37 @@ mod tests {
             catalog_url: Some("https://catalog.example.test/catalog.json".to_string()),
             usage_recording: false,
             lab_endpoint_configured: false,
+            folders: Vec::new(),
         });
         let snapshot = view.snapshot().expect("snapshot loaded");
         assert_eq!(snapshot.theme.as_deref(), Some("calm"));
         assert!(!snapshot.checkout_configured);
         assert!(!snapshot.usage_recording);
+    }
+
+    /// D2.3: the Folders section's draft and notice state — typing
+    /// persists across snapshot refreshes, a clean operation clears
+    /// the notice, and a failure's reason is the notice.
+    #[test]
+    fn folder_draft_and_notice_round_trip() {
+        let mut view = SettingsView::new();
+        assert_eq!(view.folder_draft(), "");
+        assert!(view.folder_notice().is_none());
+
+        view.set_folder_draft("/home/user/scans".to_string());
+        assert_eq!(view.folder_draft(), "/home/user/scans");
+
+        view.set_folder_notice(Some(
+            "indexed folder '/nope' is not in the indexed-folder list".into(),
+        ));
+        assert!(view
+            .folder_notice()
+            .expect("notice set")
+            .contains("not in the indexed-folder list"),);
+
+        // A clean operation clears the notice.
+        view.set_folder_notice(None);
+        assert!(view.folder_notice().is_none());
     }
 
     #[test]

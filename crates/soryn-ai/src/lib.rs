@@ -39,6 +39,7 @@ pub mod error;
 /// Runtime device-fallback composite for chat (always compiled; the
 /// kill test and the shell's resilience path exercise it).
 pub mod fallback;
+pub mod folders;
 pub mod hybrid;
 /// Live ingestion (D2.2): the debounced watch→index loop that keeps the
 /// search index current as watched files change, persisting the snapshot
@@ -90,6 +91,7 @@ pub use config::{default_config_path, load_config_file, ModelDirs, CONFIG_FILE, 
 pub use embeddings::{StubEmbeddingBackend, VectorIndex};
 pub use error::{AiError, AiResult};
 pub use fallback::FallbackChat;
+pub use folders::{index_folder, register_folders_capability, FolderScan, FOLDERS_CAPABILITY};
 pub use hybrid::{Fusion, HybridOutcome, HybridSearch, ScoredHit, Scorer};
 pub use ingest::{
     fold_action, IngestConfig, IngestHandle, IngestStats, IngestStatsSnapshot, PendingOp,

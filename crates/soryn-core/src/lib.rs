@@ -44,7 +44,7 @@ pub use policy::{
     PolicyValidator,
 };
 pub use registry::{grant_scope, install_entitlements, install_policy, CapabilityRegistry};
-pub use settings::{SavedSearch, Settings, SettingsStore, Tier};
+pub use settings::{FolderStatus, IndexedFolder, SavedSearch, Settings, SettingsStore, Tier};
 pub use settings_transfer::{
     apply_imported_settings, export_settings_bytes, verify_settings_bytes, SettingsTransferError,
 };

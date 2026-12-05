@@ -52,8 +52,12 @@ fn gui_main() -> iced::Result {
             "Invoice 0013 from Globex, total due 900, due April 11",
         );
     }
-    let backend = CoreBackend::new(
-        core_bridge::stage1_registry(search_service),
+    // D2.3: one assembly — the registry (with folders.manage registered
+    // against its settings store) plus that same store, so the backend's
+    // settings surface and the folder capability share one store.
+    let assembly = core_bridge::stage1_assembly(search_service);
+    let backend = CoreBackend::with_settings(
+        assembly.registry.clone(),
         // D1.1: planner selection follows the assembly contract — the
         // local-LLM planner when built and configured, the fallback
         // otherwise (both catalog-validated). The default config path
@@ -61,6 +65,7 @@ fn gui_main() -> iced::Result {
         // soryn.toml is a startup failure naming the path.
         core_bridge::shell_planner_from_config(),
         Principal::new("soryn.shell"),
+        Arc::clone(&assembly.settings),
     );
     backend.grant_shell_scope();
 
