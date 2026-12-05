@@ -6,6 +6,7 @@
 pub mod automation_editor;
 pub mod catalog;
 pub mod chat;
+pub mod first_run;
 pub mod ocr;
 pub mod palette;
 pub mod plan_preview;

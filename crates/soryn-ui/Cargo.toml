@@ -74,6 +74,13 @@ hex = "0.4"
 # Stage 9 (D9.2): the settings transfer tests run against temp-dir
 # stores — no machine config file is touched.
 tempfile = "3"
+# D7.4 visual QA: the first-run capture test renders the real shell
+# view offscreen with the tiny-skia backend (no window, no GPU) and
+# writes the frames as PNG evidence. iced_runtime supplies the
+# UserInterface driver; versions must stay in lockstep with iced.
+iced_runtime = "0.13"
+iced_tiny_skia = "0.13"
+tiny-skia = "0.11"
 # D6.5: the egress-audit suite drives every registered capability
 # under the armed guard — the audit is the guard's CI-gated consumer.
 soryn-egress = { path = "../soryn-egress" }
