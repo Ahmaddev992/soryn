@@ -114,6 +114,15 @@ impl Capability {
             _ => None,
         }
     }
+
+    /// The permission-prompt scope name this capability declares
+    /// (D6.3): `automation.<capability>` — the string the run gate
+    /// compares against the remembered grant record and the prompt
+    /// shows the user. `parse` does not accept it back: the manifest
+    /// speaks the bare wire names; this is the scope vocabulary.
+    pub fn scope_name(&self) -> String {
+        format!("automation.{}", self.as_str())
+    }
 }
 
 /// How a capability invocation reaches the host's registry and permission

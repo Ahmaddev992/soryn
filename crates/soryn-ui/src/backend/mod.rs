@@ -291,6 +291,42 @@ pub enum BackendError {
     CapabilityMissing { name: String },
     #[error("backend unavailable: {reason}")]
     Unavailable { reason: String },
+    /// D6.3 — the subject's permission set needs approval before it
+    /// runs. The pending grants are already filed under the subject's
+    /// principal; the settings surface's grant list shows the open
+    /// prompt, and approval remembers the grant.
+    #[error("permission prompt open for {subject}: {} the requested scope(s) to run it",
+            if *.first { "first run — approve" } else { "the declared permissions changed — re-approve" })]
+    PermissionPromptOpen {
+        subject: String,
+        /// The scopes awaiting approval.
+        scopes: Vec<String>,
+        /// `true` on the first run, `false` on a changed set.
+        first: bool,
+    },
+    /// D6.3 — the grant was revoked: the run is blocked until the
+    /// user approves it again from the settings grant list. Typed,
+    /// never a silent refusal.
+    #[error("grant for {subject} was revoked: approve it again from the settings permission list to run it")]
+    PermissionRevoked { subject: String },
+}
+
+/// One permission grant row (D6.3): a subject's remembered approval,
+/// revocation tombstone, or open prompt, as the settings surface
+/// renders it. `status` is `granted`, `revoked`, or `prompt-open` —
+/// rendered as reported, never decided in the view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionGrantRow {
+    /// The subject key (`automation:nightly-sweep`).
+    pub subject: String,
+    /// The prompt-open scopes when a prompt is open (the set the user
+    /// is being asked about), otherwise the remembered scope set.
+    pub scopes: Vec<String>,
+    /// `granted`, `revoked`, or `prompt-open`.
+    pub status: String,
+    /// Unix ms of the remembered approval; `0` while only a prompt is
+    /// open (nothing is remembered yet).
+    pub approved_at_ms: u64,
 }
 
 /// A search request (D7.2): the query text plus optional scoped
@@ -620,6 +656,23 @@ pub trait ShellBackend: Send + Sync {
     /// stubbed capability environment and report what would run —
     /// invocations and outcome, nothing real executed.
     fn automation_dry_run(&self, automation: Automation) -> BackendFuture<AutomationDryRun>;
+
+    /// D6.3 — the permission grant list: every automation's and
+    /// plugin's remembered approval (or revocation tombstone) plus
+    /// every open prompt, one row per subject. The settings surface
+    /// renders it; approve/revoke ride the row buttons.
+    fn permission_grants(&self) -> BackendFuture<Vec<PermissionGrantRow>>;
+
+    /// D6.3 — approve a subject's open prompt: the pending grants are
+    /// approved through the existing permission bridge and the grant
+    /// is remembered in the settings, so the next run proceeds
+    /// without prompting. Answers the refreshed grant list.
+    fn permission_prompt_approve(&self, subject: String) -> BackendFuture<Vec<PermissionGrantRow>>;
+
+    /// D6.3 — revoke a subject's remembered grant: the record stays
+    /// as a tombstone and the run gate blocks with a typed denial
+    /// until a fresh approval. Answers the refreshed grant list.
+    fn permission_grant_revoke(&self, subject: String) -> BackendFuture<Vec<PermissionGrantRow>>;
 
     /// D4.3: streaming file transcription over the D1.3 transport —
     /// a stream of typed events, one Chunk per finished 30 s segment

@@ -79,6 +79,17 @@ impl PluginCapabilities {
         }
         scopes
     }
+
+    /// The scope names these declarations request, as plain strings
+    /// (D6.3): the permission prompt's vocabulary — the strings the
+    /// run gate compares against the remembered grant record and the
+    /// prompt shows the user.
+    pub fn requested_scope_names(&self) -> Vec<String> {
+        self.requested_scopes()
+            .iter()
+            .map(|scope| scope.to_string())
+            .collect()
+    }
 }
 
 /// Per-plugin resource quotas. Defaults are deliberately tight; a

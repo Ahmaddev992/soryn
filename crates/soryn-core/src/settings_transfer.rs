@@ -186,6 +186,10 @@ pub fn export_settings_bytes(
 ) -> CoreResult<Vec<u8>> {
     let mut settings = settings.clone();
     settings.reset_tier();
+    // D6.3: grants never travel — a backup carries no remembered
+    // approvals, so an imported file can never authorize code without
+    // the importing machine's own prompt.
+    settings.clear_permission_grants();
     let payload = SettingsExportPayload {
         version: SETTINGS_EXPORT_VERSION,
         public_key: hex::encode(signing_key.verifying_key().to_bytes()),
@@ -349,6 +353,32 @@ mod tests {
         let (imported, _, _) =
             verify_settings_bytes(&bytes).expect("self-signed export must verify");
         assert_eq!(imported.tier(), crate::settings::Tier::Free);
+    }
+
+    /// D6.3: grants never travel — the export scrub drops the
+    /// permission grant records, so an imported backup can never
+    /// authorize an automation/plugin without the importing machine's
+    /// own prompt.
+    #[test]
+    fn export_never_carries_permission_grants() {
+        let mut settings = populated_settings();
+        let subject = crate::permission_prompts::PermissionSubject::automation("nightly-sweep");
+        settings
+            .record_permission_grant(&subject, vec!["automation.ai".to_string()], 1)
+            .expect("record");
+        assert_eq!(settings.permission_grants().len(), 1);
+
+        let bytes = export_settings_bytes(&settings, &test_key(), 1, Vec::new(), Vec::new())
+            .expect("export cannot fail for a valid settings value");
+        let (imported, _, _) =
+            verify_settings_bytes(&bytes).expect("self-signed export must verify");
+        assert!(
+            imported.permission_grants().is_empty(),
+            "a settings backup must never carry remembered approvals"
+        );
+        // The live settings keep their grants — the scrub touches the
+        // export's copy only.
+        assert_eq!(settings.permission_grants().len(), 1);
     }
 
     /// D3.5: the audit trail rides the signed export verbatim — the

@@ -426,6 +426,15 @@ pub enum Message {
     /// D2.3: a folder operation's outcome landed — the fresh folder
     /// list on success, the typed rejection otherwise.
     FolderOpDone(Result<Vec<crate::view::settings::FolderSnapshot>, BackendError>),
+    /// D6.3: a grant row's Approve press (the subject's open prompt
+    /// — or a revoked grant's re-approval — remembered).
+    PermissionPromptApprovePressed(String),
+    /// D6.3: a grant row's Revoke press (the grant becomes a
+    /// tombstone; the run gate blocks with a typed denial).
+    PermissionGrantRevokePressed(String),
+    /// D6.3: a grant operation's outcome landed — the fresh grant
+    /// rows on success, the typed rejection otherwise.
+    PermissionGrantDone(Result<Vec<crate::backend::PermissionGrantRow>, BackendError>),
     /// D3.2: open the automation editor (palette entry / status-bar
     /// press) — blank drafts, or the last session's work in progress.
     AutomationEditorOpened,
@@ -1346,6 +1355,42 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             }
             Err(error) => {
                 state.settings.set_folder_notice(Some(error.to_string()));
+                Task::none()
+            }
+        },
+        // D6.3: the Permissions section's approve/revoke presses.
+        // Every op returns the refreshed grant rows — success is the
+        // fresh list (the notice clears), failure the typed reason.
+        Message::PermissionPromptApprovePressed(subject) => {
+            let backend = Arc::clone(&state.backend);
+            Task::perform(
+                backend.permission_prompt_approve(subject),
+                Message::PermissionGrantDone,
+            )
+        }
+        Message::PermissionGrantRevokePressed(subject) => {
+            let backend = Arc::clone(&state.backend);
+            Task::perform(
+                backend.permission_grant_revoke(subject),
+                Message::PermissionGrantDone,
+            )
+        }
+        Message::PermissionGrantDone(result) => match result {
+            Ok(rows) => {
+                state.settings.set_grant_notice(None);
+                let snapshots = rows
+                    .into_iter()
+                    .map(|row| crate::view::settings::GrantRowSnapshot {
+                        subject: row.subject,
+                        scopes: row.scopes,
+                        status: row.status,
+                    })
+                    .collect();
+                state.settings.grants_updated(snapshots);
+                Task::none()
+            }
+            Err(error) => {
+                state.settings.set_grant_notice(Some(error.to_string()));
                 Task::none()
             }
         },
@@ -4383,6 +4428,18 @@ fn settings_section_body<'a>(
                 Vec::new()
             }
         }
+        SettingsSection::PermissionGrants => {
+            // The rows render below; the text lines carry the honest
+            // empty state and the one-line explanation of what a grant
+            // is (D6.3): a remembered approval per automation/plugin.
+            if snapshot.grants.is_empty() {
+                vec![
+                    "No permissions remembered yet — the first run of an automation or plugin asks, and its approval lands here.".to_string(),
+                ]
+            } else {
+                Vec::new()
+            }
+        }
     };
 
     let mut body = column![].spacing(6);
@@ -4475,6 +4532,69 @@ fn settings_section_body<'a>(
         }
     }
 
+    // D6.3: the Permissions section's rows — one per subject, the
+    // reported status rendered as reported, with the action the state
+    // allows: an open prompt approves, a grant revokes, a revocation
+    // re-approves (restores the remembered set). The typed failure of
+    // the last op renders once, above the rows, and clears on a
+    // clean op — same discipline as the Folders section's notice.
+    if section == SettingsSection::PermissionGrants {
+        if let Some(notice) = state.settings.grant_notice() {
+            body = body.push(
+                text(notice.to_string())
+                    .size(13)
+                    .style(|_| text::Style { color: Some(ERROR) }),
+            );
+        }
+        for grant in &snapshot.grants {
+            let scopes = if grant.scopes.is_empty() {
+                "no scopes".to_string()
+            } else {
+                grant.scopes.join(", ")
+            };
+            let mut line = row![
+                text(grant.subject.clone())
+                    .size(13)
+                    .style(|_| text::Style { color: Some(INK) }),
+                text(format!("{scopes} · {}", grant.status))
+                    .size(12)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+            ]
+            .spacing(8);
+            match grant.status.as_str() {
+                "prompt-open" => {
+                    line = line.push(
+                        button(text("Approve").style(|_| text::Style { color: Some(INK) }))
+                            .on_press(Message::PermissionPromptApprovePressed(
+                                grant.subject.clone(),
+                            ))
+                            .padding(4),
+                    );
+                }
+                "granted" => {
+                    line = line.push(
+                        button(text("Revoke").style(|_| text::Style { color: Some(INK) }))
+                            .on_press(Message::PermissionGrantRevokePressed(grant.subject.clone()))
+                            .padding(4),
+                    );
+                }
+                _ => {
+                    // Revoked: the re-approval restores the remembered
+                    // set; a manifest that changed since simply
+                    // re-prompts on the next run.
+                    line = line.push(
+                        button(text("Approve again").style(|_| text::Style { color: Some(INK) }))
+                            .on_press(Message::PermissionPromptApprovePressed(
+                                grant.subject.clone(),
+                            ))
+                            .padding(4),
+                    );
+                }
+            }
+            body = body.push(line);
+        }
+    }
+
     // The actions that resolve the section's deep link — the same
     // presses the linking surfaces offer, one bridge each.
     let mut actions = row![].spacing(8);
@@ -4546,6 +4666,10 @@ fn settings_section_body<'a>(
         SettingsSection::AutomationAudit => {
             // Read-only — the trail is the record. The export action
             // lives in Backup, where the signed file is assembled.
+        }
+        SettingsSection::PermissionGrants => {
+            // The interactive controls (per-grant rows) render above —
+            // no deep-link action button; the section IS the surface.
         }
     }
     body = body.push(actions);
@@ -4639,6 +4763,7 @@ mod tests {
                 lab_endpoint_configured: false,
                 folders: Vec::new(),
                 audit: Vec::new(),
+                grants: Vec::new(),
             })),
         );
         let snapshot = state.settings.snapshot().expect("snapshot loaded");
@@ -4668,6 +4793,7 @@ mod tests {
                 lab_endpoint_configured: false,
                 folders: Vec::new(),
                 audit: Vec::new(),
+                grants: Vec::new(),
             })),
         );
         state
@@ -4792,6 +4918,7 @@ mod tests {
                 lab_endpoint_configured: false,
                 folders: Vec::new(),
                 audit: rows.clone(),
+                grants: Vec::new(),
             })),
         );
         let snapshot = state.settings.snapshot().expect("snapshot loaded");
@@ -5259,6 +5386,7 @@ mod tests {
                 lab_endpoint_configured: false,
                 folders: Vec::new(),
                 audit: Vec::new(),
+                grants: Vec::new(),
             })),
         );
         assert_eq!(
