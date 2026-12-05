@@ -214,6 +214,16 @@ async fn anchored_note_follows_its_file_through_the_ingest_loop() {
     })
     .await;
 
+    // AC (D1.3): the move surfaced its repair — one journal entry
+    // naming the note and both paths, drained once. The note's anchor
+    // is the new path (never a silent dangling anchor).
+    let repairs = notes.take_repairs();
+    assert_eq!(repairs.len(), 1, "one moved note, one repair entry");
+    assert_eq!(repairs[0].note_id, "n1");
+    assert_eq!(repairs[0].from_path, old_path.to_string_lossy().to_string());
+    assert_eq!(repairs[0].to_path, new_path.to_string_lossy().to_string());
+    assert!(notes.take_repairs().is_empty(), "take-semantics drain");
+
     let stats = ingest.stats();
     assert_eq!(stats.notes_followed, 1);
     ingest.stop().await.unwrap();

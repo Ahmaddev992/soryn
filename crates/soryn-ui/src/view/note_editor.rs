@@ -44,8 +44,9 @@ pub fn parse_tags(draft: &str) -> Vec<String> {
 
 /// The content a save carries. `anchor_kind`/`anchor_value` matter on
 /// create only (a new note must be anchored — the store has no
-/// unanchored variant); an update preserves the stored anchor, which
-/// the editor never edits (anchor management is D1.3).
+/// unanchored variant); an update preserves the stored anchor. For
+/// transcripts, `anchor_start_ms` is the optional offset into the
+/// media (D1.3); the backend ignores it on non-transcript kinds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteDraft {
     pub title: String,
@@ -53,6 +54,9 @@ pub struct NoteDraft {
     pub tags: Vec<String>,
     pub anchor_kind: NoteAnchorKind,
     pub anchor_value: String,
+    /// D1.3: the transcript anchor's offset, create-only (updates
+    /// preserve the stored anchor). `None` = start at the beginning.
+    pub anchor_start_ms: Option<u64>,
 }
 
 /// What the shell should dispatch for the editor's current draft —
@@ -106,6 +110,9 @@ pub struct NoteEditor {
     /// Create-only: the anchor the new note claims.
     anchor_kind: NoteAnchorKind,
     anchor_value: String,
+    /// Create-only, transcript-kind only: the offset draft, verbatim
+    /// text; the parse happens at dispatch (`parse_offset_ms`).
+    anchor_start_ms: String,
     dirty: bool,
     save_in_flight: bool,
     /// The content as of the last autosave snapshot — the durable
@@ -130,6 +137,7 @@ impl NoteEditor {
             tags_draft: String::new(),
             anchor_kind: NoteAnchorKind::File,
             anchor_value: String::new(),
+            anchor_start_ms: String::new(),
             dirty: false,
             save_in_flight: false,
             last_autosave: None,
@@ -167,6 +175,7 @@ impl NoteEditor {
             deleted,
             target: Some(EditorTarget::New),
             anchor_kind: NoteAnchorKind::File,
+            anchor_start_ms: String::new(),
             ..Self::new()
         };
     }
@@ -186,6 +195,10 @@ impl NoteEditor {
             tags_draft: note.tags.join(", "),
             anchor_kind: note.anchor_kind,
             anchor_value: note.anchor_label,
+            anchor_start_ms: note
+                .anchor_start_ms
+                .map(|ms| ms.to_string())
+                .unwrap_or_default(),
             ..Self::new()
         };
     }
@@ -270,6 +283,11 @@ impl NoteEditor {
         &self.anchor_value
     }
 
+    /// The transcript offset draft, verbatim (D1.3).
+    pub fn anchor_start_ms(&self) -> &str {
+        &self.anchor_start_ms
+    }
+
     pub fn title_changed(&mut self, title: String) {
         self.title = title;
         self.dirty = true;
@@ -298,6 +316,27 @@ impl NoteEditor {
         self.dirty = true;
     }
 
+    /// The transcript offset draft changed (D1.3, create-time).
+    pub fn anchor_start_ms_changed(&mut self, draft: String) {
+        self.anchor_start_ms = draft;
+        self.dirty = true;
+    }
+
+    /// The offset draft as the request carries it — blank is "no
+    /// offset"; anything else must be a whole number. Pure and
+    /// public: the anchor panel applies the same rule, so both
+    /// surfaces reject identically.
+    pub fn parse_offset_ms(draft: &str) -> Result<Option<u64>, String> {
+        let trimmed = draft.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        trimmed
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("start offset `{trimmed}` is not a whole number of milliseconds"))
+    }
+
     /// The editor's current content as a save-shaped draft.
     pub fn draft(&self) -> NoteDraft {
         NoteDraft {
@@ -306,6 +345,7 @@ impl NoteEditor {
             tags: parse_tags(&self.tags_draft),
             anchor_kind: self.anchor_kind,
             anchor_value: self.anchor_value.clone(),
+            anchor_start_ms: Self::parse_offset_ms(&self.anchor_start_ms).unwrap_or(None),
         }
     }
 
@@ -453,6 +493,7 @@ impl NoteEditor {
         self.body = String::new();
         self.tags_draft = String::new();
         self.anchor_value = String::new();
+        self.anchor_start_ms = String::new();
         self.dirty = false;
         self.save_in_flight = false;
         self.last_autosave = None;
@@ -523,6 +564,7 @@ mod tests {
             tags: vec!["invoices".to_string()],
             anchor_kind: NoteAnchorKind::File,
             anchor_label: "~/scans/invoice.pdf".to_string(),
+            anchor_start_ms: None,
             created_at_ms: 1_000,
             updated_at_ms: updated,
         }

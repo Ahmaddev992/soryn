@@ -1782,16 +1782,12 @@ fn permission_state_for(
 /// to the shell's view-model types (the view stays soryn-ai-free).
 fn note_summary(note: soryn_ai::Note) -> crate::view::notes::NoteSummary {
     use crate::view::notes::{NoteAnchorKind, NoteSummary};
-    let (anchor_kind, anchor_label) = match &note.anchor {
-        soryn_ai::NoteAnchor::File { path } => (NoteAnchorKind::File, path.clone()),
-        soryn_ai::NoteAnchor::Search { query } => (NoteAnchorKind::Search, query.clone()),
-        soryn_ai::NoteAnchor::Transcript { path, start_ms } => (
-            NoteAnchorKind::Transcript,
-            match start_ms {
-                Some(at_ms) => format!("{path} @ {at_ms} ms"),
-                None => path.clone(),
-            },
-        ),
+    let (anchor_kind, anchor_label, anchor_start_ms) = match &note.anchor {
+        soryn_ai::NoteAnchor::File { path } => (NoteAnchorKind::File, path.clone(), None),
+        soryn_ai::NoteAnchor::Search { query } => (NoteAnchorKind::Search, query.clone(), None),
+        soryn_ai::NoteAnchor::Transcript { path, start_ms } => {
+            (NoteAnchorKind::Transcript, path.clone(), *start_ms)
+        }
     };
     NoteSummary {
         id: note.id,
@@ -1800,6 +1796,7 @@ fn note_summary(note: soryn_ai::Note) -> crate::view::notes::NoteSummary {
         tags: note.tags,
         anchor_kind,
         anchor_label,
+        anchor_start_ms,
         created_at_ms: note.created_at_ms,
         updated_at_ms: note.updated_at_ms,
     }
@@ -1809,8 +1806,8 @@ fn note_summary(note: soryn_ai::Note) -> crate::view::notes::NoteSummary {
 /// must be anchored (the store has no unanchored variant) — an empty
 /// value falls back to a file anchor on the note title so the store's
 /// own validation sees a well-formed anchor and the typed rejection,
-/// if any, names the real problem. Transcripts start without an
-/// offset; picking the exact moment is D1.3's anchor management.
+/// if any, names the real problem. Transcripts carry the draft's
+/// offset (D1.3: blank means the start of the media).
 fn editor_anchor(draft: &crate::view::note_editor::NoteDraft) -> soryn_ai::NoteAnchor {
     use crate::view::notes::NoteAnchorKind;
     match draft.anchor_kind {
@@ -1830,7 +1827,9 @@ fn editor_anchor(draft: &crate::view::note_editor::NoteDraft) -> soryn_ai::NoteA
         },
         NoteAnchorKind::Transcript => soryn_ai::NoteAnchor::Transcript {
             path: draft.anchor_value.clone(),
-            start_ms: None,
+            // D1.3: the create-time offset the editor drafts (blank =
+            // start of the media).
+            start_ms: draft.anchor_start_ms,
         },
     }
 }
@@ -1943,6 +1942,92 @@ impl ShellBackend for CoreBackend {
                     message: e.to_string(),
                 })?;
             Ok(NoteSaveOutcome::Saved(note_summary(note)))
+        })
+    }
+
+    /// D1.3: re-anchor one note — the anchor is the only thing this
+    /// write touches; title, body, tags, and notebook come from the
+    /// store's copy, and the panel's base stamp gets the same
+    /// optimistic-concurrency answer as the editor's save.
+    fn notes_reanchor(
+        &self,
+        request: crate::view::note_anchor::ReanchorRequest,
+    ) -> BackendFuture<NoteSaveOutcome> {
+        let search = self.search.clone();
+        let notes = self.notes.clone();
+        Box::pin(async move {
+            let store = notes.ok_or_else(|| BackendError::Unavailable {
+                reason: "notes store not attached to the shell backend".to_string(),
+            })?;
+            let service = search.ok_or_else(|| BackendError::Unavailable {
+                reason: "search service not attached to the shell backend".to_string(),
+            })?;
+            let current = store
+                .get(&request.id)
+                .ok_or_else(|| BackendError::CapabilityFailed {
+                    capability: soryn_ai::NOTES_CAPABILITY.to_string(),
+                    message: format!(
+                        "note `{}` no longer exists — it may have been deleted",
+                        request.id
+                    ),
+                })?;
+            if current.updated_at_ms != request.base_updated_at_ms {
+                return Ok(NoteSaveOutcome::Conflict(note_summary(current)));
+            }
+            let anchor = match (request.kind, request.value, request.start_ms) {
+                (crate::view::notes::NoteAnchorKind::File, path, _) => {
+                    soryn_ai::NoteAnchor::File { path }
+                }
+                (crate::view::notes::NoteAnchorKind::Search, query, _) => {
+                    soryn_ai::NoteAnchor::Search { query }
+                }
+                (crate::view::notes::NoteAnchorKind::Transcript, path, start_ms) => {
+                    soryn_ai::NoteAnchor::Transcript { path, start_ms }
+                }
+            };
+            let note = store
+                .update(
+                    &service,
+                    &request.id,
+                    soryn_ai::NoteFields {
+                        title: current.title.clone(),
+                        body: current.body.clone(),
+                        tags: current.tags.clone(),
+                        notebook: current.notebook.clone(),
+                        anchor,
+                    },
+                    // Strictly past the stored stamp, the notes_update
+                    // discipline: same-millisecond saves stay distinct.
+                    crate::view::usage::now_ms().max(current.updated_at_ms + 1),
+                )
+                .map_err(|e| BackendError::CapabilityFailed {
+                    capability: soryn_ai::NOTES_CAPABILITY.to_string(),
+                    message: e.to_string(),
+                })?;
+            Ok(NoteSaveOutcome::Saved(note_summary(note)))
+        })
+    }
+
+    /// D1.3: drain the store's file-move repair journal. Take-semantics
+    /// store-side; without the store attached the answer is empty —
+    /// the banner has nothing to show, and that is not an error.
+    fn notes_repairs(&self) -> BackendFuture<Vec<crate::view::notes::AnchorRepairNotice>> {
+        let notes = self.notes.clone();
+        Box::pin(async move {
+            let Some(store) = notes.as_ref() else {
+                return Ok(Vec::new());
+            };
+            Ok(store
+                .take_repairs()
+                .into_iter()
+                .map(|repair| crate::view::notes::AnchorRepairNotice {
+                    note_id: repair.note_id,
+                    note_title: repair.note_title,
+                    from_label: repair.from_path,
+                    to_label: repair.to_path,
+                    at_ms: repair.at_ms,
+                })
+                .collect())
         })
     }
 
@@ -3408,7 +3493,10 @@ mod tests {
             n2.anchor_kind,
             crate::view::notes::NoteAnchorKind::Transcript
         );
-        assert_eq!(n2.anchor_label, "~/media/interview.wav @ 90000 ms");
+        assert_eq!(n2.anchor_label, "~/media/interview.wav");
+        // D1.3: the offset travels structured — the decorated text is
+        // render-time (`anchor_display`), the label stays editable.
+        assert_eq!(n2.anchor_start_ms, Some(90_000));
 
         // The full-text search rides the same search.query gate the
         // pane drives, scoped to knowledge, mapped to note ids.
@@ -3436,6 +3524,7 @@ mod tests {
             tags: crate::view::note_editor::parse_tags(tags),
             anchor_kind: crate::view::notes::NoteAnchorKind::File,
             anchor_value: "~/scans/invoice.pdf".to_string(),
+            anchor_start_ms: None,
         }
     }
 

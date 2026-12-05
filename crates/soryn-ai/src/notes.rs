@@ -177,11 +177,28 @@ struct NotesFile {
     notes: Vec<Note>,
 }
 
+/// One file-move repair, as the UI surfaces it: a note's file anchor
+/// was retargeted from `from_path` to `to_path`. Journal-only —
+/// session-scoped, never persisted; the standing truth is the note's
+/// own retargeted anchor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorRepair {
+    pub note_id: String,
+    pub note_title: String,
+    pub from_path: String,
+    pub to_path: String,
+    pub at_ms: u64,
+}
+
 /// The machine-local notes store: every note in memory, persisted as
 /// one versioned JSON document with atomic writes.
 pub struct NoteStore {
     notes: RwLock<BTreeMap<String, Note>>,
     data_dir: PathBuf,
+    /// D1.3: repairs since the last `take_repairs` — what the notes
+    /// surface drains to show a move's repair state. In-memory only;
+    /// a restart re-derives truth from the retargeted anchors.
+    repairs: RwLock<Vec<AnchorRepair>>,
 }
 
 impl NoteStore {
@@ -206,6 +223,7 @@ impl NoteStore {
                         Arc::new(Self {
                             notes: RwLock::new(notes),
                             data_dir: data_dir.to_path_buf(),
+                            repairs: RwLock::new(Vec::new()),
                         }),
                         NotesLoad::Loaded,
                     );
@@ -232,6 +250,7 @@ impl NoteStore {
             Arc::new(Self {
                 notes: RwLock::new(BTreeMap::new()),
                 data_dir: data_dir.to_path_buf(),
+                repairs: RwLock::new(Vec::new()),
             }),
             outcome,
         )
@@ -461,12 +480,36 @@ impl NoteStore {
         if moved.is_empty() {
             return moved;
         }
+        // D1.3: journal the repair so the notes surface can show what
+        // just moved — take-semantics, never persisted; the retargeted
+        // anchor above is the durable truth.
+        {
+            let at = now_ms();
+            let mut repairs = self.repairs.write().expect("repairs mutex poisoned");
+            for note in &moved {
+                repairs.push(AnchorRepair {
+                    note_id: note.id.clone(),
+                    note_title: note.title.clone(),
+                    from_path: old.to_owned(),
+                    to_path: new.to_owned(),
+                    at_ms: at,
+                });
+            }
+        }
         if let Err(error) = self.save() {
             // The anchor update is in memory; the next successful save
             // persists it. Never fatal to the ingest path.
             tracing::warn!(error = %error, "moved-note anchors could not be persisted yet");
         }
         moved
+    }
+
+    /// D1.3: drain the repair journal — every file-move repair since
+    /// the last call, and empty thereafter. Take-semantics by design:
+    /// each repair is surfaced once, then the note's retargeted anchor
+    /// (its current state) is what the UI shows standing.
+    pub fn take_repairs(&self) -> Vec<AnchorRepair> {
+        std::mem::take(&mut *self.repairs.write().expect("repairs mutex poisoned"))
     }
 
     /// Index (or re-index) one note into the search service. The doc
@@ -1295,6 +1338,117 @@ mod tests {
                 3,
             )
             .is_err());
+    }
+
+    // ---- D1.3: anchor management ----
+
+    /// AC (D1.3): a file move journals one repair per moved note —
+    /// old path, new path, the note it belongs to — and the journal
+    /// is take-semantics: the first drain surfaces it, the second is
+    /// empty (each repair is shown once; the retargeted anchor is the
+    /// standing truth afterwards).
+    #[test]
+    fn apply_file_move_journals_the_repair_drained_once() {
+        let store = store();
+        let service = SearchService::new();
+        store
+            .create(
+                &service,
+                Some("n1".into()),
+                NoteFields {
+                    title: "Invoice".into(),
+                    body: "b".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: file_anchor("~/scans/invoice.pdf"),
+                },
+                1,
+            )
+            .expect("note create");
+
+        // A move of the anchored file journals one repair.
+        let moved = store.apply_file_move(&service, "~/scans/invoice.pdf", "~/2026/invoice.pdf");
+        assert_eq!(moved.len(), 1);
+        let repairs = store.take_repairs();
+        assert_eq!(repairs.len(), 1, "one moved note, one journal entry");
+        assert_eq!(repairs[0].note_id, "n1");
+        assert_eq!(repairs[0].note_title, "Invoice");
+        assert_eq!(repairs[0].from_path, "~/scans/invoice.pdf");
+        assert_eq!(repairs[0].to_path, "~/2026/invoice.pdf");
+
+        // Take-semantics: the drain empties the journal.
+        assert!(
+            store.take_repairs().is_empty(),
+            "a drained repair must not resurface"
+        );
+
+        // A move touching no file anchor journals nothing.
+        store.apply_file_move(&service, "~/unrelated.txt", "~/elsewhere.txt");
+        assert!(store.take_repairs().is_empty());
+    }
+
+    /// AC (D1.3): a re-anchor is a store update — it persists, so a
+    /// fresh store opened from the same data dir (a restart) serves
+    /// the new anchor, never the old one.
+    #[test]
+    fn reanchor_persists_across_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = std::mem::ManuallyDrop::new(dir);
+        let (store, _) = NoteStore::open_at(dir.path());
+        let service = SearchService::new();
+        store
+            .create(
+                &service,
+                Some("n1".into()),
+                NoteFields {
+                    title: "Interview".into(),
+                    body: "b".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: file_anchor("~/media/interview.wav"),
+                },
+                1,
+            )
+            .expect("note create");
+
+        // Re-anchor: file → transcript with an offset.
+        let updated = store
+            .update(
+                &service,
+                "n1",
+                NoteFields {
+                    title: "Interview".into(),
+                    body: "b".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: NoteAnchor::Transcript {
+                        path: "~/media/interview.wav".into(),
+                        start_ms: Some(90_000),
+                    },
+                },
+                2,
+            )
+            .expect("reanchor update");
+        assert_eq!(
+            updated.anchor,
+            NoteAnchor::Transcript {
+                path: "~/media/interview.wav".into(),
+                start_ms: Some(90_000),
+            }
+        );
+
+        // Restart: a fresh store from the same data dir.
+        let (rebooted, load) = NoteStore::open_at(dir.path());
+        assert_eq!(load, NotesLoad::Loaded);
+        let note = rebooted.get("n1").expect("note survives the restart");
+        assert_eq!(
+            note.anchor,
+            NoteAnchor::Transcript {
+                path: "~/media/interview.wav".into(),
+                start_ms: Some(90_000),
+            },
+            "the re-anchored anchor is the standing truth"
+        );
     }
 
     // ---- D1.5: the typed input contract ----

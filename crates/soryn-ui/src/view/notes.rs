@@ -89,11 +89,28 @@ pub struct NoteSummary {
     /// D1.2: the note's editor tags (trimmed, deduped by the store).
     pub tags: Vec<String>,
     pub anchor_kind: NoteAnchorKind,
-    /// The anchor's rendered value (path, query, or transcript path)
-    /// — provenance, shown in list meta and preview.
+    /// The anchor's raw value — path or query — exactly what the
+    /// editor and the anchor panel edit (D1.3). Display decoration
+    /// (transcript offsets) happens at render via `anchor_display`.
     pub anchor_label: String,
+    /// D1.3: the transcript offset, structured; `None` on file and
+    /// search anchors and on transcripts starting at the beginning.
+    pub anchor_start_ms: Option<u64>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+/// D1.3: one file-move repair, drained from the store's journal —
+/// the note whose anchor moved, and both paths. The overlay renders
+/// these as a banner and marks the affected rows; take-semantics
+/// backend-side means each repair shows once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorRepairNotice {
+    pub note_id: String,
+    pub note_title: String,
+    pub from_label: String,
+    pub to_label: String,
+    pub at_ms: u64,
 }
 
 /// The library's state machine: load → browse (filter, sort, select,
@@ -113,6 +130,9 @@ pub struct NotesLibrary {
     search_in_flight: bool,
     search_error: Option<String>,
     selected: Option<String>,
+    /// D1.3: repairs drained from the store's journal — newest last,
+    /// shown as a banner and per-row markers until the session ends.
+    repairs: Vec<AnchorRepairNotice>,
 }
 
 impl NotesLibrary {
@@ -128,6 +148,7 @@ impl NotesLibrary {
             search_in_flight: false,
             search_error: None,
             selected: None,
+            repairs: Vec::new(),
         }
     }
 
@@ -261,6 +282,26 @@ impl NotesLibrary {
         self.search_error = Some(reason);
     }
 
+    /// The store's repair journal landed (D1.3): append what the
+    /// backend drained — take-semantics backend-side means each entry
+    /// is new. A failed fetch is a no-op (the banner lags, never lies).
+    pub fn repairs_landed(&mut self, repairs: Vec<AnchorRepairNotice>) {
+        self.repairs.extend(repairs);
+    }
+
+    /// Every repair surfaced this session, oldest first — the banner.
+    pub fn repairs(&self) -> &[AnchorRepairNotice] {
+        &self.repairs
+    }
+
+    /// The latest repair for a note, if any — the row marker.
+    pub fn repair_for(&self, note_id: &str) -> Option<&AnchorRepairNotice> {
+        self.repairs
+            .iter()
+            .rev()
+            .find(|repair| repair.note_id == note_id)
+    }
+
     /// Select a note by id — an unknown id is ignored (a stale row
     /// press after a refresh is a no-op, not an error).
     pub fn select(&mut self, id: &str) {
@@ -380,6 +421,18 @@ pub fn visible_notes<'a>(
     }
 }
 
+/// The anchor's display text: the raw value, with a transcript's
+/// offset appended — the one decoration `anchor_label` (raw) never
+/// carries. Pure; the shell renders this.
+pub fn anchor_display(note: &NoteSummary) -> String {
+    match (note.anchor_kind, note.anchor_start_ms) {
+        (NoteAnchorKind::Transcript, Some(at_ms)) => {
+            format!("{} @ {at_ms} ms", note.anchor_label)
+        }
+        _ => note.anchor_label.clone(),
+    }
+}
+
 /// A unix-ms timestamp as a UTC `YYYY-MM-DD` date — the list and
 /// preview meta line. Pure (days-from-civil inverse), no timezone
 /// dependency, so tests pin exact dates.
@@ -418,6 +471,7 @@ mod tests {
             tags: Vec::new(),
             anchor_kind: kind,
             anchor_label: format!("{title} anchor"),
+            anchor_start_ms: None,
             created_at_ms: created,
             updated_at_ms: updated,
         }
@@ -634,6 +688,57 @@ mod tests {
         library.notes_loaded(vec![]);
         library.move_selection(-1);
         assert_eq!(library.selected_id(), None);
+    }
+
+    // ---- D1.3: repairs ----
+
+    fn repair(note_id: &str) -> AnchorRepairNotice {
+        AnchorRepairNotice {
+            note_id: note_id.to_string(),
+            note_title: "Invoice".to_string(),
+            from_label: "~/scans/invoice.pdf".to_string(),
+            to_label: "~/2026/invoice.pdf".to_string(),
+            at_ms: 1_700_000_400_000,
+        }
+    }
+
+    #[test]
+    fn repairs_land_and_mark_their_notes() {
+        let mut library = NotesLibrary::new();
+        library.notes_loaded(fixture());
+        assert!(library.repairs().is_empty());
+        assert!(library.repair_for("n1").is_none());
+
+        library.repairs_landed(vec![repair("n1")]);
+        assert_eq!(library.repairs().len(), 1);
+        let marked = library.repair_for("n1").expect("the moved note");
+        assert_eq!(marked.from_label, "~/scans/invoice.pdf");
+        assert_eq!(marked.to_label, "~/2026/invoice.pdf");
+        assert!(
+            library.repair_for("n2").is_none(),
+            "only the moved note is marked"
+        );
+
+        // A later drain appends (take-semantics backend-side: every
+        // entry is new); the marker follows the latest entry.
+        library.repairs_landed(vec![repair("n1")]);
+        assert_eq!(library.repairs().len(), 2);
+        assert_eq!(
+            library.repair_for("n1").map(|r| r.to_label.as_str()),
+            Some("~/2026/invoice.pdf")
+        );
+    }
+
+    #[test]
+    fn repairs_survive_a_list_refresh() {
+        // A refresh (edit → reload) must not erase the session's
+        // repair surface — the marker and banner outlive reloads.
+        let mut library = NotesLibrary::new();
+        library.notes_loaded(fixture());
+        library.repairs_landed(vec![repair("n1")]);
+        library.notes_loaded(fixture());
+        assert_eq!(library.repairs().len(), 1);
+        assert!(library.repair_for("n1").is_some());
     }
 
     #[test]
