@@ -272,6 +272,16 @@ impl Drop for SuspendToken {
 mod tests {
     use super::*;
 
+    /// The guard is one process-wide tripwire and libtest runs tests in
+    /// parallel threads of one process, so every armed section holds
+    /// this lock: armed sections serialize, classifier-only tests (no
+    /// arm) stay parallel.
+    static AUDIT_LOCK: Mutex<()> = Mutex::new(());
+
+    fn audit_lock() -> std::sync::MutexGuard<'static, ()> {
+        AUDIT_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     #[test]
     fn loopback_literals_classify_local() {
         assert!(classify("127.0.0.1", 8080));
@@ -310,7 +320,11 @@ mod tests {
         // A process that never armed the audit (production, every
         // non-audit CI job): the funnel hands back Unaudited and no
         // counter moves. Enforcement must never leak into a run that
-        // did not ask for it.
+        // did not ask for it. The counter is process-wide and only
+        // `arm()` clears it, so under the audit lock we reset it
+        // through an arm/verdict pair — then disarm and dial.
+        let _lock = audit_lock();
+        EgressGuard::arm().expect("guard arms").verdict();
         assert_eq!(guarded_dial("93.184.216.34", 443), DialDecision::Unaudited);
         assert_eq!(guarded_dial("localhost", 9000), DialDecision::Unaudited);
         assert_eq!(EgressGuard::dials_observed(), 0);
@@ -320,6 +334,7 @@ mod tests {
     fn armed_guard_blocks_public_dial_and_records_it() {
         // The deliberate-violation contract, at the unit level: an
         // armed guard refuses a public dial and records the endpoint.
+        let _lock = audit_lock();
         let guard = EgressGuard::arm().expect("guard arms");
         assert_eq!(guarded_dial("93.184.216.34", 443), DialDecision::Refused);
         assert_eq!(guarded_dial("example.com", 8080), DialDecision::Refused);
@@ -337,6 +352,7 @@ mod tests {
     fn armed_guard_allows_and_counts_local_dials() {
         // Loopback and localhost pass under enforcement — the lab
         // sidecar's and the broker's documented local transports.
+        let _lock = audit_lock();
         let guard = EgressGuard::arm().expect("guard arms");
         assert_eq!(guarded_dial("127.0.0.1", 9001), DialDecision::LocalAllowed);
         assert_eq!(guarded_dial("localhost", 9001), DialDecision::LocalAllowed);
@@ -351,21 +367,33 @@ mod tests {
         // lets the dial through (the fixture's egress attempt must be
         // able to run), and enforcement is back the instant the
         // closure ends — after which the next public dial trips.
+        let _lock = audit_lock();
         let guard = EgressGuard::arm().expect("guard arms");
         let dialed = guard.suspend(|| guarded_dial("93.184.216.34", 443));
         assert_eq!(dialed, DialDecision::Unaudited, "suspended = unobserved");
-        assert_eq!(EgressGuard::dials_observed(), 0, "no dial is counted under suspension");
+        assert_eq!(
+            EgressGuard::dials_observed(),
+            0,
+            "no dial is counted under suspension"
+        );
         assert_eq!(guarded_dial("93.184.216.34", 443), DialDecision::Refused);
-        assert_eq!(guard.verdict(), EgressVerdict::Violation(EgressEvent {
-            host: "93.184.216.34".to_string(),
-            port: 443,
-        }));
+        assert_eq!(
+            guard.verdict(),
+            EgressVerdict::Violation(EgressEvent {
+                host: "93.184.216.34".to_string(),
+                port: 443,
+            })
+        );
     }
 
     #[test]
     fn double_arm_is_refused_and_disarm_via_verdict_restores_it() {
+        let _lock = audit_lock();
         let guard = EgressGuard::arm().expect("first arm");
-        assert!(EgressGuard::arm().is_err(), "a second arm in one process is refused");
+        assert!(
+            EgressGuard::arm().is_err(),
+            "a second arm in one process is refused"
+        );
         assert_eq!(guard.verdict(), EgressVerdict::Clean);
         let rearm = EgressGuard::arm().expect("verdict disarmed the guard");
         assert_eq!(rearm.verdict(), EgressVerdict::Clean);
@@ -374,6 +402,7 @@ mod tests {
     #[test]
     fn violation_message_is_bounded() {
         // A hostile endpoint string cannot balloon the audit report.
+        let _lock = audit_lock();
         let guard = EgressGuard::arm().expect("guard arms");
         assert_eq!(guarded_dial(&"a".repeat(10_000), 1), DialDecision::Refused);
         match guard.verdict() {
