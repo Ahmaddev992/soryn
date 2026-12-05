@@ -20,7 +20,7 @@ use soryn_core::{CoreError, Intent, Planner, Principal};
 use super::{
     parameter_prompt, parse_chat_response, parse_index_health, parse_ocr_lines,
     parse_search_response, parse_vision_answer, BackendError, BackendFuture, ChatResponse,
-    PaletteCapabilityState, PermissionState, PlanPreviewSnapshot, PlanPreviewStep,
+    NoteSaveOutcome, PaletteCapabilityState, PermissionState, PlanPreviewSnapshot, PlanPreviewStep,
     PluginCatalogSnapshot, PluginInstallOutcome, SearchRequest, SearchResponse, ShellBackend,
     TierStateSnapshot,
 };
@@ -1797,10 +1797,41 @@ fn note_summary(note: soryn_ai::Note) -> crate::view::notes::NoteSummary {
         id: note.id,
         title: note.title,
         body: note.body,
+        tags: note.tags,
         anchor_kind,
         anchor_label,
         created_at_ms: note.created_at_ms,
         updated_at_ms: note.updated_at_ms,
+    }
+}
+
+/// D1.2: the editor draft's anchor as the store's type. A new note
+/// must be anchored (the store has no unanchored variant) — an empty
+/// value falls back to a file anchor on the note title so the store's
+/// own validation sees a well-formed anchor and the typed rejection,
+/// if any, names the real problem. Transcripts start without an
+/// offset; picking the exact moment is D1.3's anchor management.
+fn editor_anchor(draft: &crate::view::note_editor::NoteDraft) -> soryn_ai::NoteAnchor {
+    use crate::view::notes::NoteAnchorKind;
+    match draft.anchor_kind {
+        NoteAnchorKind::File => soryn_ai::NoteAnchor::File {
+            path: if draft.anchor_value.trim().is_empty() {
+                draft.title.clone()
+            } else {
+                draft.anchor_value.clone()
+            },
+        },
+        NoteAnchorKind::Search => soryn_ai::NoteAnchor::Search {
+            query: if draft.anchor_value.trim().is_empty() {
+                draft.title.clone()
+            } else {
+                draft.anchor_value.clone()
+            },
+        },
+        NoteAnchorKind::Transcript => soryn_ai::NoteAnchor::Transcript {
+            path: draft.anchor_value.clone(),
+            start_ms: None,
+        },
     }
 }
 
@@ -1817,6 +1848,175 @@ impl ShellBackend for CoreBackend {
                 reason: "notes store not attached to the shell backend".to_string(),
             })?;
             Ok(store.list().into_iter().map(note_summary).collect())
+        })
+    }
+
+    /// D1.2: create from the editor's draft. The store's validation
+    /// is the typed gate — empty title/body and malformed anchors
+    /// come back as typed errors the editor surfaces verbatim; the
+    /// note must be anchored (the store has no unanchored variant).
+    fn notes_create(
+        &self,
+        draft: crate::view::note_editor::NoteDraft,
+    ) -> BackendFuture<crate::view::notes::NoteSummary> {
+        let search = self.search.clone();
+        let notes = self.notes.clone();
+        Box::pin(async move {
+            let store = notes.ok_or_else(|| BackendError::Unavailable {
+                reason: "notes store not attached to the shell backend".to_string(),
+            })?;
+            let service = search.ok_or_else(|| BackendError::Unavailable {
+                reason: "search service not attached to the shell backend".to_string(),
+            })?;
+            let anchor = editor_anchor(&draft);
+            let note = store
+                .create(
+                    &service,
+                    None,
+                    soryn_ai::NoteFields {
+                        title: draft.title,
+                        body: draft.body,
+                        tags: draft.tags,
+                        // A new note starts uncategorized.
+                        notebook: None,
+                        anchor,
+                    },
+                    crate::view::usage::now_ms(),
+                )
+                .map_err(|e| BackendError::CapabilityFailed {
+                    capability: soryn_ai::NOTES_CAPABILITY.to_string(),
+                    message: e.to_string(),
+                })?;
+            Ok(note_summary(note))
+        })
+    }
+
+    /// D1.2: save an edit under optimistic concurrency. The editor's
+    /// base stamp is compared to the store's copy before anything is
+    /// written — a mismatch answers the typed conflict with the
+    /// store's current note and writes nothing.
+    fn notes_update(
+        &self,
+        id: String,
+        base_updated_at_ms: u64,
+        draft: crate::view::note_editor::NoteDraft,
+    ) -> BackendFuture<NoteSaveOutcome> {
+        let search = self.search.clone();
+        let notes = self.notes.clone();
+        Box::pin(async move {
+            let store = notes.ok_or_else(|| BackendError::Unavailable {
+                reason: "notes store not attached to the shell backend".to_string(),
+            })?;
+            let service = search.ok_or_else(|| BackendError::Unavailable {
+                reason: "search service not attached to the shell backend".to_string(),
+            })?;
+            let current = store
+                .get(&id)
+                .ok_or_else(|| BackendError::CapabilityFailed {
+                    capability: soryn_ai::NOTES_CAPABILITY.to_string(),
+                    message: format!("note `{id}` no longer exists — it may have been deleted"),
+                })?;
+            if current.updated_at_ms != base_updated_at_ms {
+                return Ok(NoteSaveOutcome::Conflict(note_summary(current)));
+            }
+            let note = store
+                .update(
+                    &service,
+                    &id,
+                    soryn_ai::NoteFields {
+                        title: draft.title,
+                        body: draft.body,
+                        tags: draft.tags,
+                        // The editor edits text only — anchor and
+                        // notebook are preserved from the store's
+                        // copy (their surfaces own them).
+                        notebook: current.notebook.clone(),
+                        anchor: current.anchor.clone(),
+                    },
+                    // Strictly past the stored stamp: two saves in the
+                    // same millisecond must not look like one — a stale
+                    // base would otherwise silently overwrite.
+                    crate::view::usage::now_ms().max(current.updated_at_ms + 1),
+                )
+                .map_err(|e| BackendError::CapabilityFailed {
+                    capability: soryn_ai::NOTES_CAPABILITY.to_string(),
+                    message: e.to_string(),
+                })?;
+            Ok(NoteSaveOutcome::Saved(note_summary(note)))
+        })
+    }
+
+    /// D1.2: delete and hand back exactly what was deleted — the undo
+    /// buffer's payload. Unknown ids are the store's typed errors.
+    fn notes_delete(&self, id: String) -> BackendFuture<crate::view::note_editor::DeletedNote> {
+        let search = self.search.clone();
+        let notes = self.notes.clone();
+        Box::pin(async move {
+            let store = notes.ok_or_else(|| BackendError::Unavailable {
+                reason: "notes store not attached to the shell backend".to_string(),
+            })?;
+            let service = search.ok_or_else(|| BackendError::Unavailable {
+                reason: "search service not attached to the shell backend".to_string(),
+            })?;
+            let note = store
+                .delete(&service, &id)
+                .map_err(|e| BackendError::CapabilityFailed {
+                    capability: soryn_ai::NOTES_CAPABILITY.to_string(),
+                    message: e.to_string(),
+                })?;
+            Ok(crate::view::note_editor::DeletedNote {
+                id: note.id,
+                title: note.title,
+                body: note.body,
+                tags: note.tags,
+                notebook: note.notebook,
+                created_at_ms: note.created_at_ms,
+                // The anchor as the store's own serde value — the
+                // restore hands it back untouched.
+                anchor_json: serde_json::to_value(note.anchor).expect("a note anchor serializes"),
+            })
+        })
+    }
+
+    /// D1.2: undo a delete — recreate the note verbatim: same id,
+    /// same anchor, original created stamp. A duplicate id (the note
+    /// re-appeared meanwhile) is a typed failure; the buffer survives.
+    fn notes_restore(
+        &self,
+        deleted: crate::view::note_editor::DeletedNote,
+    ) -> BackendFuture<crate::view::notes::NoteSummary> {
+        let search = self.search.clone();
+        let notes = self.notes.clone();
+        Box::pin(async move {
+            let store = notes.ok_or_else(|| BackendError::Unavailable {
+                reason: "notes store not attached to the shell backend".to_string(),
+            })?;
+            let service = search.ok_or_else(|| BackendError::Unavailable {
+                reason: "search service not attached to the shell backend".to_string(),
+            })?;
+            let anchor: soryn_ai::NoteAnchor = serde_json::from_value(deleted.anchor_json.clone())
+                .map_err(|e| BackendError::CapabilityFailed {
+                    capability: soryn_ai::NOTES_CAPABILITY.to_string(),
+                    message: format!("the deleted note's anchor did not restore: {e}"),
+                })?;
+            let note = store
+                .create(
+                    &service,
+                    Some(deleted.id.clone()),
+                    soryn_ai::NoteFields {
+                        title: deleted.title,
+                        body: deleted.body,
+                        tags: deleted.tags,
+                        notebook: deleted.notebook.clone(),
+                        anchor,
+                    },
+                    deleted.created_at_ms,
+                )
+                .map_err(|e| BackendError::CapabilityFailed {
+                    capability: soryn_ai::NOTES_CAPABILITY.to_string(),
+                    message: e.to_string(),
+                })?;
+            Ok(note_summary(note))
         })
     }
 
@@ -3163,13 +3363,15 @@ mod tests {
             .create(
                 &service,
                 Some("n1".into()),
-                "Invoice follow-up".into(),
-                "check the total".into(),
-                soryn_ai::NoteAnchor::File {
-                    path: "~/scans/invoice.pdf".into(),
+                soryn_ai::NoteFields {
+                    title: "Invoice follow-up".into(),
+                    body: "check the total".into(),
+                    tags: Vec::new(),
+                    notebook: None,
+                    anchor: soryn_ai::NoteAnchor::File {
+                        path: "~/scans/invoice.pdf".into(),
+                    },
                 },
-                vec![],
-                None,
                 1_700_000_000_000,
             )
             .expect("create");
@@ -3177,14 +3379,16 @@ mod tests {
             .create(
                 &service,
                 Some("n2".into()),
-                "Standup".into(),
-                "weekly notes".into(),
-                soryn_ai::NoteAnchor::Transcript {
-                    path: "~/media/interview.wav".into(),
-                    start_ms: Some(90_000),
+                soryn_ai::NoteFields {
+                    title: "Standup".into(),
+                    body: "weekly notes".into(),
+                    tags: Vec::new(),
+                    notebook: None,
+                    anchor: soryn_ai::NoteAnchor::Transcript {
+                        path: "~/media/interview.wav".into(),
+                        start_ms: Some(90_000),
+                    },
                 },
-                vec![],
-                None,
                 1_700_000_001_000,
             )
             .expect("create other");
@@ -3220,6 +3424,192 @@ mod tests {
         assert!(
             matches!(error, BackendError::Unavailable { .. }),
             "a missing store is a typed unavailable, got: {error}"
+        );
+    }
+
+    /// D1.2: the editor draft as the backend receives it — tags
+    /// normalized by the view-model's `parse_tags`.
+    fn editor_draft(title: &str, body: &str, tags: &str) -> crate::view::note_editor::NoteDraft {
+        crate::view::note_editor::NoteDraft {
+            title: title.to_string(),
+            body: body.to_string(),
+            tags: crate::view::note_editor::parse_tags(tags),
+            anchor_kind: crate::view::notes::NoteAnchorKind::File,
+            anchor_value: "~/scans/invoice.pdf".to_string(),
+        }
+    }
+
+    fn notes_backend() -> (CoreBackend, Arc<soryn_ai::NoteStore>) {
+        let _index_dir = soryn_index_dir_guard();
+        let service = Arc::new(soryn_ai::SearchService::new());
+        let mut backend = backend_with_service(Arc::clone(&service));
+        backend.with_search(Arc::clone(&service));
+        let (store, load) =
+            soryn_ai::NoteStore::open_at(soryn_ai::SearchService::default_data_dir().as_path());
+        assert_eq!(load, soryn_ai::NotesLoad::Absent);
+        backend.with_notes(store.clone());
+        (backend, store)
+    }
+
+    /// D1.2 acceptance (golden, backend leg): the editor's typed
+    /// content is byte-identical through create → store → summary →
+    /// update — unicode, newlines, tabs, and the messy tag draft
+    /// included; the tags come back exactly as `parse_tags`
+    /// normalized them (the editor's and the store's normalizations
+    /// are pinned identical).
+    #[test]
+    fn note_editor_round_trips_content_byte_identically_through_the_store() {
+        const TITLE: &str = "Résumé — invoices 明细";
+        const BODY: &str = "line one\n\nline three\t(tabbed) — ✓";
+        const TAGS: &str = "  invoices , march , invoices , 明细 ";
+
+        let (backend, _store) = notes_backend();
+
+        // Create from the editor's draft: the summary is the exact
+        // typed bytes.
+        let created = pollster::block_on(backend.notes_create(editor_draft(TITLE, BODY, TAGS)))
+            .expect("created");
+        assert_eq!(created.title, TITLE);
+        assert_eq!(created.body, BODY);
+        assert_eq!(
+            created.tags,
+            crate::view::note_editor::parse_tags(TAGS),
+            "the store's normalization and the editor's parse_tags agree"
+        );
+
+        // Save an edit on the fresh base: the round trip is again
+        // byte-exact.
+        let edited_body = format!("{BODY}\nappended — ✓");
+        let saved = pollster::block_on(backend.notes_update(
+            created.id.clone(),
+            created.updated_at_ms,
+            editor_draft(TITLE, &edited_body, TAGS),
+        ))
+        .expect("saved");
+        match saved {
+            NoteSaveOutcome::Saved(note) => {
+                assert_eq!(note.body, edited_body);
+                assert!(note.updated_at_ms >= created.updated_at_ms);
+            }
+            NoteSaveOutcome::Conflict(_) => panic!("a fresh base never conflicts"),
+        }
+    }
+
+    /// D1.2: a stale base answers the typed conflict carrying the
+    /// store's current copy and writes nothing; the overwrite re-based
+    /// on the conflict's stamp lands.
+    #[test]
+    fn note_editor_conflict_is_typed_and_the_rebased_overwrite_lands() {
+        let (backend, _store) = notes_backend();
+        let created =
+            pollster::block_on(backend.notes_create(editor_draft("t", "b", ""))).expect("created");
+
+        // The store's copy moves under the editor (a scripted change
+        // through the same backend).
+        pollster::block_on(backend.notes_update(
+            created.id.clone(),
+            created.updated_at_ms,
+            editor_draft("t", "theirs", ""),
+        ))
+        .expect("the scripted change landed");
+
+        // The editor's now-stale save: a typed conflict with the
+        // store's copy — never a silent overwrite.
+        let stale = pollster::block_on(backend.notes_update(
+            created.id.clone(),
+            created.updated_at_ms,
+            editor_draft("t", "mine", ""),
+        ))
+        .expect("the answer");
+        match stale {
+            NoteSaveOutcome::Conflict(ref theirs) => {
+                assert_eq!(theirs.body, "theirs");
+                assert!(theirs.updated_at_ms > created.updated_at_ms);
+            }
+            NoteSaveOutcome::Saved(_) => panic!("a stale base must not overwrite"),
+        }
+
+        // Keep mine, re-based on the conflict's stamp: it lands.
+        let rebased = pollster::block_on(backend.notes_update(
+            created.id.clone(),
+            stale_conflict_stamp(&stale),
+            editor_draft("t", "mine", ""),
+        ))
+        .expect("rebased save");
+        assert!(matches!(rebased, NoteSaveOutcome::Saved(ref note) if note.body == "mine"));
+    }
+
+    fn stale_conflict_stamp(outcome: &NoteSaveOutcome) -> u64 {
+        match outcome {
+            NoteSaveOutcome::Conflict(theirs) | NoteSaveOutcome::Saved(theirs) => {
+                theirs.updated_at_ms
+            }
+        }
+    }
+
+    /// D1.2 acceptance (delete & undo, backend leg): the delete hands
+    /// back exactly what was deleted; the restore recreates the note
+    /// verbatim — same id, anchor, and created stamp — and a second
+    /// restore is a typed duplicate-id failure (the buffer survives
+    /// in the view-model).
+    #[test]
+    fn note_editor_delete_returns_the_note_and_restore_recreates_it_verbatim() {
+        let (backend, store) = notes_backend();
+        let created = pollster::block_on(backend.notes_create(editor_draft(
+            "Remember this",
+            "A body worth keeping",
+            " invoices , march ",
+        )))
+        .expect("created");
+
+        let deleted =
+            pollster::block_on(backend.notes_delete(created.id.clone())).expect("deleted");
+        assert_eq!(deleted.id, created.id);
+        assert_eq!(deleted.title, "Remember this");
+        assert_eq!(deleted.body, "A body worth keeping");
+        assert_eq!(
+            deleted.tags,
+            vec!["invoices".to_string(), "march".to_string()]
+        );
+        assert_eq!(deleted.created_at_ms, created.created_at_ms);
+        assert_eq!(deleted.anchor_json["kind"], "file");
+        assert!(store.get(&created.id).is_none(), "the note left the store");
+
+        // The undo: verbatim.
+        let restored =
+            pollster::block_on(backend.notes_restore(deleted.clone())).expect("restored");
+        assert_eq!(restored.id, created.id);
+        assert_eq!(restored.title, deleted.title);
+        assert_eq!(restored.body, deleted.body);
+        assert_eq!(restored.tags, deleted.tags);
+        assert_eq!(restored.created_at_ms, deleted.created_at_ms);
+        assert_eq!(restored.anchor_label, "~/scans/invoice.pdf");
+
+        // A second restore is the store's typed duplicate — the undo
+        // buffer surviving is the view-model's job; the backend must
+        // fail loudly, never silently no-op.
+        let error = pollster::block_on(backend.notes_restore(deleted)).unwrap_err();
+        assert!(
+            matches!(error, BackendError::CapabilityFailed { .. }),
+            "a duplicate restore is typed, got: {error}"
+        );
+    }
+
+    /// D1.2: an edit of a note deleted underneath the editor is a
+    /// typed failure naming the situation — never a silent loss of
+    /// the draft.
+    #[test]
+    fn note_editor_update_of_a_missing_note_fails_typed() {
+        let (backend, _store) = notes_backend();
+        let error = pollster::block_on(backend.notes_update(
+            "no-such-note".into(),
+            0,
+            editor_draft("t", "b", ""),
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(error, BackendError::CapabilityFailed { .. }),
+            "a missing note is typed, got: {error}"
         );
     }
 
@@ -5200,13 +5590,15 @@ mod tests {
             .create(
                 service,
                 Some("privacy-test-note".to_string()),
-                "Remember this".to_string(),
-                "A body worth keeping".to_string(),
-                soryn_ai::NoteAnchor::File {
-                    path: "~/scans/invoice-2024-002.pdf".to_string(),
+                soryn_ai::NoteFields {
+                    title: "Remember this".to_string(),
+                    body: "A body worth keeping".to_string(),
+                    tags: Vec::new(),
+                    notebook: None,
+                    anchor: soryn_ai::NoteAnchor::File {
+                        path: "~/scans/invoice-2024-002.pdf".to_string(),
+                    },
                 },
-                vec![],
-                None,
                 0,
             )
             .expect("note created");
@@ -5325,13 +5717,15 @@ mod tests {
             .create(
                 service,
                 None,
-                "Follow up".to_string(),
-                "Ask about the invoice total".to_string(),
-                soryn_ai::NoteAnchor::Search {
-                    query: "invoice".to_string(),
+                soryn_ai::NoteFields {
+                    title: "Follow up".to_string(),
+                    body: "Ask about the invoice total".to_string(),
+                    tags: Vec::new(),
+                    notebook: None,
+                    anchor: soryn_ai::NoteAnchor::Search {
+                        query: "invoice".to_string(),
+                    },
                 },
-                vec![],
-                None,
                 0,
             )
             .expect("note created");

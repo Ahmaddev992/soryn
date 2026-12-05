@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use soryn_ai::ingest::{spawn, IngestConfig};
-use soryn_ai::{IndexLoad, SearchService};
+use soryn_ai::{IndexLoad, NoteFields, SearchService};
 use soryn_fsevents::event::{FileEvent, WatchRequest};
 use soryn_fsevents::source::{BrokerSource, FileEventSource, ScriptedSource, UnavailableSource};
 
@@ -153,13 +153,15 @@ async fn anchored_note_follows_its_file_through_the_ingest_loop() {
         .create(
             &service,
             Some("n1".into()),
-            "Total check".into(),
-            "verify 1500 against the March statement".into(),
-            soryn_ai::NoteAnchor::File {
-                path: old_path.to_string_lossy().to_string(),
+            NoteFields {
+                title: "Total check".into(),
+                body: "verify 1500 against the March statement".into(),
+                tags: vec![],
+                notebook: None,
+                anchor: soryn_ai::NoteAnchor::File {
+                    path: old_path.to_string_lossy().to_string(),
+                },
             },
-            vec![],
-            None,
             1,
         )
         .expect("note create");
@@ -234,13 +236,15 @@ async fn rename_without_previous_path_does_not_move_anchors() {
         .create(
             &service,
             Some("n1".into()),
-            "Ledger note".into(),
-            "keep an eye on the totals".into(),
-            soryn_ai::NoteAnchor::File {
-                path: old_path.to_string_lossy().to_string(),
+            NoteFields {
+                title: "Ledger note".into(),
+                body: "keep an eye on the totals".into(),
+                tags: vec![],
+                notebook: None,
+                anchor: soryn_ai::NoteAnchor::File {
+                    path: old_path.to_string_lossy().to_string(),
+                },
             },
-            vec![],
-            None,
             1,
         )
         .expect("note create");

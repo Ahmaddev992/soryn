@@ -425,7 +425,7 @@ pub fn note_from_markdown(text: &str) -> Result<Note, NotesMarkdownError> {
 mod tests {
     use super::*;
     use crate::capability::SearchService;
-    use crate::notes::NoteStore;
+    use crate::notes::{NoteFields, NoteStore};
 
     /// A deterministic test key — fixture material, not entropy (the
     /// settings-transfer tests' convention).
@@ -527,11 +527,13 @@ mod tests {
                 .create(
                     &service,
                     Some(note.id.clone()),
-                    note.title.clone(),
-                    note.body.clone(),
-                    note.anchor.clone(),
-                    note.tags.clone(),
-                    note.notebook.clone(),
+                    NoteFields {
+                        title: note.title.clone(),
+                        body: note.body.clone(),
+                        tags: note.tags.clone(),
+                        notebook: note.notebook.clone(),
+                        anchor: note.anchor.clone(),
+                    },
                     note.created_at_ms,
                 )
                 .expect("create fixture note");

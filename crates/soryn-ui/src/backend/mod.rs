@@ -328,6 +328,15 @@ pub enum BackendError {
     PermissionRevoked { subject: String },
 }
 
+/// D1.2: the outcome of an editor save — the note as stored, or a
+/// typed conflict carrying the store's current copy (the editor's
+/// optimistic base no longer matches; nothing was overwritten).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteSaveOutcome {
+    Saved(crate::view::notes::NoteSummary),
+    Conflict(crate::view::notes::NoteSummary),
+}
+
 /// One permission grant row (D6.3): a subject's remembered approval,
 /// revocation tombstone, or open prompt, as the settings surface
 /// renders it. `status` is `granted`, `revoked`, or `prompt-open` —
@@ -715,6 +724,39 @@ pub trait ShellBackend: Send + Sync {
     /// never a silent empty library. A local read, never a network
     /// call.
     fn notes_list(&self) -> BackendFuture<Vec<crate::view::notes::NoteSummary>>;
+
+    /// D1.2 — create a note from the editor's draft. The store's own
+    /// validation is the typed gate (empty title/body, malformed
+    /// anchor); the shell surfaces the reason and keeps the draft.
+    fn notes_create(
+        &self,
+        draft: crate::view::note_editor::NoteDraft,
+    ) -> BackendFuture<crate::view::notes::NoteSummary>;
+
+    /// D1.2 — save an edited note with optimistic concurrency: the
+    /// editor's base `updated_at_ms` is compared to the store's copy
+    /// before anything is written. A mismatch answers
+    /// [`NoteSaveOutcome::Conflict`] with the store's current note —
+    /// nothing is overwritten silently.
+    fn notes_update(
+        &self,
+        id: String,
+        base_updated_at_ms: u64,
+        draft: crate::view::note_editor::NoteDraft,
+    ) -> BackendFuture<NoteSaveOutcome>;
+
+    /// D1.2 — delete the note and return it as the undo buffer's
+    /// payload. Unknown ids are typed errors; the note in the answer
+    /// is exactly what was deleted.
+    fn notes_delete(&self, id: String) -> BackendFuture<crate::view::note_editor::DeletedNote>;
+
+    /// D1.2 — undo a delete: recreate the note verbatim (same id,
+    /// same anchor, original created stamp). A duplicate id is a
+    /// typed failure and the buffer survives.
+    fn notes_restore(
+        &self,
+        deleted: crate::view::note_editor::DeletedNote,
+    ) -> BackendFuture<crate::view::notes::NoteSummary>;
 
     /// D1.1 — the notes library's full-text search: the same
     /// `search.query` capability the search pane drives, scoped to
