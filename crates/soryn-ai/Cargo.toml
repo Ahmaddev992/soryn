@@ -33,6 +33,11 @@ pollster.workspace = true
 # Model acquisition (D5.6): SHA-256 verification of downloaded models.
 # Always compiled — verification must exist even when nothing downloads.
 sha2 = "0.10"
+# D1.7: the signed notes snippet rides the same Ed25519 discipline the
+# settings export and saved-search snippets use (one machine-local key,
+# one trust story). Hex encodes the key and signature on the wire.
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"
 
 # Opt-in network fetch for model acquisition. Never on by default: the
 # default build has zero model downloads and no HTTP client, keeping CI

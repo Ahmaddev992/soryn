@@ -27,7 +27,9 @@
 //!
 //! Everything here is machine-local: notes live in the data directory,
 //! export rides the signed settings transfer as verbatim records (the
-//! audit-trail pattern), and no path touches the network.
+//! audit-trail pattern) plus the focused signed snippet and markdown
+//! interchange of [`crate::notes_transfer`] (D1.7), and no path touches
+//! the network.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -109,6 +111,16 @@ pub struct Note {
     /// pure and deterministic for tests).
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    /// User tags. Normalized on entry (trimmed; an empty tag is a typed
+    /// rejection) so export, markdown, and search all see one shape.
+    /// Serde-defaulted: a stored note from before D1.2 loads unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// The notebook this note belongs to, if any — the scoping unit for
+    /// per-notebook export (D1.7). `None` is the uncategorized notebook.
+    /// Serde-defaulted for the same backward-compatibility reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notebook: Option<String>,
 }
 
 impl Note {
@@ -117,15 +129,18 @@ impl Note {
         format!("{NOTE_DOC_SCHEME}{}", self.id)
     }
 
-    /// The full text the note is indexed as: title, body, and the
-    /// anchor's rendered text.
+    /// The full text the note is indexed as: title, body, the tags,
+    /// and the anchor's rendered text (a tag is searchable text —
+    /// finding a note by its tag is the point of tagging it).
     fn indexed_text(&self) -> String {
-        format!(
-            "{}\n{}\n{}",
-            self.title,
-            self.body,
-            self.anchor.indexed_text()
-        )
+        let mut text = format!("{}\n{}", self.title, self.body);
+        if !self.tags.is_empty() {
+            text.push('\n');
+            text.push_str(&self.tags.join(" "));
+        }
+        text.push('\n');
+        text.push_str(&self.anchor.indexed_text());
+        text
     }
 }
 
@@ -245,6 +260,9 @@ impl NoteStore {
     /// Create a note. The id may be supplied (tests, imports) or
     /// generated; a duplicate id is a typed error, never an overwrite.
     /// Indexes the note and persists the store before returning.
+    // The note fields are flat by design (create mirrors update); a
+    // params struct would only move the count.
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
         service: &SearchService,
@@ -252,11 +270,15 @@ impl NoteStore {
         title: String,
         body: String,
         anchor: NoteAnchor,
+        tags: Vec<String>,
+        notebook: Option<String>,
         now_ms: u64,
     ) -> AiResult<Note> {
         validate_title(&title)?;
         validate_body(&body)?;
         validate_anchor(&anchor)?;
+        let tags = normalize_tags(tags)?;
+        let notebook = normalize_notebook(notebook);
         let id = match id {
             Some(id) => {
                 let id = id.trim().to_owned();
@@ -282,6 +304,8 @@ impl NoteStore {
             title,
             body,
             anchor,
+            tags,
+            notebook,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
@@ -296,6 +320,7 @@ impl NoteStore {
 
     /// Update a note's title, body, and anchor. Unknown ids are typed
     /// errors. Re-indexes (the text may have changed) and persists.
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &self,
         service: &SearchService,
@@ -303,11 +328,15 @@ impl NoteStore {
         title: String,
         body: String,
         anchor: NoteAnchor,
+        tags: Vec<String>,
+        notebook: Option<String>,
         now_ms: u64,
     ) -> AiResult<Note> {
         validate_title(&title)?;
         validate_body(&body)?;
         validate_anchor(&anchor)?;
+        let tags = normalize_tags(tags)?;
+        let notebook = normalize_notebook(notebook);
         let mut notes = self.notes.write().expect("notes mutex poisoned");
         let note = notes
             .get_mut(id)
@@ -315,6 +344,8 @@ impl NoteStore {
         note.title = title;
         note.body = body;
         note.anchor = anchor;
+        note.tags = tags;
+        note.notebook = notebook;
         note.updated_at_ms = now_ms;
         let note = note.clone();
         drop(notes);
@@ -352,6 +383,19 @@ impl NoteStore {
             .read()
             .expect("notes mutex poisoned")
             .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Every note in one notebook, ordered by id — the scoping unit for
+    /// per-notebook export (D1.7). `None` selects the uncategorized
+    /// notes (those whose `notebook` field is `None`).
+    pub fn list_in_notebook(&self, notebook: Option<&str>) -> Vec<Note> {
+        self.notes
+            .read()
+            .expect("notes mutex poisoned")
+            .values()
+            .filter(|note| note.notebook.as_deref() == notebook)
             .cloned()
             .collect()
     }
@@ -461,23 +505,36 @@ impl NoteStore {
     /// machine's own state wins); an unparseable record is skipped
     /// with a log. Returns the count restored. Persists.
     pub fn import_records(&self, service: &SearchService, records: &[Value]) -> usize {
-        let mut restored = 0usize;
-        for record in records {
-            match serde_json::from_value::<Note>(record.clone()) {
-                Ok(note) => {
-                    let mut notes = self.notes.write().expect("notes mutex poisoned");
-                    if notes.contains_key(&note.id) {
-                        continue;
+        let parsed = records
+            .iter()
+            .filter_map(
+                |record| match serde_json::from_value::<Note>(record.clone()) {
+                    Ok(note) => Some(note),
+                    Err(error) => {
+                        tracing::warn!("imported note record skipped: {error}");
+                        None
                     }
-                    notes.insert(note.id.clone(), note.clone());
-                    drop(notes);
-                    self.index_note(service, &note);
-                    restored += 1;
-                }
-                Err(error) => {
-                    tracing::warn!("imported note record skipped: {error}");
-                }
+                },
+            )
+            .collect::<Vec<_>>();
+        self.import_notes(service, &parsed)
+    }
+
+    /// Restore already-typed notes (the verified-snippet path, D1.7).
+    /// Same merge semantics as [`Self::import_records`]: a duplicate id
+    /// keeps the local note, everything else is inserted and indexed.
+    /// Returns the count restored. Persists.
+    pub fn import_notes(&self, service: &SearchService, notes: &[Note]) -> usize {
+        let mut restored = 0usize;
+        for note in notes {
+            let mut notes = self.notes.write().expect("notes mutex poisoned");
+            if notes.contains_key(&note.id) {
+                continue;
             }
+            notes.insert(note.id.clone(), note.clone());
+            drop(notes);
+            self.index_note(service, note);
+            restored += 1;
         }
         if restored == 0 {
             return restored;
@@ -538,6 +595,32 @@ fn validate_anchor(anchor: &NoteAnchor) -> AiResult<()> {
     Ok(())
 }
 
+/// Normalize a tag list on entry: trim each tag, reject a tag that is
+/// empty after trimming (a caller bug, not a value to silently drop),
+/// dedupe exact repeats keeping first occurrence. One function so
+/// create, update, and the capability handler normalize identically.
+fn normalize_tags(tags: Vec<String>) -> AiResult<Vec<String>> {
+    let mut normalized = Vec::with_capacity(tags.len());
+    for tag in tags {
+        let tag = tag.trim().to_owned();
+        if tag.is_empty() {
+            return Err(AiError::InvalidInput("note tag is empty".to_owned()));
+        }
+        if !normalized.contains(&tag) {
+            normalized.push(tag);
+        }
+    }
+    Ok(normalized)
+}
+
+/// Normalize a notebook name on entry: trim; an empty name means "no
+/// notebook" (clearing the notebook is a legitimate update).
+fn normalize_notebook(notebook: Option<String>) -> Option<String> {
+    notebook
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+}
+
 /// The typed input contract for `notes.manage` (D1.5): the `operation`
 /// switch plus the fields every operation reads, and the anchor object
 /// shape `parse_anchor` accepts. Plan validation (`validate_plan`) walks
@@ -575,6 +658,14 @@ pub fn notes_capability_metadata() -> CapabilityMetadata {
             "body": {
                 "type": "string", "required": false,
                 "description": "note body (create/update)"
+            },
+            "tags": {
+                "type": "array", "required": false,
+                "description": "note tags as an array of strings (create/update); trimmed, deduped"
+            },
+            "notebook": {
+                "type": "string", "required": false,
+                "description": "notebook name (create/update); empty or omitted = uncategorized"
             },
             "anchor": {
                 "type": "object", "required": false,
@@ -656,6 +747,24 @@ fn parse_anchor(value: Option<&Value>) -> Result<NoteAnchor, String> {
     }
 }
 
+/// Parse the optional tags array out of capability input: a JSON array
+/// of strings (`"tags": ["invoices", "q3"]`). A non-array or a
+/// non-string member is a typed rejection, never a silent drop.
+fn parse_tags(value: Option<&Value>) -> Result<Vec<String>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "tags must be an array of strings".to_owned())
+            })
+            .collect(),
+        Some(_) => Err("tags must be an array of strings".to_owned()),
+    }
+}
+
 /// One `notes.manage` invocation. Every path answers the note (or the
 /// list) so callers render one shape.
 async fn notes_manage(
@@ -682,8 +791,10 @@ async fn notes_manage(
                 .map(str::to_owned)
                 .ok_or("notes.manage create needs a body")?;
             let anchor = parse_anchor(input.get("anchor"))?;
+            let tags = parse_tags(input.get("tags"))?;
+            let notebook = input["notebook"].as_str().map(str::to_owned);
             let note = store
-                .create(service, id, title, body, anchor, now)
+                .create(service, id, title, body, anchor, tags, notebook, now)
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "note": serde_json::to_value(note).expect("a Note serializes") }))
         }
@@ -703,8 +814,10 @@ async fn notes_manage(
                 .map(str::to_owned)
                 .ok_or("notes.manage update needs a body")?;
             let anchor = parse_anchor(input.get("anchor"))?;
+            let tags = parse_tags(input.get("tags"))?;
+            let notebook = input["notebook"].as_str().map(str::to_owned);
             let note = store
-                .update(service, &id, title, body, anchor, now)
+                .update(service, &id, title, body, anchor, tags, notebook, now)
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "note": serde_json::to_value(note).expect("a Note serializes") }))
         }
@@ -782,6 +895,8 @@ mod tests {
                 "Duplicate invoice".into(),
                 "This is the copy of the March scan".into(),
                 file_anchor("~/scans/invoice.pdf"),
+                vec![],
+                None,
                 1_000,
             )
             .expect("create");
@@ -796,6 +911,8 @@ mod tests {
                 "Duplicate invoice".into(),
                 "Copy of the March scan — verified".into(),
                 file_anchor("~/scans/invoice.pdf"),
+                vec![],
+                None,
                 2_000,
             )
             .expect("update");
@@ -827,6 +944,8 @@ mod tests {
                 "t".into(),
                 "b".into(),
                 file_anchor("~/a.txt"),
+                vec![],
+                None,
                 1,
             )
             .expect("first create");
@@ -836,6 +955,8 @@ mod tests {
             "t".into(),
             "b".into(),
             file_anchor("~/a.txt"),
+            vec![],
+            None,
             2,
         );
         assert!(dup.is_err(), "duplicate id must be typed-rejected");
@@ -846,6 +967,8 @@ mod tests {
                 "t".into(),
                 "b".into(),
                 file_anchor("~/a"),
+                vec![],
+                None,
                 3
             )
             .is_err());
@@ -863,6 +986,8 @@ mod tests {
                 "About the invoice".into(),
                 "check the total".into(),
                 file_anchor("~/docs/invoice.pdf"),
+                vec![],
+                None,
                 1,
             )
             .expect("create");
@@ -873,6 +998,8 @@ mod tests {
                 "About something else".into(),
                 "other file".into(),
                 file_anchor("~/docs/other.pdf"),
+                vec![],
+                None,
                 2,
             )
             .expect("create other");
@@ -907,6 +1034,8 @@ mod tests {
                 "Invoice follow-up".into(),
                 "the duplicate of the March scan needs review".into(),
                 file_anchor("~/scans/invoice.pdf"),
+                vec![],
+                None,
                 1,
             )
             .expect("create");
@@ -942,6 +1071,8 @@ mod tests {
                 "Invoice follow-up".into(),
                 "check the total".into(),
                 file_anchor("~/scans/invoice.pdf"),
+                vec![],
+                None,
                 1,
             )
             .expect("create");
@@ -986,6 +1117,8 @@ mod tests {
                     path: "~/media/standup.mp3".into(),
                     start_ms: Some(753_000),
                 },
+                vec![],
+                None,
                 1,
             )
             .expect("create");
@@ -998,6 +1131,8 @@ mod tests {
                 NoteAnchor::Search {
                     query: "type:invoice total".into(),
                 },
+                vec![],
+                None,
                 2,
             )
             .expect("create search-anchored");
@@ -1065,11 +1200,22 @@ mod tests {
                 "  ".into(),
                 "b".into(),
                 file_anchor("~/a"),
+                vec![],
+                None,
                 1
             )
             .is_err());
         assert!(store
-            .create(&service, None, "t".into(), "".into(), file_anchor("~/a"), 1)
+            .create(
+                &service,
+                None,
+                "t".into(),
+                "".into(),
+                file_anchor("~/a"),
+                vec![],
+                None,
+                2
+            )
             .is_err());
         assert!(store
             .create(
@@ -1078,7 +1224,9 @@ mod tests {
                 "t".into(),
                 "b".into(),
                 NoteAnchor::File { path: " ".into() },
-                1
+                vec![],
+                None,
+                3
             )
             .is_err());
     }

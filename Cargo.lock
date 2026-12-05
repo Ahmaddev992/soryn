@@ -5730,6 +5730,8 @@ dependencies = [
  "candle-nn",
  "candle-transformers",
  "criterion",
+ "ed25519-dalek",
+ "hex",
  "image",
  "ort",
  "pollster",

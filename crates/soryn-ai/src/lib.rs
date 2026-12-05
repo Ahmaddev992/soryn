@@ -62,6 +62,10 @@ pub mod pipeline;
 /// the search service, persisted beside the index, and exported with
 /// the signed settings transfer.
 pub mod notes;
+/// Signed notes snippets and the markdown interchange format (D1.7):
+/// the focused, notebook-scoped export path beside the settings
+/// transfer, and the human-readable round-trip.
+pub mod notes_transfer;
 /// Feature-gated local-LLM planner (D1.1): reuses the chat backend's
 /// Candle stack, so it compiles behind the `chat` feature (which the
 /// `planner` feature implies) — never a separate runtime.
