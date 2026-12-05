@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6a3c36d87e9f594b1e0b0da215d3537602090392b23260b70d561ed907c9d05d # shrinks to anchors = [File { path: "/shared/file.pdf" }]

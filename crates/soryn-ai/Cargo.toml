@@ -50,6 +50,9 @@ features = ["blocking", "rustls-tls"]
 
 [dev-dependencies]
 tokio.workspace = true
+# D1.4: the backlink index's acceptance property test — the index must
+# match the store exactly over random note/anchor graphs.
+proptest = "1"
 # Integration tests drive the capability registry directly (the
 # chat-kill test registers `chat.respond` and invokes it).
 soryn-core = { path = "../soryn-core" }
