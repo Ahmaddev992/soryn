@@ -537,6 +537,23 @@ pub trait ShellBackend: Send + Sync {
     /// outcome line.
     fn import_settings(&self, bytes: Vec<u8>) -> BackendFuture<String>;
 
+    /// D5.5 — export the saved searches (plus their folder
+    /// organization) as signed snippet bytes: the same machine-local
+    /// key and Ed25519-over-canonical-JSON discipline as the settings
+    /// backup, but a focused payload — only the saved-search section
+    /// rides, so sharing a search never shares the rest of the
+    /// settings. The caller writes the bytes to the user-picked
+    /// destination — this call does no dialog I/O.
+    fn export_saved_searches(&self) -> BackendFuture<Vec<u8>>;
+
+    /// D5.5 — import saved searches (D5.5) from picked file bytes:
+    /// verify the signature before anything is applied, then merge the
+    /// carried folders and searches through the store's own
+    /// validation. Every rejection is typed — a mutated, wrong-version,
+    /// or invalid-member snippet is an error and nothing is written.
+    /// The returned summary names what moved.
+    fn import_saved_searches(&self, bytes: Vec<u8>) -> BackendFuture<String>;
+
     /// D2.3 — folder scope management. Each operation goes through the
     /// `folders.manage` capability (the one gate: scope, policy, tier)
     /// and answers the full folder list with the indexer's reported

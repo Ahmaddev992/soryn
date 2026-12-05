@@ -474,6 +474,7 @@ mod tests {
             directory: Some("~/scans".to_string()),
             content_type: Some("document".to_string()),
             after: Some("2026-01-01".to_string()),
+            folder: None,
         }]);
         let submitted = state.run_saved_search("invoices");
         assert_eq!(submitted.as_deref(), Some("invoice total"));
@@ -500,6 +501,7 @@ mod tests {
             directory: None,
             content_type: None,
             after: None,
+            folder: None,
         }]);
         // Same query, no filters → already saved in this exact shape.
         assert!(!state.can_save());

@@ -722,6 +722,59 @@ impl CoreBackend {
         })
     }
 
+    /// D5.5: signed saved-search snippet bytes — the machine's saved
+    /// searches plus their folder organization, signed with the same
+    /// machine-local key the settings backup uses. No dialog I/O here —
+    /// the shell owns the destination path. A snippet carries only the
+    /// saved-search section: sharing a search never shares flags,
+    /// preferences, theme, or the audit trail.
+    pub fn export_saved_searches(&self) -> BackendFuture<Vec<u8>> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            let live = settings.get().await;
+            let key =
+                soryn_core::settings_transfer::load_or_create_settings_key().map_err(|e| {
+                    BackendError::Unavailable {
+                        reason: format!("saved-search export key unavailable: {e}"),
+                    }
+                })?;
+            soryn_core::search_transfer::export_saved_search_snippet_bytes(
+                live.saved_searches(),
+                live.saved_search_folders(),
+                &key,
+                crate::view::usage::now_ms(),
+            )
+            .map_err(|e| BackendError::Unavailable {
+                reason: format!("saved-search export failed: {e}"),
+            })
+        })
+    }
+
+    /// D5.5: verify picked saved-search snippet bytes, then merge what
+    /// they carry. Verify-before-apply is structural — the bytes are
+    /// judged before a snippet value even exists — and the merge runs
+    /// through the store's own validation, so a rejected file (mutated,
+    /// wrong version, or carrying an invalid member) leaves the store
+    /// untouched and arrives only as a typed error. The summary names
+    /// what moved, for the search surface's outcome line.
+    pub fn import_saved_searches(&self, bytes: Vec<u8>) -> BackendFuture<String> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            let snippet = soryn_core::search_transfer::verify_saved_search_snippet_bytes(&bytes)
+                .map_err(|e| BackendError::CapabilityFailed {
+                    capability: "settings.saved_searches".to_string(),
+                    message: e.to_string(),
+                })?;
+            let summary = saved_search_import_summary(&snippet);
+            soryn_core::search_transfer::apply_saved_search_snippet(&settings, snippet)
+                .await
+                .map_err(|e| BackendError::Unavailable {
+                    reason: format!("imported saved searches could not be applied: {e}"),
+                })?;
+            Ok(summary)
+        })
+    }
+
     /// Grant the shell session its scope — the user-approval shortcut for
     /// the shell's own built-ins; plugins and automations get theirs
     /// through the approval flow instead. Stage 8 (D8.1): the shell's
@@ -1011,6 +1064,7 @@ impl ShellBackend for CoreBackend {
                 directory: request.directory.filter(|d| !d.trim().is_empty()),
                 content_type: request.content_type.filter(|t| !t.trim().is_empty()),
                 after: request.after.filter(|a| !a.trim().is_empty()),
+                folder: None,
             };
             // Validation first (blank name/query are typed errors before
             // any file write): the check is input-derived, not
@@ -1421,6 +1475,14 @@ impl ShellBackend for CoreBackend {
         self.import_settings(bytes)
     }
 
+    fn export_saved_searches(&self) -> BackendFuture<Vec<u8>> {
+        self.export_saved_searches()
+    }
+
+    fn import_saved_searches(&self, bytes: Vec<u8>) -> BackendFuture<String> {
+        self.import_saved_searches(bytes)
+    }
+
     fn add_folder(
         &self,
         path: String,
@@ -1687,6 +1749,22 @@ fn settings_import_summary(settings: &soryn_core::Settings) -> String {
         "settings imported · nothing user-configured moved".to_string()
     } else {
         format!("settings imported · {}", parts.join(", "))
+    }
+}
+
+/// D5.5: the one honest line about what a verified snippet import
+/// moved — the counts of searches and folders, never their contents.
+fn saved_search_import_summary(
+    snippet: &soryn_core::search_transfer::SavedSearchSnippet,
+) -> String {
+    if snippet.searches.is_empty() && snippet.folders.is_empty() {
+        "saved searches imported · nothing to move (empty snippet)".to_string()
+    } else {
+        format!(
+            "saved searches imported · {} search(s), {} folder(s)",
+            snippet.searches.len(),
+            snippet.folders.len()
+        )
     }
 }
 
@@ -2974,6 +3052,149 @@ mod tests {
         let _ = pollster::block_on(dest_backend.import_settings(bytes)).unwrap();
         let live = dest_backend.settings.get().await;
         assert_eq!(live.theme(), Some("calm"));
+    }
+
+    // ---- D5.5: saved-search snippets ----
+
+    /// A saved-search fixture for the snippet tests: no filters, the
+    /// folder assignment set per-test (the settings-crate tests'
+    /// `sample_search` convention, scoped to this module).
+    fn sample_ui_search(name: &str, query: &str) -> soryn_core::SavedSearch {
+        soryn_core::SavedSearch {
+            name: name.to_string(),
+            query: query.to_string(),
+            directory: None,
+            content_type: None,
+            after: None,
+            folder: None,
+        }
+    }
+
+    /// D5.5 acceptance (2): a clean snippet round-trips through the
+    /// backend methods — export on one machine, import on another —
+    /// carrying the searches, their folder assignments, and the folder
+    /// order, while the destination's own settings survive the merge.
+    #[tokio::test]
+    async fn saved_search_snippet_round_trips_through_the_backend() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = soryn_core::SettingsStore::open_at(&temp.path().join("soryn.toml"))
+            .expect("fresh store");
+        store
+            .update(|s| {
+                s.create_saved_search_folder("work").expect("create");
+                s.create_saved_search_folder("personal").expect("create");
+                let mut search = sample_ui_search("invoices", "invoice total");
+                search.folder = Some("work".to_string());
+                s.add_saved_search(search).expect("save");
+                s.add_saved_search(sample_ui_search("notes", "type:note"))
+                    .expect("save");
+            })
+            .await
+            .expect("save");
+        let registry = Arc::new(CapabilityRegistry::new());
+        let backend = CoreBackend::with_settings(
+            registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            Arc::new(store),
+        );
+
+        let bytes = {
+            // The export key resolves beside the config file
+            // (`SORYN_CONFIG`); the test points it at a temp dir (the
+            // round-trip test's isolation).
+            let _guard = soryn_config_dir_guard();
+            pollster::block_on(backend.export_saved_searches()).unwrap()
+        };
+
+        // The destination machine: fresh store, its own theme.
+        let dest_temp = tempfile::tempdir().expect("tempdir");
+        let dest = soryn_core::SettingsStore::open_at(&dest_temp.path().join("soryn.toml"))
+            .expect("fresh store");
+        dest.update(|s| s.set_theme("calm")).await.expect("save");
+        let dest_registry = Arc::new(CapabilityRegistry::new());
+        let dest_backend = CoreBackend::with_settings(
+            dest_registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            Arc::new(dest),
+        );
+
+        let summary = pollster::block_on(dest_backend.import_saved_searches(bytes)).unwrap();
+        assert!(
+            summary.contains("2 search(s)") && summary.contains("2 folder(s)"),
+            "summary: {summary}"
+        );
+
+        let live = dest_backend.settings.get().await;
+        assert_eq!(live.saved_search_folders(), ["work", "personal"]);
+        assert_eq!(live.saved_searches().len(), 2);
+        assert_eq!(live.saved_searches()[0].name, "invoices");
+        assert_eq!(live.saved_searches()[0].folder.as_deref(), Some("work"));
+        // The destination's own settings survive the merge — a snippet
+        // composes into them, never replaces them.
+        assert_eq!(live.theme(), Some("calm"));
+    }
+
+    /// D5.5 acceptance (2): a mutated snippet is a typed rejection and
+    /// the destination store is untouched — nothing applied. The same
+    /// Ed25519 transfer path the settings backup uses, pointed at a
+    /// focused payload.
+    #[tokio::test]
+    async fn mutated_saved_search_snippet_is_typed_rejection_and_applies_nothing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = soryn_core::SettingsStore::open_at(&temp.path().join("soryn.toml"))
+            .expect("fresh store");
+        store
+            .update(|s| {
+                s.create_saved_search_folder("work").expect("create");
+                s.add_saved_search(sample_ui_search("invoices", "invoice total"))
+                    .expect("save");
+            })
+            .await
+            .expect("save");
+        let registry = Arc::new(CapabilityRegistry::new());
+        let backend = CoreBackend::with_settings(
+            registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            Arc::new(store),
+        );
+        let bytes = {
+            let _guard = soryn_config_dir_guard();
+            pollster::block_on(backend.export_saved_searches()).unwrap()
+        };
+
+        // Hand-edit the snippet: swap the carried query text.
+        let raw = String::from_utf8(bytes.clone()).unwrap();
+        let mutated = raw.replace("invoice total", "invoice OVERDUE");
+
+        let dest_temp = tempfile::tempdir().expect("tempdir");
+        let dest = soryn_core::SettingsStore::open_at(&dest_temp.path().join("soryn.toml"))
+            .expect("fresh store");
+        let dest_registry = Arc::new(CapabilityRegistry::new());
+        let dest_backend = CoreBackend::with_settings(
+            dest_registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            Arc::new(dest),
+        );
+
+        let error = pollster::block_on(dest_backend.import_saved_searches(mutated.into_bytes()))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("failed signature verification"),
+            "unexpected error: {error}"
+        );
+        // Nothing applied: the destination holds no searches, no folders.
+        let live = dest_backend.settings.get().await;
+        assert!(live.saved_searches().is_empty());
+        assert!(live.saved_search_folders().is_empty());
+        // The original snippet still imports — the rejection judged
+        // only the mutated bytes.
+        let _ = pollster::block_on(dest_backend.import_saved_searches(bytes)).unwrap();
+        let live = dest_backend.settings.get().await;
+        assert_eq!(live.saved_searches().len(), 1);
     }
 
     // ---- D2.3: folder scope management ----
