@@ -534,6 +534,11 @@ fn parse_iso_date_utc(value: &str) -> Option<i64> {
 pub const TRANSCRIBE_CAPABILITY: &str = "transcribe.audio";
 pub const VISION_EMBED_CAPABILITY: &str = "vision.embed_image";
 pub const VISION_OCR_CAPABILITY: &str = "vision.extract_text";
+/// D4.1: ask-about-image — grounds an answer on the image's own OCR
+/// text plus the corpus's relevant documents, composed by the local
+/// chat model. Image bytes stay in-process end to end (the egress
+/// audit test pins this).
+pub const VISION_ASK_CAPABILITY: &str = "vision.ask";
 /// Text-embedding capability (stage 5): embeds a text into the model's
 /// vector space for indexing and querying.
 pub const EMBED_TEXT_CAPABILITY: &str = "embed.text";
@@ -844,6 +849,117 @@ pub fn register_vision_ocr_capability(
     pollster::block_on(registry.register(capability))
 }
 
+/// The grounded question prompt for `vision.ask` — pure so the egress
+/// audit (D4.1 AC 2) can assert on exactly what would be sent into the
+/// local model: the image's OCR text and the corpus's relevant paths
+/// only, never the image bytes themselves.
+fn compose_vision_prompt(question: &str, image_text: &str, related_paths: &[String]) -> String {
+    let mut prompt = String::from(
+        "The user asks a question about an image. \
+         Text extracted from the image on this machine:\n\n",
+    );
+    prompt.push_str(image_text.trim());
+    if !related_paths.is_empty() {
+        prompt.push_str("\n\nDocuments in the user's index that relate to the question:\n");
+        for path in related_paths {
+            prompt.push_str("- ");
+            prompt.push_str(path);
+            prompt.push('\n');
+        }
+    }
+    prompt.push_str("\n\nQuestion: ");
+    prompt.push_str(question.trim());
+    prompt.push_str(
+        "\n\nAnswer from the image's extracted text and the listed documents. \
+                     If neither contains the answer, say so plainly.",
+    );
+    prompt
+}
+
+/// Register `vision.ask` — ask-about-image: the image is OCR'd in
+/// process, the question grounds over the local index, and the local
+/// chat model composes the answer. Image bytes reach exactly two
+/// sinks — the OCR backend's in-process call and nothing else; the
+/// egress audit test (D4.1 AC 2) pins that contract.
+pub fn register_vision_ask_capability(
+    registry: &Arc<CapabilityRegistry>,
+    ocr: SharedOcrBackend,
+    chat: SharedChatBackend,
+    search: Arc<SearchService>,
+    scope: Scope,
+) -> Result<(), CoreError> {
+    let metadata = CapabilityMetadata::new(
+        VISION_ASK_CAPABILITY,
+        "0.1.0",
+        "Ask a question about an image, answered from its extracted text and the local index (user-supplied model files; unavailable without them)",
+    )
+    .requiring(scope)
+    // D6.2: Pro tier — all AI model backends unlock with Pro.
+    .requiring_tier(Tier::Pro);
+
+    let capability = RegisteredCapability::new(metadata, move |input: Value| {
+        let ocr = Arc::clone(&ocr);
+        let chat = Arc::clone(&chat);
+        let search = Arc::clone(&search);
+        async move {
+            let question = input["question"].as_str().unwrap_or_default().to_string();
+            if question.trim().is_empty() {
+                return Err("no question in the request".to_owned());
+            }
+            let image_bytes: Vec<u8> = input["image"]
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|v| v.as_u64().map(|n| n as u8))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if image_bytes.is_empty() {
+                return Err("no image bytes in the request".to_owned());
+            }
+            // Degradation is the design: each model-backed dependency
+            // gates on its own status with the backend's own reason.
+            require_ready(ocr.status()).map_err(|reason| {
+                json!({ "error": reason, "status": "unavailable" }).to_string()
+            })?;
+            require_ready(chat.status()).map_err(|reason| {
+                json!({ "error": reason, "status": "unavailable" }).to_string()
+            })?;
+
+            // The image's contribution to grounding: its own text, in
+            // process. The bytes are dropped at the end of this call —
+            // nothing persists them (the surface persists nothing
+            // unless the user saves the exchange).
+            let lines = ocr.extract_text(&image_bytes).map_err(|e| e.to_string())?;
+            let image_text = lines.join("\n");
+
+            // The corpus's contribution: the question's best local
+            // matches, cited in the answer. Paths only — the index
+            // stores term frequencies, not documents, so the model is
+            // never shown text it cannot verify.
+            let related: Vec<String> = search
+                .query(&question, 3)
+                .into_iter()
+                .map(|hit| hit.doc_id)
+                .collect();
+
+            let prompt = compose_vision_prompt(&question, &image_text, &related);
+            let answer = chat
+                .generate(&prompt, &StopFlag::default(), &mut |_| {})
+                .map_err(|e| e.to_string())?;
+
+            Ok(json!({
+                "answer": answer,
+                "citations": related,
+                "image_text_chars": image_text.chars().count(),
+            }))
+        }
+    });
+
+    pollster::block_on(registry.register(capability))
+}
+
 pub const CHAT_CAPABILITY: &str = "chat.respond";
 
 /// Model-directory env var for chat — the override for the config
@@ -1105,6 +1221,7 @@ mod tests {
     use serde_json::json;
     use soryn_core::{CoreError, Principal};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     const TEST_SCOPE: &str = "shell.ui";
 
@@ -1125,6 +1242,18 @@ mod tests {
             "clip-onnx",
             "none",
             "CLIP vision tower (onnx-community export)",
+            "test stub: no model configured",
+        )
+    }
+
+    /// The chat-shaped degradation stub for the D4.1 tests: `vision.ask`
+    /// needs a ready OCR *and* a ready chat backend, so either stub
+    /// alone must degrade the call typed.
+    fn unavailable_chat_stub() -> UnavailableBackend {
+        UnavailableBackend::new(
+            "qwen2-onnx",
+            "none",
+            "Qwen2/Llama-class chat (Candle)",
             "test stub: no model configured",
         )
     }
@@ -1413,7 +1542,278 @@ mod tests {
         }
     }
 
-    // ---- D7.1/D7.2: reason surface, filters, dates ----
+    // ---- D4.1: vision.ask — ask-about-image ----
+
+    /// Fixture image: a real 1×1 PNG (decodable), so the fixture is
+    /// honest about the transport — encoded PNG bytes, one byte per
+    /// JSON entry.
+    const FIXTURE_PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 100, 248, 207, 80,
+        15, 0, 3, 134, 1, 128, 90, 52, 125, 107, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+
+    /// An OCR backend that records the bytes it was handed (the audit
+    /// hook for AC 2) and answers with canned lines (the fixture answer
+    /// for AC 1). Also a stand-in for the real PaddleOCR backend at the
+    /// contract level: `Ready` status, lines out.
+    struct RecordingOcr {
+        seen_bytes: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl OcrBackend for RecordingOcr {
+        fn info(&self) -> BackendInfo {
+            BackendInfo {
+                name: "recording-ocr",
+                runtime: "scripted",
+                model: "scripted".to_owned(),
+            }
+        }
+        fn status(&self) -> BackendStatus {
+            BackendStatus::Ready
+        }
+        fn extract_text(&self, image_bytes: &[u8]) -> AiResult<Vec<String>> {
+            self.seen_bytes
+                .lock()
+                .expect("ocr audit hook mutex poisoned")
+                .push(image_bytes.to_vec());
+            Ok(vec![
+                "Invoice 2024-002".to_owned(),
+                "Total due: 900".to_owned(),
+            ])
+        }
+    }
+
+    /// A chat backend that records the prompt it was handed — the other
+    /// audit hook: whatever the pipeline sends into the local model is
+    /// captured here for the no-egress assertions.
+    struct RecordingChat {
+        seen_prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ChatBackend for RecordingChat {
+        fn info(&self) -> BackendInfo {
+            BackendInfo {
+                name: "recording-chat",
+                runtime: "scripted",
+                model: "scripted".to_owned(),
+            }
+        }
+        fn status(&self) -> BackendStatus {
+            BackendStatus::Ready
+        }
+        fn generate(
+            &self,
+            prompt: &str,
+            _stop: &StopFlag,
+            _on_delta: &mut dyn FnMut(ChatDelta),
+        ) -> AiResult<String> {
+            self.seen_prompts
+                .lock()
+                .expect("chat audit hook mutex poisoned")
+                .push(prompt.to_owned());
+            Ok("The image is invoice 2024-002; the total due is 900.".to_owned())
+        }
+    }
+
+    /// The prompt is pure — assert the composition here, without a
+    /// registry: OCR text and related paths in, image bytes nowhere.
+    #[test]
+    fn vision_prompt_carries_ocr_text_and_paths_not_bytes() {
+        let prompt = compose_vision_prompt(
+            "what is the total due?",
+            "Invoice 2024-002\nTotal due: 900",
+            &["~/scans/invoice-2024-002.pdf".to_owned()],
+        );
+        assert!(prompt.contains("Invoice 2024-002"));
+        assert!(prompt.contains("what is the total due?"));
+        assert!(prompt.contains("~/scans/invoice-2024-002.pdf"));
+        for scheme in ["http://", "https://", "ftp://", "ws://"] {
+            assert!(!prompt.contains(scheme), "prompt must not contain {scheme}");
+        }
+    }
+
+    /// D4.1 AC 1 (round-trip, typed answer): the scripted pipeline —
+    /// fixture image in, grounded answer out, citations from the local
+    /// index. This is the acceptance shape the headless session runs
+    /// against the real backends when model directories are configured.
+    #[tokio::test]
+    async fn vision_ask_round_trip_answers_with_citations() {
+        let registry = Arc::new(CapabilityRegistry::new());
+        install_pro(&registry);
+        let search = service_with_corpus();
+        register_vision_ask_capability(
+            &registry,
+            Arc::new(RecordingOcr {
+                seen_bytes: Arc::new(Mutex::new(Vec::new())),
+            }),
+            Arc::new(RecordingChat {
+                seen_prompts: Arc::new(Mutex::new(Vec::new())),
+            }),
+            Arc::clone(&search),
+            Scope::new(VISION_ASK_CAPABILITY),
+        )
+        .expect("registers");
+        let user = Principal::new("test.shell");
+        soryn_core::grant_scope(&registry, user.clone(), Scope::new(VISION_ASK_CAPABILITY));
+
+        let image: Vec<u64> = FIXTURE_PNG.iter().map(|b| *b as u64).collect();
+        let output = registry
+            .invoke(
+                VISION_ASK_CAPABILITY,
+                &user,
+                json!({ "image": image, "question": "what is the total due?" }),
+            )
+            .await
+            .expect("grounded answer");
+        assert_eq!(
+            output["answer"],
+            "The image is invoice 2024-002; the total due is 900."
+        );
+        // Citations ground the answer in the corpus: the invoice doc
+        // matches the question's terms, the unrelated note does not.
+        let citations: Vec<&str> = output["citations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap())
+            .collect();
+        assert!(citations.contains(&"~/scans/invoice-2024-002.pdf"));
+        assert!(!citations.iter().any(|c| c.contains("lisbon")));
+        assert_eq!(output["image_text_chars"], 31);
+
+        // The empty-question and empty-image inputs fail typed, not
+        // silently.
+        for input in [
+            json!({ "image": image, "question": "   " }),
+            json!({ "image": Vec::<u64>::new(), "question": "what?" }),
+        ] {
+            let err = registry
+                .invoke(VISION_ASK_CAPABILITY, &user, input)
+                .await
+                .expect_err("typed failure");
+            assert!(
+                matches!(err, CoreError::CapabilityFailed { .. }),
+                "typed failure, got {err:?}"
+            );
+        }
+    }
+
+    /// D4.1 AC 1 (round-trip, typed failure): unconfigured model files
+    /// degrade the call with the backend's own reason — the same
+    /// degradation contract every model-backed capability honors.
+    #[tokio::test]
+    async fn vision_ask_degrades_typed_without_models() {
+        let registry = Arc::new(CapabilityRegistry::new());
+        install_pro(&registry);
+        register_vision_ask_capability(
+            &registry,
+            Arc::new(unavailable_vision_stub()),
+            Arc::new(unavailable_chat_stub()),
+            Arc::new(SearchService::new()),
+            Scope::new(VISION_ASK_CAPABILITY),
+        )
+        .expect("registers");
+        let user = Principal::new("test.shell");
+        soryn_core::grant_scope(&registry, user.clone(), Scope::new(VISION_ASK_CAPABILITY));
+
+        let image: Vec<u64> = FIXTURE_PNG.iter().map(|b| *b as u64).collect();
+        let err = registry
+            .invoke(
+                VISION_ASK_CAPABILITY,
+                &user,
+                json!({ "image": image, "question": "what is this?" }),
+            )
+            .await
+            .expect_err("unavailable backends must fail");
+        match err {
+            CoreError::CapabilityFailed {
+                capability,
+                message,
+            } => {
+                assert_eq!(capability, VISION_ASK_CAPABILITY);
+                assert!(
+                    message.contains("backend unavailable"),
+                    "failure names the degraded status: {message}"
+                );
+            }
+            other => panic!("expected CapabilityFailed, got {other:?}"),
+        }
+    }
+
+    /// D4.1 AC 2 (no-egress, audit hook): the image bytes reach exactly
+    /// one sink — the OCR backend's in-process call — and the local
+    /// model's prompt carries the extracted text, never the bytes. The
+    /// sentinel bytes (the fixture PNG) are unique enough that any path
+    /// leaking them into the prompt, the output, or a URL fails here.
+    #[tokio::test]
+    async fn vision_ask_bytes_stay_in_process_audit_hook() {
+        let registry = Arc::new(CapabilityRegistry::new());
+        install_pro(&registry);
+        let ocr_seen = Arc::new(Mutex::new(Vec::new()));
+        let chat_prompts = Arc::new(Mutex::new(Vec::new()));
+        register_vision_ask_capability(
+            &registry,
+            Arc::new(RecordingOcr {
+                seen_bytes: Arc::clone(&ocr_seen),
+            }),
+            Arc::new(RecordingChat {
+                seen_prompts: Arc::clone(&chat_prompts),
+            }),
+            service_with_corpus(),
+            Scope::new(VISION_ASK_CAPABILITY),
+        )
+        .expect("registers");
+        let user = Principal::new("test.shell");
+        soryn_core::grant_scope(&registry, user.clone(), Scope::new(VISION_ASK_CAPABILITY));
+
+        let image: Vec<u64> = FIXTURE_PNG.iter().map(|b| *b as u64).collect();
+        let output = registry
+            .invoke(
+                VISION_ASK_CAPABILITY,
+                &user,
+                json!({ "image": image, "question": "what is the total due?" }),
+            )
+            .await
+            .expect("grounded answer");
+
+        // Audit hook 1 — the OCR sink saw exactly the fixture bytes.
+        let seen = ocr_seen.lock().expect("ocr audit hook");
+        assert_eq!(seen.len(), 1, "exactly one in-process OCR call");
+        assert_eq!(seen[0], FIXTURE_PNG);
+
+        // Audit hook 2 — the model sink saw text, never the bytes: no
+        // URL scheme anywhere in a prompt (nothing on this path can
+        // name an endpoint), and no PNG magic (the bytes never rode
+        // along).
+        let prompts = chat_prompts.lock().expect("chat audit hook");
+        assert_eq!(prompts.len(), 1);
+        for scheme in ["http://", "https://", "ftp://", "ws://"] {
+            assert!(
+                !prompts[0].contains(scheme),
+                "prompt must not contain {scheme}"
+            );
+        }
+        assert!(
+            !prompts[0].as_bytes().starts_with(FIXTURE_PNG),
+            "the prompt must not open with the image bytes"
+        );
+        assert!(
+            !prompts[0].contains("PNG"),
+            "the prompt must not carry the image encoding"
+        );
+
+        // Audit hook 3 — the output carries no byte payload and no
+        // endpoint: the answer, the citation paths, a count.
+        assert!(output.get("image").is_none(), "bytes never echo back");
+        let rendered = output.to_string();
+        for scheme in ["http://", "https://", "ftp://", "ws://"] {
+            assert!(
+                !rendered.contains(scheme),
+                "output must not contain {scheme}"
+            );
+        }
+    }
 
     /// A corpus with dates recorded for the date-filter tests: two docs
     /// dated, one deliberately without a date.

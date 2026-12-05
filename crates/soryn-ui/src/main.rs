@@ -5,6 +5,7 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use iced::Subscription;
 use soryn_core::Principal;
 use soryn_ui::backend::core_bridge::{self, CoreBackend};
 use soryn_ui::shell::{self, ShellState};
@@ -56,7 +57,7 @@ fn gui_main() -> iced::Result {
     // against its settings store) plus that same store, so the backend's
     // settings surface and the folder capability share one store.
     let assembly = core_bridge::stage1_assembly(search_service);
-    let backend = CoreBackend::with_settings(
+    let mut backend = CoreBackend::with_settings(
         assembly.registry.clone(),
         // D1.1: planner selection follows the assembly contract — the
         // local-LLM planner when built and configured, the fallback
@@ -67,6 +68,9 @@ fn gui_main() -> iced::Result {
         Principal::new("soryn.shell"),
         Arc::clone(&assembly.settings),
     );
+    // D4.1: the backend owns the SAME search instance the assembly
+    // registered `vision.ask` against — the save-exchange path needs it.
+    backend.with_search(Arc::clone(&assembly.search));
     backend.grant_shell_scope();
 
     let state = ShellState::new(Arc::new(backend), Principal::new("soryn.shell"));
@@ -74,7 +78,13 @@ fn gui_main() -> iced::Result {
 
     iced::application("SORYN", shell::update, shell::view)
         .theme(|_| soryn_ui::shell::theme())
-        .subscription(|_| shell::keyboard_subscription())
+        .subscription(|_| {
+            Subscription::batch([
+                soryn_ui::shell::keyboard_subscription(),
+                // D4.1: window file drops feed the vision surface.
+                soryn_ui::shell::file_drop_subscription(),
+            ])
+        })
         .run_with(move || (state, boot))
 }
 

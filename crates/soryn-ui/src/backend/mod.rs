@@ -8,6 +8,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use futures::stream::BoxStream;
 use serde_json::{json, Value};
@@ -311,6 +312,25 @@ pub trait ShellBackend: Send + Sync {
     /// Local chat with cited answers.
     fn chat(&self, message: String) -> BackendFuture<ChatResponse>;
 
+    /// D4.1: ask-about-image — the grounded answer (or typed failure)
+    /// for an in-memory image over the `vision.ask` capability.
+    fn vision_ask(
+        &self,
+        image_bytes: Arc<Vec<u8>>,
+        question: String,
+    ) -> BackendFuture<crate::view::vision::VisionAnswer>;
+
+    /// D4.1: persist the exchange as a searchable note — the user's
+    /// explicit save action, the only path that writes anything.
+    /// Returns the note path it indexed.
+    fn save_vision_exchange(
+        &self,
+        question: String,
+        answer: String,
+        citations: Vec<String>,
+        image_path: Option<String>,
+    ) -> BackendFuture<String>;
+
     /// D1.4: streaming chat over the D1.3 transport — a stream of
     /// typed events (token chunks, then the terminal `Final` carrying
     /// the same composed `ChatResponse` the one-shot path returns).
@@ -578,6 +598,41 @@ pub fn parse_chat_response(value: Value) -> Result<ChatResponse, BackendError> {
     })
 }
 
+/// D4.1: parse the `vision.ask` capability's output into the view's
+/// answer type. Missing fields fail typed — a silent empty answer
+/// would be an invisible bug.
+pub fn parse_vision_answer(
+    value: Value,
+) -> Result<crate::view::vision::VisionAnswer, BackendError> {
+    let answer = value.get("answer").and_then(Value::as_str).ok_or_else(|| {
+        BackendError::CapabilityFailed {
+            capability: "vision.ask".to_string(),
+            message: "output missing 'answer'".to_string(),
+        }
+    })?;
+    let citations = value
+        .get("citations")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let image_text_chars = value
+        .get("image_text_chars")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+
+    Ok(crate::view::vision::VisionAnswer {
+        answer: answer.to_string(),
+        citations,
+        image_text_chars,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,5 +693,30 @@ mod tests {
         let response = parse_chat_response(payload).unwrap();
         assert_eq!(response.citations.len(), 2);
         assert!(response.reply.contains("Twelve invoices"));
+    }
+
+    #[test]
+    fn vision_answer_parses_answer_citations_and_grounding_count() {
+        let payload = json!({
+            "answer": "The total due is 900.",
+            "citations": ["~/scans/invoice-2024-002.pdf"],
+            "image_text_chars": 31
+        });
+        let answer = parse_vision_answer(payload).unwrap();
+        assert_eq!(answer.answer, "The total due is 900.");
+        assert_eq!(answer.citations, vec!["~/scans/invoice-2024-002.pdf"]);
+        assert_eq!(answer.image_text_chars, 31);
+
+        // Missing answer field fails typed, never a silent empty pane.
+        let err = parse_vision_answer(json!({ "citations": [] })).unwrap_err();
+        assert!(
+            err.to_string().contains("missing 'answer'"),
+            "typed parse failure, got {err}"
+        );
+
+        // Older/shorter payloads default the optional fields honestly.
+        let answer = parse_vision_answer(json!({ "answer": "ok" })).unwrap();
+        assert!(answer.citations.is_empty());
+        assert_eq!(answer.image_text_chars, 0);
     }
 }

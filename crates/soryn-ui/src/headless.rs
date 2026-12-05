@@ -28,6 +28,11 @@ pub struct SessionSummary {
     /// degrades typed and the session records the degradation instead
     /// of aborting.
     pub chat_ok: bool,
+    /// D4.1: the ask-about-image round trip. `None` when the
+    /// capability answered; `Some(reason)` when it degraded typed —
+    /// the scripted session configures no model, so the typed failure
+    /// is the expected outcome and its absence is the bug.
+    pub vision_failure: Option<String>,
     pub strip: PlanStrip,
     pub scene_frames: usize,
     pub scene_frames_rendered: bool,
@@ -77,7 +82,22 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
         Arc::clone(&assembly.settings),
     );
     backend.with_scene_state(Arc::clone(&assembly.scene));
+    // D4.1: the backend owns the SAME search instance the assembly
+    // registered `vision.ask` against — the save-exchange path needs it.
+    backend.with_search(Arc::clone(&assembly.search));
     backend.grant_shell_scope();
+    // D4.1: the vision round trip below exercises the capability's own
+    // typed degradation (no model configured in the scripted session),
+    // not the tier gate — a test Pro entitlement is installed the same
+    // way the backend tests install theirs. Chat still degrades typed
+    // (no model), so the other summary assertions are unaffected.
+    soryn_core::install_entitlements(
+        &registry,
+        soryn_core::Entitlements::from_license_state(&soryn_core::LicenseState::Pro {
+            license_id: "headless-session".to_string(),
+            expires_at: None,
+        }),
+    );
     // The kernel capabilities each require their own `native.<kernel>`
     // scope; the scripted session models the user approving the shell's
     // kernel intents up front (the interactive flow asks per intent).
@@ -130,6 +150,23 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
     // degradation-is-the-design contract of every other model-backed
     // capability.
     let chat_ok = backend.chat("summarize my scans".to_string()).await.is_ok();
+
+    // D4.1: the ask-about-image round trip, through the same
+    // registry-driven path the UI surface uses. The scripted session
+    // configures no model, so the answer is a typed failure — the
+    // session records it (question → typed answer OR typed failure
+    // is the acceptance contract; the stub-chat answer path is
+    // covered by the capability's own fixture tests in soryn-ai).
+    // The fixture is a real 1×1 PNG, decodable, one byte per JSON
+    // entry — the same transport shape the capability's tests use.
+    let vision_failure = backend
+        .vision_ask(
+            Arc::new(FIXTURE_PNG.to_vec()),
+            "what is the total due?".to_string(),
+        )
+        .await
+        .err()
+        .map(|error| error.to_string());
 
     // Stage-1 integration: a kernel payload produced into a real shm ring,
     // then executed through plan/execute — the plan step carries the
@@ -204,6 +241,7 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
         catalog,
         search_hits: search.hits.len(),
         chat_ok,
+        vision_failure,
         strip,
         scene_frames,
         scene_frames_rendered,
@@ -258,6 +296,15 @@ async fn kernel_output(
     }
 }
 
+/// Fixture image: a real 1×1 PNG (decodable), the same fixture the
+/// vision.ask capability tests use — honest about the transport
+/// (encoded PNG bytes, one byte per JSON entry).
+const FIXTURE_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0,
+    0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 100, 248, 207, 80, 15, 0, 3,
+    134, 1, 128, 90, 52, 125, 107, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,9 +342,22 @@ mod tests {
                 crate::backend::scene_bridge::SCENE_PRESET_APPLY_CAPABILITY,
                 "search.query",
                 soryn_ai::TRANSCRIBE_CAPABILITY,
+                soryn_ai::VISION_ASK_CAPABILITY,
                 soryn_ai::VISION_EMBED_CAPABILITY,
                 soryn_ai::VISION_OCR_CAPABILITY,
             ]
+        );
+        // D4.1: the ask-about-image round trip degraded typed — no
+        // model is configured in the scripted environment, and the
+        // capability's contract says a typed failure, never a panic
+        // or a canned answer.
+        let vision_failure = summary
+            .vision_failure
+            .as_ref()
+            .expect("typed failure recorded");
+        assert!(
+            vision_failure.contains("vision.ask"),
+            "the failure names the capability: {vision_failure}"
         );
         // Both seeded invoices contain "invoice"; BM25 is lexical —
         // no stemming — so the query uses the singular form.

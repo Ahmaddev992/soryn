@@ -37,6 +37,7 @@ use crate::view::settings::{SettingsSection, SettingsView, TransferState};
 use crate::view::theme::{self as theme_vm, THEME_NAMES};
 use crate::view::tier::TierPanel;
 use crate::view::usage::{now_ms, UsageLog};
+use crate::view::vision::{SaveOutcome, VisionSession};
 use serde_json::{json, Value};
 use soryn_core::streaming::StreamEvent;
 use soryn_core::{CapabilityMetadata, ExecutionReport, Principal};
@@ -110,6 +111,12 @@ pub struct ShellState {
     /// and the edit actions mutate, synced to the view-model's
     /// script draft on every action.
     automation_script_content: iced::widget::text_editor::Content,
+    /// D4.1: the ask-about-image session — the loaded image (memory
+    /// only), the question draft, and the grounded answer. Projection
+    /// in `vision_overlay`.
+    vision: VisionSession,
+    /// D4.1: whether the vision overlay is open.
+    vision_open: bool,
 }
 
 impl ShellState {
@@ -158,6 +165,8 @@ impl ShellState {
             chat_stream_handle: None,
             automation_editor: None,
             automation_script_content: iced::widget::text_editor::Content::new(),
+            vision: VisionSession::new(),
+            vision_open: false,
         }
     }
 
@@ -389,6 +398,32 @@ pub enum Message {
     AutomationScriptEdited(iced::widget::text_editor::Action),
     /// D3.2: New — reset every draft to the blank automation.
     AutomationNewPressed,
+    /// D4.1: toggle the vision surface (badge press or Ctrl+Shift+V).
+    VisionOverlayToggled,
+    /// D4.1: the OS image picker returned (`None` is the user
+    /// cancelling — no state change).
+    VisionImagePicked(Option<PathBuf>),
+    /// D4.1: an image was dropped onto the window — the same load
+    /// path the picker uses.
+    VisionImageDropped(PathBuf),
+    /// D4.1: the clipboard was read for a pasted image path.
+    VisionPasteRequested,
+    /// D4.1: the clipboard text landed — treated as an image file
+    /// path; an unreadable path degrades typed.
+    VisionImagePasted(String),
+    /// D4.1: clear the loaded image (and its answer with it).
+    VisionImageCleared,
+    /// D4.1: the question draft changed.
+    VisionQuestionChanged(String),
+    /// D4.1: ask — the grounded answer (or typed failure) lands.
+    VisionAskPressed,
+    VisionAnswerLanded(Result<crate::view::vision::VisionAnswer, BackendError>),
+    /// D4.1: save the exchange — the user's explicit persist action,
+    /// the only path that writes anything.
+    VisionSavePressed,
+    /// D4.1: the save's outcome landed (the indexed note path, or the
+    /// typed failure).
+    VisionSaveDone(Result<String, BackendError>),
 }
 
 /// Which stage-2 lab summary the quick action renders (D6.2).
@@ -439,6 +474,8 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                 state.plugin_panel_open = false;
             } else if state.settings.is_open() {
                 state.settings.close();
+            } else if state.vision_open {
+                state.vision_open = false;
             }
             Task::none()
         }
@@ -1298,6 +1335,116 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        // D4.1: the vision surface. The image is read here (one-shot,
+        // small file — the same pattern the license import uses) and
+        // held in memory only; an unreadable file says so instead of
+        // guessing. The answer and the save go through the backend,
+        // which goes through the registry — the one gate.
+        Message::VisionOverlayToggled => {
+            state.vision_open = !state.vision_open;
+            Task::none()
+        }
+        Message::VisionImagePicked(picked) => match picked {
+            Some(path) => match std::fs::read(&path) {
+                Ok(bytes) => {
+                    state.vision.image_loaded(path, bytes);
+                    Task::none()
+                }
+                Err(error) => {
+                    state
+                        .vision
+                        .load_failed(format!("image could not be read: {error}"));
+                    Task::none()
+                }
+            },
+            None => Task::none(),
+        },
+        Message::VisionImageDropped(path) => match std::fs::read(&path) {
+            Ok(bytes) => {
+                state.vision.image_loaded(path, bytes);
+                Task::none()
+            }
+            Err(error) => {
+                state
+                    .vision
+                    .load_failed(format!("image could not be read: {error}"));
+                Task::none()
+            }
+        },
+        Message::VisionPasteRequested => {
+            // The clipboard read is async; the text lands as
+            // VisionImagePasted. An empty clipboard lands as an empty
+            // string and fails typed there.
+            iced::clipboard::read().map(|text| Message::VisionImagePasted(text.unwrap_or_default()))
+        }
+        Message::VisionImagePasted(text) => {
+            // A file manager's "copy as path" often wraps in quotes;
+            // trim them before judging the path.
+            let path = PathBuf::from(text.trim().trim_matches('"'));
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    state.vision.image_loaded(path, bytes);
+                    Task::none()
+                }
+                Err(_) => {
+                    state.vision.load_failed(
+                        "the clipboard does not hold a readable image path".to_string(),
+                    );
+                    Task::none()
+                }
+            }
+        }
+        Message::VisionImageCleared => {
+            state.vision.image_cleared();
+            Task::none()
+        }
+        Message::VisionQuestionChanged(draft) => {
+            state.vision.question_changed(draft);
+            Task::none()
+        }
+        Message::VisionAskPressed => {
+            // The session guards the preconditions (image + question,
+            // one ask at a time); an ineligible press is a no-op.
+            match state.vision.ask() {
+                Some(image_bytes) => {
+                    let question = state.vision.question().trim().to_string();
+                    let backend = Arc::clone(&state.backend);
+                    Task::perform(backend.vision_ask(image_bytes, question), |result| {
+                        Message::VisionAnswerLanded(result)
+                    })
+                }
+                None => Task::none(),
+            }
+        }
+        Message::VisionAnswerLanded(result) => {
+            // The view-model speaks in plain strings; the backend
+            // error's Display is the typed reason the pane shows.
+            state
+                .vision
+                .answer_landed(result.map_err(|error| error.to_string()));
+            Task::none()
+        }
+        Message::VisionSavePressed => {
+            match state.vision.save() {
+                Some((question, answer, citations, image_path)) => {
+                    let backend = Arc::clone(&state.backend);
+                    Task::perform(
+                        backend.save_vision_exchange(question, answer, citations, image_path),
+                        Message::VisionSaveDone,
+                    )
+                }
+                // Nothing answered (or already saved): no-op, the
+                // surface never fakes a write.
+                None => Task::none(),
+            }
+        }
+        Message::VisionSaveDone(result) => {
+            state.vision.save_finished(match result {
+                Ok(path) => SaveOutcome::Saved(path),
+                Err(error) => SaveOutcome::Failed(error.to_string()),
+            });
+            Task::none()
+        }
         // Stage 9 (D9.2): the export press — the backend produces the
         // signed bytes, then a save dialog picks the destination.
         Message::SettingsExportRequested => {
@@ -1427,6 +1574,18 @@ pub fn keyboard_subscription() -> Subscription<Message> {
     keyboard::on_key_press(map_key_to_message)
 }
 
+/// D4.1: window-level file drops land on the vision surface — the
+/// dropped path takes the same load path the picker uses (read in
+/// the update arm; an unreadable drop says so, nothing guessed).
+pub fn file_drop_subscription() -> Subscription<Message> {
+    iced::event::listen_with(|event, _status, _window| match event {
+        iced::Event::Window(iced::window::Event::FileDropped(path)) => {
+            Some(Message::VisionImageDropped(path))
+        }
+        _ => None,
+    })
+}
+
 /// The subscription's pure key map — one match, shared by the runtime
 /// subscription and the keyboard tests, so a binding and its test can
 /// never drift apart.
@@ -1479,6 +1638,9 @@ fn map_key_to_message(key: keyboard::Key, modifiers: keyboard::Modifiers) -> Opt
                 // Shift reports the character uppercase ("A"); match
                 // both spellings.
                 "a" | "A" if modifiers.shift() => Some(Message::AutomationEditorOpened),
+                // D4.1: the vision surface is keyboard-openable —
+                // Ctrl+Shift+V, a combo no text field consumes.
+                "v" | "V" if modifiers.shift() => Some(Message::VisionOverlayToggled),
                 _ => None,
             };
         }
@@ -1530,6 +1692,11 @@ pub fn view(state: &ShellState) -> Element<'_, Message> {
         stack![base, overlay].into()
     } else if state.settings.is_open() {
         let overlay: Element<Message> = settings_overlay(state);
+        stack![base, overlay].into()
+    } else if state.vision_open {
+        // D4.1: the ask-about-image overlay — Escape closes, drops and
+        // picks load the image, Save is the only persistence path.
+        let overlay: Element<Message> = vision_overlay(state);
         stack![base, overlay].into()
     } else {
         base
@@ -1584,6 +1751,17 @@ fn status_bar(state: &ShellState) -> Element<'_, Message> {
             .padding(6),
         );
     }
+    // D4.1: the Vision badge — a press opens the ask-about-image
+    // surface (drop, pick, or paste an image path; ask; save).
+    bar = bar.push(
+        button(
+            text("Vision")
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        )
+        .on_press(Message::VisionOverlayToggled)
+        .padding(6),
+    );
     // D7.4: the Plugins badge — a press opens the catalog panel and,
     // on first open, starts the one documented network touch.
     bar = bar.push(
@@ -2343,6 +2521,189 @@ fn tier_panel_overlay(state: &ShellState) -> Element<'_, Message> {
         .on_press(Message::SettingsDeepLink(SettingsSection::TierUpgrade))
         .padding(4),
     );
+
+    body = body.push(
+        text("Escape to close")
+            .size(11)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    container(container(body).padding(16).style(|_| container::Style {
+        background: Some(Background::Color(SURFACE_RAISED)),
+        border: Border {
+            radius: 10.0.into(),
+            width: 1.0,
+            color: ACCENT,
+        },
+        ..container::Style::default()
+    }))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// The ask-about-image overlay (D4.1): drop, pick, or paste an image,
+/// ask, get the grounded answer. The image lives in memory only — the
+/// surface says so on its face; Save is the only path that persists
+/// anything (a searchable note, never the image bytes).
+fn vision_overlay(state: &ShellState) -> Element<'_, Message> {
+    let session = &state.vision;
+    let mut body = column![].spacing(10).max_width(640);
+
+    body = body.push(text("Ask about an image").size(24).style(|_| text::Style {
+        color: Some(ACCENT),
+    }));
+    body = body.push(
+        text(
+            "The image stays on this machine — never written to disk, never sent anywhere. \
+             Saving the exchange below is the only persistence path.",
+        )
+        .size(12)
+        .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    // The loaded image, or the three ways to bring one.
+    match session.image() {
+        Some(image) => {
+            body = body.push(
+                text(format!("Image: {}", image.label()))
+                    .size(13)
+                    .style(|_| text::Style { color: Some(INK) }),
+            );
+            body = body.push(
+                button(text("Clear image").style(|_| text::Style { color: Some(MUTED) }))
+                    .on_press(Message::VisionImageCleared)
+                    .padding(6),
+            );
+        }
+        None => {
+            body = body.push(
+                text("Drop an image anywhere on this window, or pick one:")
+                    .size(13)
+                    .style(|_| text::Style { color: Some(INK) }),
+            );
+            body = body.push(
+                row![
+                    button(text("Pick image…").style(|_| text::Style { color: Some(INK) }))
+                        .on_press(Message::VisionImagePicked(
+                            // The OS picker runs synchronously here
+                            // (the license import's pattern); `None`
+                            // is the user cancelling — no state change.
+                            native_dialog::FileDialog::new()
+                                .add_filter(
+                                    "Images",
+                                    &["png", "jpg", "jpeg", "webp", "bmp", "tiff"],
+                                )
+                                .show_open_single_file()
+                                .unwrap_or(None),
+                        ))
+                        .padding(8),
+                    button(text("Paste image path").style(|_| text::Style { color: Some(INK) }),)
+                        .on_press(Message::VisionPasteRequested)
+                        .padding(8),
+                ]
+                .spacing(8),
+            );
+        }
+    }
+    if let Some(error) = session.load_error() {
+        body = body.push(
+            text(error)
+                .size(12)
+                .style(|_| text::Style { color: Some(ERROR) }),
+        );
+    }
+
+    // The question, and the ask action (guarded by the session — an
+    // ineligible press is a no-op).
+    body = body.push(
+        text_input("Ask a question about this image…", session.question())
+            .on_input(Message::VisionQuestionChanged)
+            .on_submit(Message::VisionAskPressed)
+            .size(14)
+            .width(Length::Fill),
+    );
+    let ask_label = if session.in_flight() {
+        "Asking…"
+    } else {
+        "Ask"
+    };
+    let ask = button(text(ask_label).style(|_| text::Style { color: Some(INK) })).padding(8);
+    body = body.push(if session.image().is_some() && !session.in_flight() {
+        ask.on_press(Message::VisionAskPressed)
+    } else {
+        ask
+    });
+
+    // The grounded answer — or its typed failure.
+    match session.answer() {
+        Some(Ok(answer)) => {
+            body = body.push(
+                text("Answer")
+                    .size(13)
+                    .style(|_| text::Style { color: Some(INK) }),
+            );
+            body = body.push(
+                text(&answer.answer)
+                    .size(14)
+                    .style(|_| text::Style { color: Some(INK) }),
+            );
+            if answer.image_text_chars > 0 {
+                body = body.push(
+                    text(format!(
+                        "Grounded in {} characters of text read from the image.",
+                        answer.image_text_chars
+                    ))
+                    .size(12)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+                );
+            }
+            for citation in &answer.citations {
+                body = body.push(
+                    text(format!("· {citation}"))
+                        .size(12)
+                        .style(|_| text::Style { color: Some(MUTED) }),
+                );
+            }
+            match session.save_outcome() {
+                Some(SaveOutcome::Saved(path)) => {
+                    body = body.push(text(format!("Saved: {path} (searchable)")).size(12).style(
+                        |_| text::Style {
+                            color: Some(ACCENT),
+                        },
+                    ))
+                }
+                Some(SaveOutcome::Failed(error)) => {
+                    body = body.push(
+                        text(error)
+                            .size(12)
+                            .style(|_| text::Style { color: Some(ERROR) }),
+                    )
+                }
+                // Answered and not yet saved: the one persist action.
+                None => {
+                    body = body.push(
+                        button(text("Save exchange").style(|_| text::Style { color: Some(INK) }))
+                            .on_press(Message::VisionSavePressed)
+                            .padding(8),
+                    );
+                }
+            }
+        }
+        Some(Err(failure)) => {
+            body = body.push(
+                text(failure)
+                    .size(13)
+                    .style(|_| text::Style { color: Some(ERROR) }),
+            );
+        }
+        None => {}
+    }
 
     body = body.push(
         text("Escape to close")
