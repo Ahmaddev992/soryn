@@ -58,6 +58,7 @@ impl Default for Settings {
             saved_search_folders: Vec::new(),
             indexed_folders: Vec::new(),
             quick_action_pins: Vec::new(),
+            search_history: Vec::new(),
         }
     }
 }
@@ -141,6 +142,24 @@ pub struct Settings {
     /// unbounded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     quick_action_pins: Vec<String>,
+    /// Recent searches (D5.4): the queries the user actually ran,
+    /// oldest first, machine-local in `soryn.toml` like every other
+    /// setting here. Recorded automatically on a successful search and
+    /// capped at [`SEARCH_HISTORY_CAP`] so the section can never grow
+    /// unbounded; clearing wipes it in one user action.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    search_history: Vec<SearchHistoryEntry>,
+}
+
+/// One recent search (D5.4): the query as submitted plus the wall-clock
+/// instant it completed (unix ms). History is the automatic residue of
+/// real searches — not curated, unlike [`SavedSearch`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHistoryEntry {
+    /// The query text as submitted (trimmed).
+    pub query: String,
+    /// Wall-clock instant the search completed, unix ms.
+    pub timestamp_ms: u64,
 }
 
 /// One saved search (D7.2): a named query plus its scoped filters.
@@ -698,6 +717,47 @@ impl Settings {
         self.indexed_folders.len() != before
     }
 
+    /// The recent searches (D5.4), oldest first, in file order.
+    pub fn search_history(&self) -> &[SearchHistoryEntry] {
+        &self.search_history
+    }
+
+    /// Record one completed search in memory; [`SettingsStore::update`]
+    /// persists it. A blank query is silently ignored — the pane never
+    /// submits one, and history has nothing useful to say about a
+    /// non-search. Repeating the most recent query refreshes its
+    /// timestamp and moves it to the end (re-searching is recency); an
+    /// older repeat keeps its place — history is a log of what ran and
+    /// when, not a deduplicated set. The list is capped at
+    /// [`SEARCH_HISTORY_CAP`]; recording beyond the cap drops the
+    /// oldest entry.
+    pub fn record_search(&mut self, query: impl Into<String>, timestamp_ms: u64) {
+        let query = query.into().trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        if self.search_history.last().map(|e| e.query.as_str()) == Some(query.as_str()) {
+            self.search_history.pop();
+        }
+        self.search_history.push(SearchHistoryEntry {
+            query,
+            timestamp_ms,
+        });
+        if self.search_history.len() > SEARCH_HISTORY_CAP {
+            let overflow = self.search_history.len() - SEARCH_HISTORY_CAP;
+            self.search_history.drain(..overflow);
+        }
+    }
+
+    /// Clear the recent-search history in memory; [`SettingsStore::update`]
+    /// persists the empty list. Returns the number of entries removed —
+    /// the shell surfaces the count so a clear is never silent.
+    pub fn clear_search_history(&mut self) -> usize {
+        let cleared = self.search_history.len();
+        self.search_history.clear();
+        cleared
+    }
+
     /// Set a folder's pause flag in memory; [`SettingsStore::update`]
     /// persists it. An unknown path is a typed error — a pause that
     /// silently did nothing would hide the drift between UI and list.
@@ -793,6 +853,11 @@ pub const SAVED_SEARCH_FOLDERS_CAP: usize = 12;
 /// The quick-action pin cap (D4.4): the palette's quick-action row
 /// stays one row — pins beyond the cap drop the oldest.
 pub const QUICK_ACTION_PINS_CAP: usize = 6;
+
+/// The recent-search history cap (D5.4): the affordance stays a row and
+/// the `[settings]` section stays bounded — entries beyond the cap drop
+/// the oldest.
+pub const SEARCH_HISTORY_CAP: usize = 20;
 
 /// File-backed settings store: loads `[settings]` from `soryn.toml`,
 /// applies the env override, and saves changes back without disturbing
@@ -1211,6 +1276,135 @@ mod tests {
             settings.saved_searches().last().expect("non-empty").name,
             "s24"
         );
+    }
+
+    /// D5.4 acceptance: search history round-trips through the settings
+    /// store — record → drop the store → reopen at the same path →
+    /// identical entries and order. Restart is the point.
+    #[tokio::test]
+    async fn search_history_round_trips_through_the_store() {
+        let path = tmp_path("soryn-search-history-roundtrip");
+        std::fs::remove_file(&path).ok();
+        let store = SettingsStore::open_at(&path).expect("opens as defaults");
+
+        store
+            .update(|s| {
+                s.record_search("invoice total", 1_000);
+                s.record_search("ocr notes", 2_000);
+            })
+            .await
+            .expect("save");
+
+        // A fresh store over the same file — the restart stand-in —
+        // sees both entries, oldest first, timestamps intact.
+        let reloaded = SettingsStore::open_at(&path).expect("re-opens");
+        let history = reloaded.get().await.search_history().to_vec();
+        assert_eq!(
+            history,
+            vec![
+                SearchHistoryEntry {
+                    query: "invoice total".to_string(),
+                    timestamp_ms: 1_000,
+                },
+                SearchHistoryEntry {
+                    query: "ocr notes".to_string(),
+                    timestamp_ms: 2_000,
+                },
+            ]
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn recording_refreshes_recency_ignores_blanks() {
+        let mut settings = Settings::default();
+        settings.record_search("invoice total", 1_000);
+        settings.record_search("ocr notes", 2_000);
+        // Repeating the most recent query refreshes its timestamp and
+        // moves it to the end — one entry, not a duplicate.
+        settings.record_search("ocr notes", 3_000);
+        assert_eq!(settings.search_history().len(), 2);
+        assert_eq!(
+            settings.search_history().last().expect("non-empty").query,
+            "ocr notes"
+        );
+        assert_eq!(
+            settings
+                .search_history()
+                .last()
+                .expect("non-empty")
+                .timestamp_ms,
+            3_000
+        );
+        // An older repeat keeps its original place and the new run is
+        // appended at the end: history is a log of what ran and when,
+        // not a deduplicated set.
+        settings.record_search("invoice total", 4_000);
+        assert_eq!(settings.search_history().len(), 3);
+        assert_eq!(settings.search_history()[0].query, "invoice total");
+        assert_eq!(settings.search_history()[0].timestamp_ms, 1_000);
+        assert_eq!(
+            settings.search_history().last().expect("non-empty").query,
+            "invoice total"
+        );
+        assert_eq!(
+            settings
+                .search_history()
+                .last()
+                .expect("non-empty")
+                .timestamp_ms,
+            4_000
+        );
+
+        // Blanks are never recorded (the pane never submits one).
+        settings.record_search("   ", 5_000);
+        assert_eq!(settings.search_history().len(), 3);
+    }
+
+    #[test]
+    fn search_history_caps_at_twenty_dropping_oldest() {
+        let mut settings = Settings::default();
+        for index in 0..SEARCH_HISTORY_CAP as i32 + 5 {
+            settings.record_search(format!("q{index}"), index as u64);
+        }
+        assert_eq!(settings.search_history().len(), SEARCH_HISTORY_CAP);
+        // The five oldest are gone; the newest twenty remain in order.
+        assert_eq!(settings.search_history()[0].query, "q5");
+        assert_eq!(
+            settings.search_history().last().expect("non-empty").query,
+            "q24"
+        );
+    }
+
+    /// D5.4 acceptance: clear-history works — the list empties, the
+    /// empty list persists, and the count is reported so the shell can
+    /// surface it.
+    #[tokio::test]
+    async fn clearing_history_persists_and_reports_the_count() {
+        let path = tmp_path("soryn-search-history-clear");
+        std::fs::remove_file(&path).ok();
+        let store = SettingsStore::open_at(&path).expect("opens as defaults");
+        store
+            .update(|s| {
+                s.record_search("invoice total", 1_000);
+                s.record_search("ocr notes", 2_000);
+            })
+            .await
+            .expect("save");
+
+        let cleared = store
+            .update(|s| {
+                let cleared = s.clear_search_history();
+                assert_eq!(cleared, 2, "both entries were on the list");
+            })
+            .await
+            .expect("save");
+        assert!(cleared.search_history().is_empty());
+
+        // The empty list survived the "restart": a fresh store sees it.
+        let reloaded = SettingsStore::open_at(&path).expect("re-opens");
+        assert!(reloaded.get().await.search_history().is_empty());
+        std::fs::remove_file(&path).ok();
     }
 
     /// A settings file without saved searches (pre-stage-7) parses with

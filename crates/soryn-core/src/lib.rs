@@ -50,7 +50,9 @@ pub use search_transfer::{
     verify_saved_search_snippet_bytes, SavedSearchSnippet, SavedSearchSnippetError,
     SAVED_SEARCH_SNIPPET_VERSION,
 };
-pub use settings::{FolderStatus, IndexedFolder, SavedSearch, Settings, SettingsStore, Tier};
+pub use settings::{
+    FolderStatus, IndexedFolder, SavedSearch, SearchHistoryEntry, Settings, SettingsStore, Tier,
+};
 pub use settings_transfer::{
     apply_imported_settings, export_settings_bytes, verify_settings_bytes, SettingsTransferError,
 };

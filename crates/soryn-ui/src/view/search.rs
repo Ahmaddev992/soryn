@@ -6,6 +6,11 @@
 use crate::backend::SearchResponse;
 use soryn_ai::content_type::{content_type, ContentType};
 
+/// The recent-searches row cap (D5.4): the affordance stays one row —
+/// buttons beyond the cap are simply not rendered (the store's own cap
+/// bounds the list itself).
+pub const RECENT_ROW_CAP: usize = 8;
+
 /// Scoped-filter inputs the pane edits (D7.2). Raw strings: the user's
 /// typed values, validated at the capability boundary (unknown type
 /// keys and bad dates fail typed there, and the pane renders the
@@ -163,6 +168,9 @@ pub struct SearchState {
     /// Saved searches (D7.2), oldest first, loaded from the settings
     /// store at pane start and refreshed after each save.
     saved: Vec<soryn_core::SavedSearch>,
+    /// Recent searches (D5.4), oldest first, loaded from the settings
+    /// store at pane start and refreshed after each submit or clear.
+    recent: Vec<soryn_core::SearchHistoryEntry>,
     /// Docs a date-scoped query could not verify (no recorded date),
     /// reported by the core — the pane shows it rather than letting
     /// hits vanish silently.
@@ -181,6 +189,7 @@ impl SearchState {
             results_for: String::new(),
             filters: SearchFilterState::default(),
             saved: Vec::new(),
+            recent: Vec::new(),
             date_unknown_skipped: 0,
             grouping: None,
         }
@@ -229,6 +238,28 @@ impl SearchState {
     /// after each save).
     pub fn saved_searches_loaded(&mut self, saved: Vec<soryn_core::SavedSearch>) {
         self.saved = saved;
+    }
+
+    /// The recent searches (D5.4), oldest first.
+    pub fn recent_searches(&self) -> &[soryn_core::SearchHistoryEntry] {
+        &self.recent
+    }
+
+    /// Recent searches loaded from the settings store (pane start,
+    /// after each submit or clear).
+    pub fn recent_searches_loaded(&mut self, recent: Vec<soryn_core::SearchHistoryEntry>) {
+        self.recent = recent;
+    }
+
+    /// The recent-search queries to render, newest first, capped at
+    /// [`RECENT_ROW_CAP`] so the pane row stays one row.
+    pub fn recent_query_buttons(&self) -> Vec<String> {
+        self.recent
+            .iter()
+            .rev()
+            .take(RECENT_ROW_CAP)
+            .map(|entry| entry.query.clone())
+            .collect()
     }
 
     /// The current query + filters as a backend request (what submit
@@ -611,5 +642,42 @@ mod tests {
         assert!(!state.can_save());
         state.filter_changed(FilterField::Directory, "~/scans".to_string());
         assert!(state.can_save());
+    }
+
+    // ---- D5.4: recent searches ----
+
+    fn history_entry(query: &str, timestamp_ms: u64) -> soryn_core::SearchHistoryEntry {
+        soryn_core::SearchHistoryEntry {
+            query: query.to_string(),
+            timestamp_ms,
+        }
+    }
+
+    #[test]
+    fn recent_buttons_render_newest_first_capped() {
+        let mut state = SearchState::new();
+        // Empty history: no buttons, honest empty state.
+        assert!(state.recent_query_buttons().is_empty());
+        let history: Vec<_> = (0..RECENT_ROW_CAP + 4)
+            .map(|i| history_entry(&format!("q{i}"), i as u64))
+            .collect();
+        state.recent_searches_loaded(history);
+        let buttons = state.recent_query_buttons();
+        assert_eq!(buttons.len(), RECENT_ROW_CAP);
+        // Newest first: the store keeps oldest-last order, the row
+        // reverses it.
+        assert_eq!(buttons[0], "q11");
+        assert_eq!(buttons.last().expect("non-empty"), "q4");
+    }
+
+    #[test]
+    fn pressing_a_recent_entry_refills_and_submits() {
+        let mut state = SearchState::new();
+        state.recent_searches_loaded(vec![history_entry("invoice total", 1_000)]);
+        // The shell's RecentSearchPressed handler: refill, then submit.
+        state.query_changed(state.recent_query_buttons()[0].clone());
+        let staged = state.submit();
+        assert_eq!(staged.as_deref(), Some("invoice total"));
+        assert!(matches!(state.status(), SearchStatus::Loading));
     }
 }

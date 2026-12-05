@@ -1036,10 +1036,23 @@ fn permission_state_for(
 
 impl ShellBackend for CoreBackend {
     fn search(&self, request: SearchRequest) -> BackendFuture<SearchResponse> {
+        let settings = Arc::clone(&self.settings);
         let invocation = self.invoke_typed(SEARCH_CAPABILITY, request.to_capability_input());
         Box::pin(async move {
             let payload = invocation.await?;
             let echoed_query = payload["query"].as_str().unwrap_or_default().to_string();
+            // D5.4: one successful search is one history entry — recorded
+            // here, the single code path every search entry (pane,
+            // palette prompt, saved-search run, retry) drives. Behind the
+            // same usage_recording gate as every other recording; a
+            // failed save must never fail the search it recorded.
+            if settings.get().await.usage_recording() {
+                let query = echoed_query.clone();
+                let stamp = crate::view::usage::now_ms();
+                if let Err(error) = settings.update(|s| s.record_search(query, stamp)).await {
+                    tracing::warn!(%error, "search history write failed");
+                }
+            }
             parse_search_response(&echoed_query, payload)
         })
     }
@@ -1084,6 +1097,24 @@ impl ShellBackend for CoreBackend {
                 .await
                 .map_err(Self::map_core_error)?;
             Ok(settings.get().await.saved_searches().to_vec())
+        })
+    }
+
+    fn search_history(&self) -> BackendFuture<Vec<soryn_core::SearchHistoryEntry>> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move { Ok(settings.get().await.search_history().to_vec()) })
+    }
+
+    fn clear_search_history(&self) -> BackendFuture<Vec<soryn_core::SearchHistoryEntry>> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            settings
+                .update(|s| {
+                    s.clear_search_history();
+                })
+                .await
+                .map_err(Self::map_core_error)?;
+            Ok(Vec::new())
         })
     }
 
@@ -1868,6 +1899,24 @@ pub fn assemble_shell(
     settings: Arc<soryn_core::SettingsStore>,
     scene: AuroraScene,
 ) -> ShellAssembly {
+    assemble_shell_with_lab(
+        search_service,
+        settings,
+        scene,
+        soryn_lab::lab_backend_from_env(),
+    )
+}
+
+/// D5.4: [`assemble_shell`] with the lab backend chosen by the caller —
+/// the headless session pins the reference/mock backend so the
+/// analytics loop is exercisable without a sidecar process; the
+/// production assembly keeps env-based selection.
+pub fn assemble_shell_with_lab(
+    search_service: Arc<soryn_ai::SearchService>,
+    settings: Arc<soryn_core::SettingsStore>,
+    scene: AuroraScene,
+    lab_backend: Arc<dyn soryn_lab::LabBackend>,
+) -> ShellAssembly {
     let scene_state = Arc::new(ScenePresetState::new(scene));
     let registry = Arc::new(soryn_core::CapabilityRegistry::new());
     // A handle for the folder-scope registration at the end of the
@@ -1932,8 +1981,9 @@ pub fn assemble_shell(
     // (`SORYN_LAB_ENDPOINT`) they register behind the unavailable stub —
     // the catalog is identical either way; a call degrades into a typed
     // `lab.unavailable:` failure, never a panic (degradation is the
-    // design).
-    soryn_lab::register_lab_capabilities(&registry, soryn_lab::lab_backend_from_env())
+    // design). The caller-chosen backend (D5.4's explicit-lab variant)
+    // replaces the env selection.
+    soryn_lab::register_lab_capabilities(&registry, lab_backend)
         .expect("lab capabilities must register");
 
     // Stage 4 (D4.2): the scene preset capability — the renderer's one

@@ -372,6 +372,15 @@ pub trait ShellBackend: Send + Sync {
         request: SearchRequest,
     ) -> BackendFuture<Vec<soryn_core::SavedSearch>>;
 
+    /// The recent searches (D5.4), oldest first, from the local
+    /// settings store. Local-only I/O: a file read, never a network
+    /// call.
+    fn search_history(&self) -> BackendFuture<Vec<soryn_core::SearchHistoryEntry>>;
+
+    /// Clear the recent searches (D5.4) and return the updated (now
+    /// empty) list so the caller can render the outcome.
+    fn clear_search_history(&self) -> BackendFuture<Vec<soryn_core::SearchHistoryEntry>>;
+
     /// Local chat with cited answers.
     fn chat(&self, message: String) -> BackendFuture<ChatResponse>;
 
