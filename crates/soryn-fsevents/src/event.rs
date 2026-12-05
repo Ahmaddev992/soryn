@@ -19,6 +19,12 @@ pub struct FileEvent {
     /// `modified`, `deleted`, `renamed`, ...).
     pub action: String,
     pub timestamp_ms: u64,
+    /// For a `renamed` event: the path the file had before the rename,
+    /// when the source can know it (the FRN map holds the old path
+    /// until the new name is applied). `None` from sources that report
+    /// only the new name — consumers use it to retire the old index
+    /// document and to follow note anchors pointing at the old path.
+    pub previous_path: Option<String>,
 }
 
 /// A `fs.watch_start` request to the backend: the paths to watch. The

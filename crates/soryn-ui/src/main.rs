@@ -71,6 +71,10 @@ fn gui_main() -> iced::Result {
     // D4.1: the backend owns the SAME search instance the assembly
     // registered `vision.ask` against — the save-exchange path needs it.
     backend.with_search(Arc::clone(&assembly.search));
+    // D5.3: the backend owns the SAME notes store the assembly
+    // registered `notes.manage` against — the settings export carries
+    // its notes and an import restores into it.
+    backend.with_notes(Arc::clone(&assembly.notes));
     backend.grant_shell_scope();
 
     let state = ShellState::new(Arc::new(backend), Principal::new("soryn.shell"));

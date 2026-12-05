@@ -438,6 +438,7 @@ mod tests {
             path: path.to_owned(),
             action: "modified".to_owned(),
             timestamp_ms: 1,
+            previous_path: None,
         }
     }
 

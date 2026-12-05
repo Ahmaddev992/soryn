@@ -11,6 +11,11 @@
 pub enum ContentType {
     Document,
     Note,
+    /// A machine-local knowledge note (D5.3) — a `note://` document the
+    /// notes store owns. Distinct from [`ContentType::Note`] (note
+    /// *files* on disk): a knowledge note lives in the notes store, and
+    /// filters and group headings must be able to tell the two apart.
+    Knowledge,
     Image,
     Code,
     Other,
@@ -23,6 +28,7 @@ impl ContentType {
         match self {
             ContentType::Document => "document",
             ContentType::Note => "note",
+            ContentType::Knowledge => "knowledge",
             ContentType::Image => "image",
             ContentType::Code => "code",
             ContentType::Other => "other",
@@ -34,6 +40,7 @@ impl ContentType {
         match self {
             ContentType::Document => "Documents",
             ContentType::Note => "Notes",
+            ContentType::Knowledge => "Knowledge",
             ContentType::Image => "Images",
             ContentType::Code => "Code",
             ContentType::Other => "Other",
@@ -41,9 +48,10 @@ impl ContentType {
     }
 
     /// Every variant in the fixed display order the shell groups by.
-    pub const DISPLAY_ORDER: [ContentType; 5] = [
+    pub const DISPLAY_ORDER: [ContentType; 6] = [
         ContentType::Document,
         ContentType::Note,
+        ContentType::Knowledge,
         ContentType::Image,
         ContentType::Code,
         ContentType::Other,
@@ -55,17 +63,35 @@ impl ContentType {
         match key {
             "document" => Some(ContentType::Document),
             "note" => Some(ContentType::Note),
+            "knowledge" => Some(ContentType::Knowledge),
             "image" => Some(ContentType::Image),
             "code" => Some(ContentType::Code),
             "other" => Some(ContentType::Other),
             _ => None,
         }
     }
+
+    /// Every valid filter key, in display order — the vocabulary the
+    /// typed-error messages render, so a new variant cannot ship
+    /// without its error text (the lists are generated, not hand-typed).
+    pub const ALL_KEYS: [&'static str; 6] =
+        ["document", "note", "knowledge", "image", "code", "other"];
+
+    /// The valid-keys fragment for typed-error messages — one source,
+    /// so the message and [`ContentType::from_key`] can never disagree.
+    pub fn keys_help() -> String {
+        Self::ALL_KEYS.join(", ")
+    }
 }
 
 /// Classify a path by its extension, case-insensitively. A path with no
-/// extension classifies as `Other`.
+/// extension classifies as `Other` — except `note://` doc ids (D5.3
+/// knowledge notes), which classify as [`ContentType::Knowledge`] by
+/// their scheme prefix: a note has no file extension to read.
 pub fn content_type(path: &str) -> ContentType {
+    if path.starts_with("note://") {
+        return ContentType::Knowledge;
+    }
     let ext = path
         .rsplit_once('.')
         .filter(|(stem, _)| !stem.is_empty())

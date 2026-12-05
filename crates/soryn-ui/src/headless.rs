@@ -91,6 +91,9 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
     // D4.1: the backend owns the SAME search instance the assembly
     // registered `vision.ask` against — the save-exchange path needs it.
     backend.with_search(Arc::clone(&assembly.search));
+    // D5.3: the notes store rides the same assembly — the scripted
+    // session below drives notes through the registry capability.
+    backend.with_notes(Arc::clone(&assembly.notes));
     backend.grant_shell_scope();
     // D4.1: the vision round trip below exercises the capability's own
     // typed degradation (no model configured in the scripted session),
@@ -396,12 +399,15 @@ mod tests {
         // Since D5.2 chat is the real Candle capability (degraded typed
         // here — no model). Stage-4 (D4.2): scene.preset.apply joins
         // the same catalog. D2.3: folders.manage joins it too — the
-        // settings surface's folder-scope capability.
+        // settings surface's folder-scope capability. D5.3:
+        // notes.manage joins it as well — the knowledge-notes
+        // capability.
         assert_eq!(
             summary.catalog,
             vec![
                 "chat.respond",
                 soryn_ai::FOLDERS_CAPABILITY,
+                soryn_ai::NOTES_CAPABILITY,
                 soryn_fsevents::EVENTS_CAPABILITY,
                 soryn_fsevents::WATCH_START_CAPABILITY,
                 soryn_fsevents::WATCH_STOP_CAPABILITY,

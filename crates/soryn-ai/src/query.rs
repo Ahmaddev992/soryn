@@ -387,7 +387,8 @@ fn parse_field_pred(name: &str, value: &str) -> Result<FieldPred, String> {
         "type" => ContentType::from_key(&value.to_ascii_lowercase())
             .ok_or_else(|| {
                 format!(
-                    "unknown content type '{value}' (valid: document, note, image, code, other)"
+                    "unknown content type '{value}' (valid: {})",
+                    ContentType::keys_help()
                 )
             })
             .map(FieldPred::Type),

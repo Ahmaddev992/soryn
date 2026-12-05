@@ -638,7 +638,8 @@ fn parse_search_filters(value: Option<&Value>) -> Result<Option<SearchFilters>, 
                 let kind = ContentType::from_key(key).ok_or_else(|| {
                     format!(
                         "filters.type '{key}' is not a content type \
-                             (document, note, image, code, other)"
+                             ({})",
+                        ContentType::keys_help()
                     )
                 })?;
                 filters.content_type = Some(kind);

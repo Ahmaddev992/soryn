@@ -64,6 +64,13 @@ struct SettingsExportPayload {
     /// without the field parses unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     audit: Vec<Json>,
+    /// The knowledge notes (D5.3), as verbatim JSON records — same
+    /// carrier discipline as `audit`: the schema is soryn-ai's, the
+    /// signature covers the bytes, and the field is optional-with-
+    /// default so a v1 payload written before notes existed parses
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<Json>,
 }
 
 /// Typed import failures. Its own enum on the [`crate::settings::
@@ -168,12 +175,14 @@ fn payload_bytes(payload: &SettingsExportPayload) -> CoreResult<Vec<u8>> {
 /// whose tier is reset to the free default, so no code path can leak
 /// entitlement into a backup. `audit` is the automation audit trail
 /// (D3.5) as verbatim JSON records — carried, not interpreted; an
-/// empty trail serializes no field at all.
+/// empty trail serializes no field at all. `notes` is the knowledge-
+/// notes store (D5.3) as verbatim records, same discipline.
 pub fn export_settings_bytes(
     settings: &Settings,
     signing_key: &ed25519_dalek::SigningKey,
     exported_at_ms: u64,
     audit: Vec<Json>,
+    notes: Vec<Json>,
 ) -> CoreResult<Vec<u8>> {
     let mut settings = settings.clone();
     settings.reset_tier();
@@ -183,6 +192,7 @@ pub fn export_settings_bytes(
         exported_at_ms,
         settings,
         audit,
+        notes,
     };
     let signature = signing_key.sign(&payload_bytes(&payload)?);
     let file = SettingsExportFile {
@@ -194,12 +204,13 @@ pub fn export_settings_bytes(
 }
 
 /// Verify signed export bytes and return the settings they carry plus
-/// the carried audit trail (D3.5) as verbatim JSON records. Order is
-/// fixed: parse the document, parse the version, parse the signature,
-/// verify over the exact payload bytes, only then hand the settings
-/// out — a failure anywhere leaves nothing applied (the caller has not
-/// received a [`Settings`] to apply).
-pub fn verify_settings_bytes(bytes: &[u8]) -> CoreResult<(Settings, Vec<Json>)> {
+/// the carried audit trail (D3.5) and knowledge notes (D5.3) as
+/// verbatim JSON records. Order is fixed: parse the document, parse
+/// the version, parse the signature, verify over the exact payload
+/// bytes, only then hand the settings out — a failure anywhere leaves
+/// nothing applied (the caller has not received a [`Settings`] value
+/// to apply).
+pub fn verify_settings_bytes(bytes: &[u8]) -> CoreResult<(Settings, Vec<Json>, Vec<Json>)> {
     let file: SettingsExportFile = serde_json::from_slice(bytes).map_err(|e| {
         CoreError::Settings(crate::settings::SettingsError::Parse(
             SettingsTransferError::Malformed(e.to_string()).to_string(),
@@ -257,7 +268,11 @@ pub fn verify_settings_bytes(bytes: &[u8]) -> CoreResult<(Settings, Vec<Json>)> 
                 SettingsTransferError::SignatureBad.to_string(),
             ))
         })?;
-    Ok((file.payload.settings, file.payload.audit))
+    Ok((
+        file.payload.settings,
+        file.payload.audit,
+        file.payload.notes,
+    ))
 }
 
 /// Apply verified import settings to the live store. Everything the
@@ -307,9 +322,16 @@ mod tests {
     #[test]
     fn export_import_round_trips_settings() {
         let settings = populated_settings();
-        let bytes = export_settings_bytes(&settings, &test_key(), 1_700_000_123_456, Vec::new())
-            .expect("export cannot fail for a valid settings value");
-        let (imported, _) = verify_settings_bytes(&bytes).expect("self-signed export must verify");
+        let bytes = export_settings_bytes(
+            &settings,
+            &test_key(),
+            1_700_000_123_456,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("export cannot fail for a valid settings value");
+        let (imported, _, _) =
+            verify_settings_bytes(&bytes).expect("self-signed export must verify");
         assert_eq!(imported.theme(), Some("calm"));
         assert_eq!(imported.checkout_url(), settings.checkout_url());
         assert_eq!(imported.catalog_url(), settings.catalog_url());
@@ -322,9 +344,10 @@ mod tests {
     fn export_never_carries_tier() {
         let mut settings = populated_settings();
         settings.set_tier(crate::settings::Tier::Pro);
-        let bytes = export_settings_bytes(&settings, &test_key(), 1, Vec::new())
+        let bytes = export_settings_bytes(&settings, &test_key(), 1, Vec::new(), Vec::new())
             .expect("export cannot fail for a valid settings value");
-        let (imported, _) = verify_settings_bytes(&bytes).expect("self-signed export must verify");
+        let (imported, _, _) =
+            verify_settings_bytes(&bytes).expect("self-signed export must verify");
         assert_eq!(imported.tier(), crate::settings::Tier::Free);
     }
 
@@ -354,9 +377,9 @@ mod tests {
                 "recorded_at_unix": 1_700_000_100
             }),
         ];
-        let bytes = export_settings_bytes(&settings, &test_key(), 1, audit.clone())
+        let bytes = export_settings_bytes(&settings, &test_key(), 1, audit.clone(), Vec::new())
             .expect("export cannot fail for a valid settings value");
-        let (imported, carried) =
+        let (imported, carried, _) =
             verify_settings_bytes(&bytes).expect("self-signed export must verify");
         assert_eq!(imported.theme(), Some("calm"));
         assert_eq!(carried, audit);
@@ -370,23 +393,69 @@ mod tests {
     #[test]
     fn export_without_audit_field_verifies_to_an_empty_trail() {
         let settings = populated_settings();
-        let bytes = export_settings_bytes(&settings, &test_key(), 1, Vec::new())
+        let bytes = export_settings_bytes(&settings, &test_key(), 1, Vec::new(), Vec::new())
             .expect("export cannot fail for a valid settings value");
         let raw = String::from_utf8(bytes.clone()).expect("export is JSON text");
         assert!(
             !raw.contains("\"audit\""),
             "an empty trail serializes no audit field: {raw}"
         );
-        let (imported, carried) =
+        let (imported, carried, _) =
             verify_settings_bytes(&bytes).expect("self-signed export must verify");
         assert_eq!(imported.theme(), Some("calm"));
         assert!(carried.is_empty());
     }
 
+    /// D5.3: knowledge notes ride the signed export as verbatim
+    /// records — the bytes that arrive are the bytes that were signed,
+    /// and an export with no notes serializes no notes field at all
+    /// (the `default` on the field is the v1 back-compat seam, same
+    /// as the audit trail's).
+    #[test]
+    fn export_import_round_trips_notes() {
+        let settings = populated_settings();
+        let notes = vec![
+            serde_json::json!({
+                "id": "note-1",
+                "title": "Duplicate invoice",
+                "body": "the copy of the March scan",
+                "anchor": { "kind": "file", "path": "~/scans/invoice.pdf" },
+                "created_at_ms": 1_700_000_000,
+                "updated_at_ms": 1_700_000_000
+            }),
+            serde_json::json!({
+                "id": "note-2",
+                "title": "Budget decision",
+                "body": "at 12:30 in the standup recording",
+                "anchor": { "kind": "transcript", "path": "~/media/standup.mp3", "start_ms": 753_000 },
+                "created_at_ms": 1_700_000_100,
+                "updated_at_ms": 1_700_000_100
+            }),
+        ];
+        let bytes = export_settings_bytes(&settings, &test_key(), 1, Vec::new(), notes.clone())
+            .expect("export cannot fail for a valid settings value");
+        let (imported, audit, carried) =
+            verify_settings_bytes(&bytes).expect("self-signed export must verify");
+        assert_eq!(imported.theme(), Some("calm"));
+        assert!(audit.is_empty());
+        assert_eq!(carried, notes);
+        // The carried records are byte-identical JSON — the carrier
+        // never reshaped them.
+        assert_eq!(carried[0]["anchor"]["kind"], "file");
+        // An export with no notes serializes no notes field.
+        let bare = export_settings_bytes(&settings, &test_key(), 1, Vec::new(), Vec::new())
+            .expect("export cannot fail for a valid settings value");
+        let raw = String::from_utf8(bare).expect("export is JSON text");
+        assert!(
+            !raw.contains("\"notes\""),
+            "an empty note list serializes no notes field: {raw}"
+        );
+    }
+
     #[test]
     fn mutated_payload_is_typed_rejection() {
         let settings = populated_settings();
-        let bytes = export_settings_bytes(&settings, &test_key(), 1, Vec::new())
+        let bytes = export_settings_bytes(&settings, &test_key(), 1, Vec::new(), Vec::new())
             .expect("export cannot fail for a valid settings value");
         // Flip one character inside the payload's theme value — a
         // hand-edited backup file.
@@ -406,7 +475,7 @@ mod tests {
     #[test]
     fn mutated_signature_is_typed_rejection() {
         let settings = populated_settings();
-        let bytes = export_settings_bytes(&settings, &test_key(), 1, Vec::new())
+        let bytes = export_settings_bytes(&settings, &test_key(), 1, Vec::new(), Vec::new())
             .expect("export cannot fail for a valid settings value");
         // serde_json writes compact — no space after the colon — so the
         // mutation targets the exact bytes on the wire.
@@ -436,7 +505,7 @@ mod tests {
     #[test]
     fn wrong_version_is_typed_rejection() {
         let settings = populated_settings();
-        let bytes = export_settings_bytes(&settings, &test_key(), 1, Vec::new())
+        let bytes = export_settings_bytes(&settings, &test_key(), 1, Vec::new(), Vec::new())
             .expect("export cannot fail for a valid settings value");
         let raw = String::from_utf8(bytes).expect("export is JSON text");
         let mutated = raw.replace("\"version\":1,", "\"version\":99,");
@@ -451,13 +520,13 @@ mod tests {
     #[test]
     fn wrong_key_is_typed_rejection() {
         let settings = populated_settings();
-        let bytes = export_settings_bytes(&settings, &test_key(), 1, Vec::new())
+        let bytes = export_settings_bytes(&settings, &test_key(), 1, Vec::new(), Vec::new())
             .expect("export cannot fail for a valid settings value");
         // Signed by one key, verified as if another machine's file —
         // the embedded public key is what rotates, so simulate a forged
         // pairing by re-signing under a different key.
         let other_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
-        let other_bytes = export_settings_bytes(&settings, &other_key, 1, Vec::new())
+        let other_bytes = export_settings_bytes(&settings, &other_key, 1, Vec::new(), Vec::new())
             .expect("export cannot fail for a valid settings value");
         assert!(verify_settings_bytes(&other_bytes).is_ok());
         // And a signature from the wrong key over the same payload is
