@@ -60,4 +60,23 @@ pub enum CoreError {
         policy_id: String,
         rule: String,
     },
+
+    /// The user's own capability policy (0.4 D6.2) denies this
+    /// invocation: a `deny` effect the user authored in the settings
+    /// surface matched the capability at the shared gate. Distinct from
+    /// [`CoreError::PolicyDenied`] — the admin's restriction and the
+    /// user's own are different voices, and the surfaces name which one
+    /// spoke.
+    #[error("capability policy denies '{capability}': the '{pattern}' rule is set to deny")]
+    CapabilityPolicyDenied { capability: String, pattern: String },
+
+    /// The user's capability policy (0.4 D6.2) sets this capability to
+    /// `ask`: the invocation is refused with this typed error until the
+    /// capability is approved for this session
+    /// (`registry.approve_capability_ask`) — the approval-bridge flow
+    /// surfaces the prompt. The capability did not run.
+    #[error(
+        "capability '{capability}' asks for approval — approve it once for this session or set its policy to allow"
+    )]
+    CapabilityPolicyAsk { capability: String },
 }
