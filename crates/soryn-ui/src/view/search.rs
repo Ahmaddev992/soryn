@@ -109,6 +109,34 @@ pub fn preview_line(hit: &crate::backend::SearchHit) -> String {
         snippet.to_string()
     }
 }
+
+/// The semantic-group summary band (D5.2): one `label · preview` row
+/// per group, above the content-type sections. Empty when the payload
+/// carries no groups (older core, typed degradation) — the band
+/// renders only from real grouping data.
+pub fn semantic_band_rows(
+    grouping: Option<&crate::backend::SearchGrouping>,
+) -> Vec<(String, String)> {
+    match grouping {
+        Some(crate::backend::SearchGrouping::Grouped { groups }) => groups
+            .iter()
+            .map(|group| (group.label.clone(), group.preview.clone()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The typed degradation line (D5.2): why the result set did not
+/// group, when the payload says so. Older payloads (no field) render
+/// nothing — the absence of grouping data is not a reason.
+pub fn ungrouped_reason(grouping: Option<&crate::backend::SearchGrouping>) -> Option<&str> {
+    match grouping {
+        Some(crate::backend::SearchGrouping::Ungrouped { reason }) if !reason.is_empty() => {
+            Some(reason.as_str())
+        }
+        _ => None,
+    }
+}
 /// The four states the pane can be in; illegal states unrepresentable.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SearchStatus {
@@ -139,6 +167,9 @@ pub struct SearchState {
     /// reported by the core — the pane shows it rather than letting
     /// hits vanish silently.
     date_unknown_skipped: u64,
+    /// Semantic grouping of the current results (D5.2). `None` for
+    /// older payloads — no band renders, nothing invented.
+    grouping: Option<crate::backend::SearchGrouping>,
 }
 
 impl SearchState {
@@ -151,6 +182,7 @@ impl SearchState {
             filters: SearchFilterState::default(),
             saved: Vec::new(),
             date_unknown_skipped: 0,
+            grouping: None,
         }
     }
 
@@ -177,6 +209,11 @@ impl SearchState {
     /// The honest skip counter from the last date-scoped response.
     pub fn date_unknown_skipped(&self) -> u64 {
         self.date_unknown_skipped
+    }
+
+    /// The semantic grouping of the current results (D5.2).
+    pub fn grouping(&self) -> Option<&crate::backend::SearchGrouping> {
+        self.grouping.as_ref()
     }
 
     /// One filter input changed.
@@ -258,11 +295,13 @@ impl SearchState {
         self.results_for = response.query;
         self.hits = response.hits;
         self.date_unknown_skipped = response.date_unknown_skipped;
+        self.grouping = response.grouping;
     }
 
     pub fn failed(&mut self, message: String) {
         self.status = SearchStatus::Error(message);
         self.hits = Vec::new();
+        self.grouping = None;
     }
 
     /// Retry after an error: re-submits the last query text.
@@ -306,6 +345,7 @@ mod tests {
                 })
                 .collect(),
             date_unknown_skipped: 0,
+            grouping: None,
         }
     }
 
@@ -390,6 +430,70 @@ mod tests {
         // group, after the payload-typed one.
         assert_eq!(groups[1].hits.len(), 2);
         assert_eq!(groups[1].hits[1].path, "~/notes/quarter.md");
+    }
+
+    #[test]
+    fn semantic_band_renders_only_from_real_grouping_data() {
+        use crate::backend::{SearchGrouping, SemanticGroup};
+        let grouped = SearchGrouping::Grouped {
+            groups: vec![
+                SemanticGroup {
+                    label: "invoice".to_string(),
+                    members: vec!["~/a.pdf".into()],
+                    preview: "2 results · invoice-1.pdf, invoice-2.pdf".to_string(),
+                },
+                SemanticGroup {
+                    label: "receipt".to_string(),
+                    members: Vec::new(),
+                    preview: "3 results · receipt-1.pdf".to_string(),
+                },
+            ],
+        };
+        assert_eq!(
+            semantic_band_rows(Some(&grouped)),
+            vec![
+                (
+                    "invoice".to_string(),
+                    "2 results · invoice-1.pdf, invoice-2.pdf".to_string()
+                ),
+                (
+                    "receipt".to_string(),
+                    "3 results · receipt-1.pdf".to_string()
+                ),
+            ]
+        );
+        // Older payload / typed degradation: no band, nothing invented.
+        assert!(semantic_band_rows(None).is_empty());
+        assert!(semantic_band_rows(Some(&SearchGrouping::Ungrouped {
+            reason: "no embedded documents in the result set".to_string()
+        }))
+        .is_empty());
+    }
+
+    #[test]
+    fn ungrouped_reason_surfaces_only_when_typed() {
+        use crate::backend::SearchGrouping;
+        assert_eq!(
+            ungrouped_reason(Some(&SearchGrouping::Ungrouped {
+                reason: "results are not similar enough to group".to_string()
+            })),
+            Some("results are not similar enough to group")
+        );
+        assert_eq!(ungrouped_reason(None), None);
+    }
+
+    #[test]
+    fn results_arrival_carries_grouping_and_failure_clears_it() {
+        use crate::backend::SearchGrouping;
+        let mut state = SearchState::new();
+        let mut resp = response("q", 2);
+        resp.grouping = Some(SearchGrouping::Ungrouped {
+            reason: "no embedded documents in the result set".to_string(),
+        });
+        state.results_arrived(resp);
+        assert!(state.grouping().is_some());
+        state.failed("boom".to_string());
+        assert!(state.grouping().is_none());
     }
 
     #[test]

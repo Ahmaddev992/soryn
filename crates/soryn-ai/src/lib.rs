@@ -25,6 +25,7 @@ pub mod bm25;
 pub mod budget;
 pub mod capability;
 pub mod chat;
+pub mod cluster;
 /// Model-directory configuration (D5.4): `soryn.toml` `[models]` table
 /// with `SORYN_*_MODEL_DIR` env override.
 pub mod config;

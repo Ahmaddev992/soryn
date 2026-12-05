@@ -264,6 +264,52 @@ impl SearchService {
         Ok(())
     }
 
+    /// The stored vectors for `doc_ids`, present only — grouping (D5.2)
+    /// reads exactly the persisted embedding state; docs without a
+    /// stored vector are simply absent from the returned pairs. Output
+    /// order is the caller's input order.
+    pub fn vectors_for(&self, doc_ids: &[String]) -> Vec<(String, Vec<f32>)> {
+        let vectors = self.vectors.read().expect("search vectors mutex poisoned");
+        doc_ids
+            .iter()
+            .filter_map(|id| vectors.get(id).map(|v| (id.clone(), v.clone())))
+            .collect()
+    }
+
+    /// Semantic grouping over one result set (D5.2): clusters the
+    /// embedded subset of `doc_ids` into named groups with previews,
+    /// as the additive `grouping` response field's JSON. Typed
+    /// `ungrouped` status with a displayable reason when the result
+    /// set carries no usable embeddings or no real clusters.
+    /// Deterministic given the same index: pure functions of ids and
+    /// stored vectors, canonical order inside.
+    pub fn group_hits(&self, doc_ids: &[String]) -> serde_json::Value {
+        let vectors = self.vectors_for(doc_ids);
+        let grouping = crate::cluster::cluster_by_similarity(
+            vectors,
+            crate::cluster::ClusterConfig::default(),
+        );
+        match grouping {
+            crate::cluster::Grouping::Grouped { groups } => json!({
+                "status": "grouped",
+                "groups": groups
+                    .iter()
+                    .map(|group| {
+                        json!({
+                            "label": group.label,
+                            "members": group.members,
+                            "preview": group.preview,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            }),
+            crate::cluster::Grouping::Ungrouped { reason } => json!({
+                "status": "ungrouped",
+                "reason": reason,
+            }),
+        }
+    }
+
     /// Index one document. `doc_id` is what hits show as their path (or
     /// location id) — the shell opens it.
     pub fn add_document(&self, doc_id: impl Into<String>, text: &str) {
@@ -540,8 +586,8 @@ pub fn register_search_capability(
 ) -> Result<(), CoreError> {
     let metadata = CapabilityMetadata::new(
         SEARCH_CAPABILITY,
-        "0.4.0",
-        "Hybrid search over the local index (soryn-ai: BM25 lexical side; vector side degrades without a model). structured: true parses the query string as the D5.1 grammar — type:/folder:/date:/size:/tag: predicates with AND/OR/NOT",
+        "0.5.0",
+        "Hybrid search over the local index (soryn-ai: BM25 lexical side; vector side degrades without a model). structured: true parses the query string as the D5.1 grammar — type:/folder:/date:/size:/tag: predicates with AND/OR/NOT. group: true (default) clusters the result set by stored embedding similarity into named groups with previews (D5.2) — typed ungrouped reason when the hits carry no usable embeddings",
     )
     .requiring(scope);
 
@@ -558,6 +604,7 @@ pub fn register_search_capability(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let filters = parse_search_filters(input.get("filters"))?;
+            let group = input.get("group").and_then(Value::as_bool).unwrap_or(true);
             if structured && filters.is_some() {
                 return Err(
                     "the filters object cannot be combined with structured: true — put the fielded predicates in the query string"
@@ -574,6 +621,7 @@ pub fn register_search_capability(
                 let (matches, skipped) = service.query_filtered(&query, limit, filters.as_ref());
                 (matches, skipped, None)
             };
+            let hit_doc_ids: Vec<String> = matches.iter().map(|hit| hit.doc_id.clone()).collect();
             let hits: Vec<Value> = matches
                 .into_iter()
                 .map(|hit| {
@@ -604,6 +652,14 @@ pub fn register_search_capability(
                     "candidates": stats.candidates,
                     "scored": stats.scored,
                 });
+            }
+            // D5.2: semantic grouping over the result set's stored
+            // embeddings — additive field, typed ungrouped reason, and
+            // deterministic given the same index. Opt-out with
+            // `group: false` for callers that want the raw list.
+            if group {
+                let grouping = service.group_hits(&hit_doc_ids);
+                response["grouping"] = grouping;
             }
             Ok(response)
         }
@@ -1819,6 +1875,99 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out["hits"], json!([]));
+    }
+
+    /// Corpus with stored embeddings: two similar invoices, one
+    /// unrelated note — the D5.2 grouping fixture.
+    fn service_with_embedded_corpus() -> Arc<SearchService> {
+        let service = service_with_corpus();
+        service
+            .store_vector("~/scans/invoice-2024-001.pdf", vec![1.0, 0.0, 0.0, 0.0])
+            .expect("store");
+        service
+            .store_vector("~/scans/invoice-2024-002.pdf", vec![0.99, 0.1, 0.0, 0.0])
+            .expect("store");
+        service
+            .store_vector("~/notes/lisbon.md", vec![0.0, 0.0, 1.0, 0.0])
+            .expect("store");
+        service
+    }
+
+    async fn invoke_search(registry: &Arc<CapabilityRegistry>, input: Value) -> Value {
+        let user = Principal::new("test.shell");
+        soryn_core::grant_scope(registry, user.clone(), Scope::new(TEST_SCOPE));
+        registry
+            .invoke(SEARCH_CAPABILITY, &user, input)
+            .await
+            .expect("search invokes")
+    }
+
+    #[tokio::test]
+    async fn grouping_surfaces_named_groups_for_embedded_hits() {
+        let registry = Arc::new(CapabilityRegistry::new());
+        register_search_capability(
+            &registry,
+            service_with_embedded_corpus(),
+            Scope::new(TEST_SCOPE),
+        )
+        .unwrap();
+
+        // A query whose result set is the two invoices plus the note.
+        let out = invoke_search(&registry, json!({ "query": "invoice 2024 lisbon" })).await;
+        let grouping = &out["grouping"];
+        assert_eq!(grouping["status"], json!("grouped"));
+        let groups = grouping["groups"].as_array().expect("groups array");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["label"], json!("invoice"));
+        assert_eq!(groups[0]["members"].as_array().map(Vec::len), Some(2));
+        assert!(groups[0]["preview"]
+            .as_str()
+            .unwrap()
+            .starts_with("2 results · "));
+        // Existing fields are untouched — grouping is additive.
+        assert!(out["hits"].as_array().expect("hits array").len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn grouping_is_deterministic_given_the_same_index() {
+        let registry = Arc::new(CapabilityRegistry::new());
+        register_search_capability(
+            &registry,
+            service_with_embedded_corpus(),
+            Scope::new(TEST_SCOPE),
+        )
+        .unwrap();
+        let first = invoke_search(&registry, json!({ "query": "invoice 2024 lisbon" })).await
+            ["grouping"]
+            .clone();
+        for _ in 0..5 {
+            let again = invoke_search(&registry, json!({ "query": "invoice 2024 lisbon" })).await
+                ["grouping"]
+                .clone();
+            assert_eq!(first, again, "same corpus + query must give same groups");
+        }
+    }
+
+    #[tokio::test]
+    async fn grouping_degrades_typed_without_embeddings() {
+        let registry = registry_with_search();
+        let out = invoke_search(&registry, json!({ "query": "invoice 2024" })).await;
+        assert_eq!(out["grouping"]["status"], json!("ungrouped"));
+        assert!(!out["grouping"]["reason"]
+            .as_str()
+            .expect("typed reason")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn group_false_omits_the_grouping_field() {
+        let registry = registry_with_search();
+        let out = invoke_search(
+            &registry,
+            json!({ "query": "invoice 2024", "group": false }),
+        )
+        .await;
+        assert!(out.get("grouping").is_none());
     }
 
     #[tokio::test]

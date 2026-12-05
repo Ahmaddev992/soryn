@@ -33,7 +33,8 @@ use crate::view::plan_preview::{permission_label, PlanPreview};
 use crate::view::plan_strip::{PlanStrip, StripStatus};
 use crate::view::quick_actions::{DerivedKind, QuickActionKind, QuickActionsModel};
 use crate::view::search::{
-    group_hits, preview_line, reason_line, FilterField, SearchState, SearchStatus,
+    group_hits, preview_line, reason_line, semantic_band_rows, ungrouped_reason, FilterField,
+    SearchState, SearchStatus,
 };
 use crate::view::settings::{SettingsSection, SettingsView, TransferState};
 use crate::view::theme::{self as theme_vm, THEME_NAMES};
@@ -2418,6 +2419,25 @@ fn search_pane(state: &ShellState) -> Element<'_, Message> {
                         .style(|_| text::Style { color: Some(MUTED) }),
                 );
             }
+            // D5.2: semantic-group summary band above the content-type
+            // sections — pure display over real grouping data; older
+            // payloads and typed degradation render nothing here.
+            for (label, preview) in semantic_band_rows(state.search.grouping()) {
+                body = body.push(
+                    text(format!("{} — {}", label, preview))
+                        .size(12)
+                        .style(|_| text::Style {
+                            color: Some(Color::from_rgb(0.55, 0.75, 0.6)),
+                        }),
+                );
+            }
+            if let Some(reason) = ungrouped_reason(state.search.grouping()) {
+                body = body.push(
+                    text(format!("Grouping: {reason}"))
+                        .size(11)
+                        .style(|_| text::Style { color: Some(MUTED) }),
+                );
+            }
             // D7.1: grouped by content type in display order; within a
             // group the ranking order is untouched — grouping is
             // presentation, never re-scoring.
@@ -4664,6 +4684,7 @@ mod tests {
                 query: "q".to_string(),
                 hits: Vec::new(),
                 date_unknown_skipped: 0,
+                grouping: None,
             })),
         );
         assert!(state.usage.is_empty(), "no events while recording is off");
@@ -4675,6 +4696,7 @@ mod tests {
                 query: "q".to_string(),
                 hits: Vec::new(),
                 date_unknown_skipped: 0,
+                grouping: None,
             })),
         );
         assert_eq!(state.usage.len(), 1);
