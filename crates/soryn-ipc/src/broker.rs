@@ -1220,6 +1220,17 @@ async fn channel_once(endpoint: &BrokerEndpoint) -> Result<tonic::transport::Cha
 }
 
 async fn tcp_channel_once(addr: &str) -> Result<tonic::transport::Channel, String> {
+    // D6.5: the guarded dial funnel — an armed egress audit refuses
+    // and records any non-local endpoint here, before the socket
+    // exists. Loopback TCP (the broker's documented local transport)
+    // passes.
+    let parsed: std::net::SocketAddr = addr
+        .parse()
+        .map_err(|e| format!("broker endpoint '{addr}' does not parse: {e}"))?;
+    let (host, port) = (parsed.ip().to_string(), parsed.port());
+    if let soryn_egress::DialDecision::Refused = soryn_egress::guarded_dial(&host, port) {
+        return Err("egress audit: non-local dial refused (D6.5)".to_string());
+    }
     tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
         .map_err(|e| e.to_string())?
         .connect()

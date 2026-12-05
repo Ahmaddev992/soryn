@@ -29,6 +29,9 @@ tokio = { workspace = true, features = ["net", "io-util", "io-std", "sync", "tim
 tokio-stream = { version = "0.1", features = ["net"] }
 tower = { version = "0.5", features = ["util"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+# D6.5: the guarded dial funnel — every broker TCP channel routes its
+# dial through the egress guard before the socket exists.
+soryn-egress = { path = "../soryn-egress" }
 
 [[bin]]
 name = "broker-mock"

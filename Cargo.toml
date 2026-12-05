@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/soryn-core",
+    "crates/soryn-egress",
     "crates/soryn-ipc",
     "crates/soryn-ai",
     "crates/soryn-automation",
