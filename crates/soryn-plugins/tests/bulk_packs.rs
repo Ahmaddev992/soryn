@@ -60,7 +60,7 @@ fn fresh_plugin_dir(tag: &str) -> PathBuf {
 }
 
 /// The committed draft bulk-installs in one call: every member verifies,
-/// the report counts four fresh installs, and the installed registry
+/// the report counts nine fresh installs, and the installed registry
 /// agrees.
 #[test]
 fn bulk_set_installs_every_member() {
@@ -71,10 +71,10 @@ fn bulk_set_installs_every_member() {
 
     let report = install_bulk_set(base_url, &FileCatalogFetcher, &trusted, &plugin_dir, 0)
         .expect("the committed draft bulk-installs clean");
-    assert_eq!(report.installed.len(), 4, "four seeded packs");
+    assert_eq!(report.installed.len(), 9, "nine seeded packs");
     assert_eq!(
         report.fresh_installs(),
-        4,
+        9,
         "first run is all fresh installs"
     );
     assert_eq!(report.updates(), 0);
@@ -86,12 +86,22 @@ fn bulk_set_installs_every_member() {
         .collect();
     assert_eq!(
         names,
-        vec!["briefing", "invoice-tally", "scene-dusk", "usage-pulse"],
+        vec![
+            "attention-rank",
+            "briefing",
+            "inbox-sift",
+            "invoice-tally",
+            "ocr-note",
+            "scene-dusk",
+            "usage-pulse",
+            "usage-watch",
+            "voice-to-note",
+        ],
         "members install in manifest order"
     );
 
     let installed = read_installed(&plugin_dir).expect("registry reads");
-    assert_eq!(installed.len(), 4, "registry agrees with the bulk report");
+    assert_eq!(installed.len(), 9, "registry agrees with the bulk report");
     assert!(
         installed.iter().all(|p| p.publisher == "soryn-first-party"),
         "every member recorded the publisher whose signature it verified"
@@ -119,10 +129,10 @@ fn bulk_set_rerun_updates_in_place() {
         .expect("first bulk install succeeds");
     let report = install_bulk_set(base_url, &FileCatalogFetcher, &trusted, &plugin_dir, 0)
         .expect("second bulk install succeeds");
-    assert_eq!(report.updates(), 4, "re-deployment updates, not duplicates");
+    assert_eq!(report.updates(), 9, "re-deployment updates, not duplicates");
 
     let installed = read_installed(&plugin_dir).expect("registry reads");
-    assert_eq!(installed.len(), 4, "still four plugins, not eight");
+    assert_eq!(installed.len(), 9, "still nine plugins, not eighteen");
 
     std::fs::remove_dir_all(&plugin_dir).ok();
 }

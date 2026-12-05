@@ -49,11 +49,21 @@ fn first_party_catalog_draft_verifies_and_installs() {
 
     let catalog = fetch_verified_catalog(base_url, &FileCatalogFetcher, &trusted)
         .expect("the committed draft's listing signature must verify");
-    assert_eq!(catalog.plugins.len(), 4, "four seeded packs");
+    assert_eq!(catalog.plugins.len(), 9, "nine seeded packs");
     let names: Vec<&str> = catalog.plugins.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(
         names,
-        vec!["briefing", "invoice-tally", "scene-dusk", "usage-pulse"],
+        vec![
+            "attention-rank",
+            "briefing",
+            "inbox-sift",
+            "invoice-tally",
+            "ocr-note",
+            "scene-dusk",
+            "usage-pulse",
+            "usage-watch",
+            "voice-to-note",
+        ],
         "the seeded set, in name order"
     );
 
@@ -78,7 +88,7 @@ fn first_party_catalog_draft_verifies_and_installs() {
 
     // The installed registry agrees with the listing.
     let installed = soryn_plugins::read_installed(&plugin_dir).expect("registry reads");
-    assert_eq!(installed.len(), 4);
+    assert_eq!(installed.len(), 9);
 
     std::fs::remove_dir_all(&plugin_dir).ok();
 }

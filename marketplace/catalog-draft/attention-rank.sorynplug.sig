@@ -1,0 +1,5 @@
+{
+  "signature": "434ce94f17a9b6b5d6c95148a8946fdb627c53a00f489baf563dada0ddca9021be705ee08c7500697198594f28562f263591f71c998ffa92a8cbe00684e58e0b",
+  "public_key": "b726617e4eda5e87c51014cd933cf5a1316f3de37726f98db0d36a8c1bf95f79",
+  "publisher_id": "soryn-first-party"
+}

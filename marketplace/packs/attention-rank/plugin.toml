@@ -1,0 +1,6 @@
+name = "attention-rank"
+version = "0.1.0"
+description = "Evenings, on a schedule: ranks your activity kinds by frequency and recency so you know what deserves attention"
+
+[quota]
+operations = 50_000

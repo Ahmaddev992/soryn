@@ -1,0 +1,6 @@
+name = "voice-to-note"
+version = "0.1.0"
+description = "Transcribes an attached voice memo locally, then tidies the transcript into a short note"
+
+[quota]
+operations = 50_000
