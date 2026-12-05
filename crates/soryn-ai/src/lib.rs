@@ -113,8 +113,8 @@ pub use ingest::{
     fold_action, IngestConfig, IngestHandle, IngestStats, IngestStatsSnapshot, PendingOp,
 };
 pub use notes::{
-    register_notes_capability, Note, NoteAnchor, NoteStore, NotesLoad, NOTES_CAPABILITY,
-    NOTE_DOC_SCHEME,
+    notes_capability_metadata, register_notes_capability, Note, NoteAnchor, NoteStore, NotesLoad,
+    NOTES_CAPABILITY, NOTE_DOC_SCHEME,
 };
 pub use persist::{
     delete_snapshot, load_snapshot, snapshot_path, write_snapshot_atomic, IndexLoad, IndexSnapshot,

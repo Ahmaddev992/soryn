@@ -538,6 +538,60 @@ fn validate_anchor(anchor: &NoteAnchor) -> AiResult<()> {
     Ok(())
 }
 
+/// The typed input contract for `notes.manage` (D1.5): the `operation`
+/// switch plus the fields every operation reads, and the anchor object
+/// shape `parse_anchor` accepts. Plan validation (`validate_plan`) walks
+/// this schema's `properties` — required keys, string types, and the
+/// `operation` enum — so a malformed notes step is rejected before any
+/// step runs, exactly like `vision.ask`'s contract (D4.5). Handlers own
+/// the deeper checks (trim-empty titles, unknown ids); the schema pins
+/// the shape the planner composes against.
+///
+/// Pure and public for tests: the registration path and the planner
+/// tests must cite the same contract, so the schema is built in one
+/// place.
+pub fn notes_capability_metadata() -> CapabilityMetadata {
+    CapabilityMetadata::new(
+        NOTES_CAPABILITY,
+        "0.4.0",
+        "Manage knowledge notes: create, get, update, delete, list, move (D5.3)",
+    )
+    .with_input_schema(json!({
+        "properties": {
+            "operation": {
+                "type": "string",
+                "required": true,
+                "enum": ["create", "get", "update", "delete", "list", "move"],
+                "description": "the notes.manage operation switch"
+            },
+            "id": {
+                "type": "string", "required": false,
+                "description": "note id (get/update/delete); generated when omitted on create"
+            },
+            "title": {
+                "type": "string", "required": false,
+                "description": "note title (create/update)"
+            },
+            "body": {
+                "type": "string", "required": false,
+                "description": "note body (create/update)"
+            },
+            "anchor": {
+                "type": "object", "required": false,
+                "description": "anchor object: {kind: file|search|transcript, path?, query?, start_ms?}"
+            },
+            "from": {
+                "type": "string", "required": false,
+                "description": "old file path (move)"
+            },
+            "to": {
+                "type": "string", "required": false,
+                "description": "new file path (move)"
+            }
+        }
+    }))
+}
+
 /// Register the `notes.manage` capability: the one registry surface for
 /// note CRUD, listing, and file-move retargeting. The single
 /// `operation` switch is the whole protocol, mirroring `folders.manage`.
@@ -547,12 +601,7 @@ pub fn register_notes_capability(
     store: Arc<NoteStore>,
     scope: Scope,
 ) -> Result<(), soryn_core::CoreError> {
-    let metadata = CapabilityMetadata::new(
-        NOTES_CAPABILITY,
-        "0.4.0",
-        "Manage knowledge notes: create, get, update, delete, list, move (D5.3)",
-    )
-    .requiring(scope);
+    let metadata = notes_capability_metadata().requiring(scope);
 
     let capability = RegisteredCapability::new(metadata, move |input: Value| {
         let service = Arc::clone(&service);
@@ -990,5 +1039,113 @@ mod tests {
                 1
             )
             .is_err());
+    }
+
+    // ---- D1.5: the typed input contract ----
+
+    use soryn_core::{validate_plan, FallbackPlanner, Intent, Plan, PlanStep, Planner};
+
+    /// The registered card, exactly as `register_notes_capability`
+    /// attaches it — the tests must validate against the real contract,
+    /// not a hand-copied fixture.
+    fn notes_card() -> soryn_core::CapabilityMetadata {
+        let metadata = notes_capability_metadata();
+        assert!(
+            !metadata.input_schema.is_null(),
+            "the notes card must carry a typed input schema (D1.5)"
+        );
+        metadata
+    }
+
+    #[test]
+    fn schema_rejects_an_unknown_operation_at_plan_time() {
+        let plan = Plan {
+            steps: vec![PlanStep {
+                capability: NOTES_CAPABILITY.to_owned(),
+                input: json!({"operation": "purge"}),
+            }],
+        };
+        let err = validate_plan(&plan, &[notes_card()]).unwrap_err();
+        match err {
+            soryn_core::CoreError::InvalidPlan(message) => {
+                assert!(message.contains("operation"), "{message}");
+                assert!(message.contains("purge"), "{message}");
+            }
+            other => panic!("expected InvalidPlan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn schema_rejects_a_missing_operation_at_plan_time() {
+        let plan = Plan {
+            steps: vec![PlanStep {
+                capability: NOTES_CAPABILITY.to_owned(),
+                input: json!({"title": "no operation"}),
+            }],
+        };
+        let err = validate_plan(&plan, &[notes_card()]).unwrap_err();
+        match err {
+            soryn_core::CoreError::InvalidPlan(message) => {
+                assert!(message.contains("operation"), "{message}");
+            }
+            other => panic!("expected InvalidPlan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn schema_rejects_a_malformed_anchor_at_plan_time() {
+        // The anchor is a typed object in the contract: a string anchor
+        // — the shape a confused planner might emit — is rejected before
+        // any step runs.
+        let plan = Plan {
+            steps: vec![PlanStep {
+                capability: NOTES_CAPABILITY.to_owned(),
+                input: json!({"operation": "create", "title": "t", "body": "b", "anchor": "~/a"}),
+            }],
+        };
+        let err = validate_plan(&plan, &[notes_card()]).unwrap_err();
+        match err {
+            soryn_core::CoreError::InvalidPlan(message) => {
+                assert!(message.contains("anchor"), "{message}");
+            }
+            other => panic!("expected InvalidPlan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn schema_accepts_the_canonical_create_step() {
+        let plan = Plan {
+            steps: vec![PlanStep {
+                capability: NOTES_CAPABILITY.to_owned(),
+                input: json!({
+                    "operation": "create",
+                    "title": "Duplicate invoice",
+                    "body": "This is the copy of the March scan",
+                    "anchor": {"kind": "file", "path": "~/scans/invoice.pdf"}
+                }),
+            }],
+        };
+        assert!(validate_plan(&plan, &[notes_card()]).is_ok());
+    }
+
+    #[test]
+    fn fallback_planner_composes_a_validated_notes_plan() {
+        // The canonical intent: an automation or user ask that names the
+        // capability, with the note payload as the intent's structured
+        // context. The fallback planner (the typed floor the stage-2
+        // LLM planner degrades to) composes the step; validation against
+        // the real card accepts it.
+        let intent = Intent::new("save a note with notes.manage").with_payload(json!({
+            "operation": "create",
+            "title": "Follow up",
+            "body": "Re-check the March duplicate",
+            "anchor": {"kind": "file", "path": "~/scans/invoice.pdf"}
+        }));
+        let plan = FallbackPlanner
+            .plan(&intent, &[notes_card()])
+            .expect("the intent names notes.manage, so it plans");
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].capability, NOTES_CAPABILITY);
+        validate_plan(&plan, &[notes_card()]).expect("the composed notes plan validates");
     }
 }
