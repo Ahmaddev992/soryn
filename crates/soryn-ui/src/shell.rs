@@ -4,7 +4,7 @@
 //! elements and routes messages. The scene layer is imported read-only —
 //! the shell never renders it, per the two-renderer split.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use iced::widget::{
@@ -38,6 +38,9 @@ use crate::view::search::{
 use crate::view::settings::{SettingsSection, SettingsView, TransferState};
 use crate::view::theme::{self as theme_vm, THEME_NAMES};
 use crate::view::tier::TierPanel;
+use crate::view::transcribe::{
+    RunOutcome, SaveOutcome as TranscriptSaveOutcome, TranscribeSession,
+};
 use crate::view::usage::{now_ms, UsageLog};
 use crate::view::vision::{SaveOutcome, VisionSession};
 use serde_json::{json, Value};
@@ -133,6 +136,16 @@ pub struct ShellState {
     /// the view-model's draft on every action (the script pane's
     /// pattern).
     ocr_text_content: iced::widget::text_editor::Content,
+    /// D4.3: the transcribe session — the picked media file, the
+    /// streaming segments, and the finished transcript. Projection in
+    /// `transcribe_overlay`.
+    transcribe: TranscribeSession,
+    /// D4.3: whether the transcribe overlay is open.
+    transcribe_open: bool,
+    /// D4.3: handle to the in-flight transcription stream task — the
+    /// Cancel button aborts it, dropping the event stream and
+    /// cancelling the chunk loop structurally (the D1.4 pattern).
+    transcribe_stream_handle: Option<iced::task::Handle>,
 }
 
 impl ShellState {
@@ -187,6 +200,9 @@ impl ShellState {
             ocr: OcrSession::new(),
             ocr_open: false,
             ocr_text_content: iced::widget::text_editor::Content::new(),
+            transcribe: TranscribeSession::new(),
+            transcribe_open: false,
+            transcribe_stream_handle: None,
         }
     }
 
@@ -487,6 +503,35 @@ pub enum Message {
     /// persist action, the only path that writes anything.
     OcrSavePressed,
     OcrSaveDone(Result<String, BackendError>),
+    /// D4.3: toggle the transcribe surface (badge press or Ctrl+Shift+T).
+    TranscribeOverlayToggled,
+    /// D4.3: the OS file picker returned (`None` is the user
+    /// cancelling — no state change).
+    TranscribeFilePicked(Option<PathBuf>),
+    /// D4.3: a media file was dropped onto the window — the same
+    /// path the picker uses.
+    TranscribeFileDropped(PathBuf),
+    /// D4.3: clear the loaded file (and its run with it).
+    TranscribeFileCleared,
+    /// D4.3: transcribe — the stream opens; segments arrive as events.
+    TranscribeStartPressed,
+    /// D4.3: one progress chunk from the streaming transport — a
+    /// finished timestamped segment.
+    TranscribeEvent(Result<StreamEvent, BackendError>),
+    /// D4.3: the transcription stream's transport failed before the
+    /// stream existed — the terminal settle. (Run-level Final/Failed
+    /// arrive as [`Message::TranscribeEvent`]s; this only carries the
+    /// transport error the future resolves with.)
+    TranscribeStreamDone(BackendError),
+    /// D4.3: cancel the in-flight run — the partial stays on screen,
+    /// nothing is persisted.
+    TranscribeCancelPressed,
+    /// D4.3: save the finished transcript — the user's explicit
+    /// persist action, the only path that writes anything.
+    TranscribeSavePressed,
+    /// D4.3: the save's outcome landed (the indexed note path, or the
+    /// typed failure).
+    TranscribeSaveDone(Result<String, BackendError>),
 }
 
 /// The update loop: pure state transitions plus at most one Task spawn.
@@ -531,6 +576,8 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                 state.vision_open = false;
             } else if state.ocr_open {
                 state.ocr_open = false;
+            } else if state.transcribe_open {
+                state.transcribe_open = false;
             }
             Task::none()
         }
@@ -1639,6 +1686,133 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             });
             Task::none()
         }
+
+        // D4.3: the transcribe surface. The media file is picked by
+        // path only — the bytes flow through the capability (the
+        // registry is the one gate), never through the shell. The
+        // stream rides the D1.4 chat pattern: an abortable Task whose
+        // events land one by one; dropping it cancels the run
+        // structurally.
+        Message::TranscribeOverlayToggled => {
+            state.transcribe_open = !state.transcribe_open;
+            Task::none()
+        }
+        Message::TranscribeFilePicked(picked) => match picked {
+            Some(path) => {
+                // The existence judge is honest and cheap: the path
+                // must name a file. Bytes are never read here — the
+                // capability decodes; an unreadable file fails typed
+                // at run time, not guessed at load time.
+                if path.is_file() {
+                    state.transcribe.file_loaded(path);
+                } else {
+                    state
+                        .transcribe
+                        .load_failed("the picked path is not a file".to_string());
+                }
+                Task::none()
+            }
+            None => Task::none(),
+        },
+        Message::TranscribeFileDropped(path) => {
+            if path.is_file() {
+                state.transcribe.file_loaded(path);
+            } else {
+                state
+                    .transcribe
+                    .load_failed("the dropped path is not a file".to_string());
+            }
+            Task::none()
+        }
+        Message::TranscribeFileCleared => {
+            state.transcribe.file_cleared();
+            Task::none()
+        }
+        Message::TranscribeStartPressed => match state.transcribe.start() {
+            Some(path) => {
+                let backend = Arc::clone(&state.backend);
+                let stream_task = Task::future(backend.transcribe_file_streaming(path)).then(
+                    |result| match result {
+                        Ok(events) => Task::run(events, Message::TranscribeEvent),
+                        Err(error) => Task::done(Message::TranscribeStreamDone(error)),
+                    },
+                );
+                let (abortable, handle) = stream_task.abortable();
+                state.transcribe_stream_handle = Some(handle);
+                abortable
+            }
+            None => Task::none(),
+        },
+        // D4.3: one event from the streaming transport — a segment
+        // chunk renders live; Final settles the run; Failed and
+        // transport errors degrade typed. The shapes are the chat
+        // stream's (D1.4), with the transcribe capability's payload.
+        Message::TranscribeEvent(event) => match event {
+            Ok(StreamEvent::Chunk { data }) => {
+                let timestamp = data["timestamp"].as_str().unwrap_or_default().to_string();
+                let text = data["text"].as_str().unwrap_or_default().to_string();
+                state.transcribe.segment_chunk(timestamp, text);
+                Task::none()
+            }
+            Ok(StreamEvent::Final { output }) => {
+                state.transcribe_stream_handle = None;
+                // The composed transcript the capability guarantees
+                // identical to the one-shot path's — the save action's
+                // input.
+                let text = output["text"].as_str().unwrap_or_default().to_string();
+                state.transcribe.finished(Ok(text));
+                Task::none()
+            }
+            Ok(StreamEvent::Failed { message }) => {
+                state.transcribe_stream_handle = None;
+                state.transcribe.finished(Err(message));
+                Task::none()
+            }
+            Err(error) => {
+                state.transcribe_stream_handle = None;
+                state.transcribe.finished(Err(error.to_string()));
+                Task::none()
+            }
+        },
+        Message::TranscribeStreamDone(error) => {
+            state.transcribe_stream_handle = None;
+            state.transcribe.finished(Err(error.to_string()));
+            Task::none()
+        }
+        Message::TranscribeCancelPressed => {
+            // Abort drops the event stream → the CapabilityStream's
+            // producer future drops → the forwarder's send fails →
+            // the runner stops before the next chunk — the D1.4
+            // structural path, with the capability guaranteeing no
+            // artifacts: decoding and inference are in-memory and
+            // persistence is the explicit Save action only.
+            if let Some(handle) = state.transcribe_stream_handle.take() {
+                handle.abort();
+            }
+            state.transcribe.cancelled();
+            Task::none()
+        }
+        Message::TranscribeSavePressed => {
+            match state.transcribe.save() {
+                Some((source, text, segments_json)) => {
+                    let backend = Arc::clone(&state.backend);
+                    Task::perform(
+                        backend.save_transcript(source, text, segments_json),
+                        Message::TranscribeSaveDone,
+                    )
+                }
+                // Nothing finished (or already saved): no-op, the
+                // surface never fakes a write.
+                None => Task::none(),
+            }
+        }
+        Message::TranscribeSaveDone(result) => {
+            state.transcribe.save_finished(match result {
+                Ok(path) => TranscriptSaveOutcome::Saved(path),
+                Err(error) => TranscriptSaveOutcome::Failed(error.to_string()),
+            });
+            Task::none()
+        }
         // Stage 9 (D9.2): the export press — the backend produces the
         // signed bytes, then a save dialog picks the destination.
         Message::SettingsExportRequested => {
@@ -1816,10 +1990,29 @@ pub fn keyboard_subscription() -> Subscription<Message> {
 pub fn file_drop_subscription() -> Subscription<Message> {
     iced::event::listen_with(|event, _status, _window| match event {
         iced::Event::Window(iced::window::Event::FileDropped(path)) => {
-            Some(Message::VisionImageDropped(path))
+            // D4.1: an image drop feeds the vision surface; D4.3: a
+            // media drop (audio/video extension) feeds the transcribe
+            // surface. The extension decides the sink — a non-media
+            // image extension is the vision surface's, everything
+            // else audio/video lands on transcribe; unknown
+            // extensions let the vision load path report them typed
+            // (a wav "image" fails its read judge honestly).
+            if is_media_extension(&path) {
+                Some(Message::TranscribeFileDropped(path))
+            } else {
+                Some(Message::VisionImageDropped(path))
+            }
         }
         _ => None,
     })
+}
+
+/// The extensions the transcribe surface accepts — the media decode
+/// front end's supported set, case-insensitive.
+fn is_media_extension(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .is_some_and(|e| matches!(e.as_str(), "wav" | "mp3"))
 }
 
 /// The subscription's pure key map — one match, shared by the runtime
@@ -1880,6 +2073,9 @@ fn map_key_to_message(key: keyboard::Key, modifiers: keyboard::Modifiers) -> Opt
                 // D4.2: the OCR surface is keyboard-openable —
                 // Ctrl+Shift+O, a combo no text field consumes.
                 "o" | "O" if modifiers.shift() => Some(Message::OcrOverlayToggled),
+                // D4.3: the transcribe surface is keyboard-openable —
+                // Ctrl+Shift+T, a combo no text field consumes.
+                "t" | "T" if modifiers.shift() => Some(Message::TranscribeOverlayToggled),
                 _ => None,
             };
         }
@@ -1941,6 +2137,12 @@ pub fn view(state: &ShellState) -> Element<'_, Message> {
         // D4.2: the OCR capture overlay — Escape closes, the region
         // entry (or a picked image) captures, index/save persist.
         let overlay: Element<Message> = ocr_overlay(state);
+        stack![base, overlay].into()
+    } else if state.transcribe_open {
+        // D4.3: the transcribe overlay — Escape closes, drops and
+        // picks load the media file, Save is the only persistence
+        // path.
+        let overlay: Element<Message> = transcribe_overlay(state);
         stack![base, overlay].into()
     } else {
         base
@@ -2015,6 +2217,17 @@ fn status_bar(state: &ShellState) -> Element<'_, Message> {
                 .style(|_| text::Style { color: Some(MUTED) }),
         )
         .on_press(Message::OcrOverlayToggled)
+        .padding(6),
+    );
+    // D4.3: the Transcribe badge — a press opens the transcription
+    // surface (drop or pick a media file; run; save).
+    bar = bar.push(
+        button(
+            text("Transcribe")
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        )
+        .on_press(Message::TranscribeOverlayToggled)
         .padding(6),
     );
     // D7.4: the Plugins badge — a press opens the catalog panel and,
@@ -3216,10 +3429,204 @@ fn ocr_overlay(state: &ShellState) -> Element<'_, Message> {
     .into()
 }
 
-/// The plugin catalog overlay (D7.4): browse, filter, install. The
-/// projection is thin — every decision was made in the view-model and
-/// the four install gates in soryn-plugins; this renders what those
-/// produced and routes presses.
+/// D4.3: the transcribe overlay — pick/drop a media file, run the
+/// machine-local transcription, watch the timestamped segments arrive,
+/// save the finished transcript as a searchable note. The projection
+/// is thin: the session owns every decision.
+fn transcribe_overlay(state: &ShellState) -> Element<'_, Message> {
+    let session = &state.transcribe;
+    let mut body = column![].spacing(10).max_width(640);
+
+    body = body.push(
+        text("Transcribe a recording")
+            .size(24)
+            .style(|_| text::Style {
+                color: Some(ACCENT),
+            }),
+    );
+    body = body.push(
+        text(
+            "The audio stays on this machine — transcription runs locally, nothing is sent anywhere. \
+             Saving the transcript below is the only persistence path.",
+        )
+        .size(12)
+        .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    // The loaded file, or the two ways to bring one.
+    match session.file() {
+        Some(path) => {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string_lossy().to_string());
+            body = body.push(
+                text(format!("File: {name}"))
+                    .size(13)
+                    .style(|_| text::Style { color: Some(INK) }),
+            );
+            body = body.push(
+                button(text("Clear file").style(|_| text::Style { color: Some(MUTED) }))
+                    .on_press(Message::TranscribeFileCleared)
+                    .padding(6),
+            );
+        }
+        None => {
+            body = body.push(
+                text("Drop a WAV or MP3 anywhere on this window, or pick one:")
+                    .size(13)
+                    .style(|_| text::Style { color: Some(INK) }),
+            );
+            body = body.push(
+                button(text("Pick audio…").style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::TranscribeFilePicked(
+                        // The OS picker runs synchronously here (the
+                        // vision overlay's pattern); `None` is the user
+                        // cancelling — no state change.
+                        native_dialog::FileDialog::new()
+                            .add_filter("Audio", &["wav", "mp3"])
+                            .show_open_single_file()
+                            .unwrap_or(None),
+                    ))
+                    .padding(8),
+            );
+        }
+    }
+    if let Some(error) = session.load_error() {
+        body = body.push(
+            text(error)
+                .size(12)
+                .style(|_| text::Style { color: Some(ERROR) }),
+        );
+    }
+
+    // The run action: start, or — while a run is in flight — cancel.
+    // The Cancel button aborts the stream task; the partial segments
+    // stay on screen and nothing is persisted.
+    if session.running() {
+        body = body.push(
+            button(
+                text("Cancel")
+                    .size(14)
+                    .style(|_| text::Style { color: Some(INK) }),
+            )
+            .on_press(Message::TranscribeCancelPressed)
+            .padding(8),
+        );
+    } else {
+        let start = button(
+            text("Transcribe")
+                .size(14)
+                .style(|_| text::Style { color: Some(INK) }),
+        )
+        .padding(8);
+        body = body.push(if session.file().is_some() {
+            start.on_press(Message::TranscribeStartPressed)
+        } else {
+            start
+        });
+    }
+
+    // The segments as they stream in — the long-file progress surface.
+    // Each finished 30 s chunk lands with its coarse timestamp label.
+    let mut segments_view = column![].spacing(4);
+    for segment in session.segments() {
+        segments_view = segments_view.push(
+            text(format!("{} {}", segment.timestamp, segment.text))
+                .size(13)
+                .style(|_| text::Style { color: Some(INK) }),
+        );
+    }
+    if !session.segments().is_empty() {
+        body = body.push(segments_view);
+    }
+
+    // The run's outcome: the composed transcript (with save), the
+    // typed failure, or the honest cancelled line over the partial.
+    match session.outcome() {
+        Some(RunOutcome::Done) | None => {}
+        Some(RunOutcome::Cancelled) => {
+            body = body.push(
+                text("Cancelled — the partial transcript above was kept; nothing was saved.")
+                    .size(12)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+            );
+        }
+        Some(RunOutcome::Failed(failure)) => {
+            body = body.push(
+                text(failure)
+                    .size(13)
+                    .style(|_| text::Style { color: Some(ERROR) }),
+            );
+        }
+    }
+    if let Some(final_text) = session.final_text() {
+        body = body.push(
+            text("Transcript")
+                .size(13)
+                .style(|_| text::Style { color: Some(INK) }),
+        );
+        body = body.push(
+            text(final_text)
+                .size(14)
+                .style(|_| text::Style { color: Some(INK) }),
+        );
+        match session.save_outcome() {
+            Some(TranscriptSaveOutcome::Saved(path)) => {
+                body = body.push(
+                    text(format!("Saved: {path} (searchable)"))
+                        .size(12)
+                        .style(|_| text::Style {
+                            color: Some(ACCENT),
+                        }),
+                )
+            }
+            Some(TranscriptSaveOutcome::Failed(error)) => {
+                body = body.push(
+                    text(error)
+                        .size(12)
+                        .style(|_| text::Style { color: Some(ERROR) }),
+                )
+            }
+            // Finished and not yet saved: the one persist action.
+            None => {
+                body = body.push(
+                    button(
+                        text("Save transcript")
+                            .size(14)
+                            .style(|_| text::Style { color: Some(INK) }),
+                    )
+                    .on_press(Message::TranscribeSavePressed)
+                    .padding(8),
+                );
+            }
+        }
+    }
+
+    body = body.push(
+        text("Escape to close")
+            .size(11)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    container(container(body).padding(16).style(|_| container::Style {
+        background: Some(Background::Color(SURFACE_RAISED)),
+        border: Border {
+            radius: 10.0.into(),
+            width: 1.0,
+            color: ACCENT,
+        },
+        ..container::Style::default()
+    }))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+        ..container::Style::default()
+    })
+    .into()
+}
 fn plugin_panel_overlay(state: &ShellState) -> Element<'_, Message> {
     let Some(panel) = &state.plugins else {
         // Opened before the first browse started: nothing guessed.
@@ -4880,5 +5287,47 @@ mod tests {
             state.ocr.index_outcome(),
             Some(&IndexOutcome::Indexed("ocr://1".to_string()))
         );
+    }
+
+    /// D4.3: the transcribe surface is keyboard-openable —
+    /// Ctrl+Shift+T opens it from the main shell, no pointer
+    /// required, and plain Ctrl+T stays unbound (no terminal tab
+    /// shadowing).
+    #[test]
+    fn ctrl_shift_t_opens_transcribe() {
+        let with_ctrl_shift = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+        let ctrl_only = keyboard::Modifiers::CTRL;
+
+        assert!(
+            matches!(
+                map_key_to_message(keyboard::Key::Character("t".into()), with_ctrl_shift),
+                Some(Message::TranscribeOverlayToggled)
+            ),
+            "Ctrl+Shift+T opens the transcribe surface"
+        );
+        assert!(
+            matches!(
+                map_key_to_message(keyboard::Key::Character("T".into()), with_ctrl_shift),
+                Some(Message::TranscribeOverlayToggled)
+            ),
+            "Ctrl+Shift+T opens the transcribe surface (uppercase spelling)"
+        );
+        assert!(
+            map_key_to_message(keyboard::Key::Character("t".into()), ctrl_only).is_none(),
+            "plain Ctrl+T stays unbound"
+        );
+    }
+
+    /// D4.3: media drops route to the transcribe surface by
+    /// extension; everything else keeps the vision surface — the
+    /// pure router, one match, tested directly.
+    #[test]
+    fn media_drops_route_to_transcribe() {
+        use std::path::PathBuf;
+        assert!(is_media_extension(&PathBuf::from("meeting.WAV")));
+        assert!(is_media_extension(&PathBuf::from("lecture.mp3")));
+        assert!(!is_media_extension(&PathBuf::from("receipt.png")));
+        assert!(!is_media_extension(&PathBuf::from("notes.txt")));
+        assert!(!is_media_extension(&PathBuf::from("no-extension")));
     }
 }

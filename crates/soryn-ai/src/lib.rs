@@ -45,6 +45,11 @@ pub mod hybrid;
 /// search index current as watched files change, persisting the snapshot
 /// on every flush.
 pub mod ingest;
+/// D4.3: media file decode (symphonia) for the transcribe surface —
+/// compiles only with `transcribe`, the one feature that ships the
+/// symphonia/rubato pair.
+#[cfg(feature = "transcribe")]
+pub mod media;
 /// On-disk index persistence (D2.1): versioned, atomically written
 /// snapshots of the search index in the machine-local data directory.
 pub mod persist;
@@ -78,13 +83,14 @@ pub use budget::{
     DEFAULT_MAX_CPU_MINUTES_PER_HOUR,
 };
 pub use capability::{
-    chat_backend_from_dirs, embedding_backend_from_dirs, ocr_backend_from_dirs,
+    chat_backend_from_dirs, chunk_ranges, embedding_backend_from_dirs, ocr_backend_from_dirs,
     register_chat_capability, register_embed_text_capability, register_search_capability,
-    register_transcribe_capability, register_vision_ask_capability,
-    register_vision_embed_capability, register_vision_ocr_capability,
-    transcription_backend_from_dirs, vision_embedding_backend_from_dirs, DemoChatBackend,
-    SearchService, SharedChatBackend, CHAT_CAPABILITY, CHAT_MODEL_DIR_ENV, EMBEDDING_MODEL_DIR_ENV,
-    EMBED_TEXT_CAPABILITY, SEARCH_CAPABILITY, TOKEN_CHANNEL_CAPACITY, TRANSCRIBE_CAPABILITY,
+    register_transcribe_capability, register_transcribe_file_capability,
+    register_vision_ask_capability, register_vision_embed_capability,
+    register_vision_ocr_capability, timestamp_label, transcription_backend_from_dirs,
+    vision_embedding_backend_from_dirs, DemoChatBackend, SearchService, SharedChatBackend,
+    CHAT_CAPABILITY, CHAT_MODEL_DIR_ENV, EMBEDDING_MODEL_DIR_ENV, EMBED_TEXT_CAPABILITY,
+    SEARCH_CAPABILITY, TOKEN_CHANNEL_CAPACITY, TRANSCRIBE_CAPABILITY, TRANSCRIBE_FILE_CAPABILITY,
     VISION_ASK_CAPABILITY, VISION_EMBED_CAPABILITY, VISION_OCR_CAPABILITY,
 };
 pub use config::{default_config_path, load_config_file, ModelDirs, CONFIG_FILE, CONFIG_PATH_ENV};

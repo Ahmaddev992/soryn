@@ -98,6 +98,13 @@ jobs:
         run: |
           cargo test -p soryn-ai --features embeddings --test embedding_quality
           cargo test -p soryn-ai --features transcribe,vision --test model_quality
+          # D4.3: the transcribe.file capability's lib tests — completion
+          # (streaming vs one-shot golden identity) and cancellation —
+          # live behind the `transcribe` feature (the decode front end)
+          # and run here; the ungated workspace run above covers the
+          # typed-degradation paths.
+          cargo test -p soryn-ai --features transcribe --lib transcribe_file
+          cargo test -p soryn-ai --features transcribe --lib dropping_the_stream
 
   soryn-windows:
     name: windows ${{ matrix.family }} — NASM + ABI family

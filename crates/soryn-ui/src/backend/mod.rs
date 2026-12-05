@@ -570,6 +570,30 @@ pub trait ShellBackend: Send + Sync {
     /// stubbed capability environment and report what would run —
     /// invocations and outcome, nothing real executed.
     fn automation_dry_run(&self, automation: Automation) -> BackendFuture<AutomationDryRun>;
+
+    /// D4.3: streaming file transcription over the D1.3 transport —
+    /// a stream of typed events, one Chunk per finished 30 s segment
+    /// (the long-file progress surface), then the terminal `Final`
+    /// carrying the same composed transcript the one-shot path
+    /// returns. Dropping the returned stream cancels the run; nothing
+    /// is persisted by a transcription — saving is the explicit
+    /// [`ShellBackend::save_transcript`] action.
+    fn transcribe_file_streaming(
+        &self,
+        path: String,
+    ) -> BackendFuture<BoxStream<'static, Result<StreamEvent, BackendError>>>;
+
+    /// D4.3: persist the finished transcript as a searchable note —
+    /// the user's explicit save action, the only path that writes
+    /// anything. Same contract as `save_vision_exchange` (D4.2's):
+    /// the note lands under the index's data directory and is added
+    /// to the index; returns the note path it indexed.
+    fn save_transcript(
+        &self,
+        source_path: String,
+        transcript_text: String,
+        segments_json: String,
+    ) -> BackendFuture<String>;
 }
 
 /// Parse a capability's JSON output into [`SearchResponse`].

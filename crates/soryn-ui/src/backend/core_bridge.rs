@@ -772,6 +772,14 @@ impl CoreBackend {
             self.principal.clone(),
             soryn_core::Scope::new(soryn_ai::VISION_OCR_CAPABILITY),
         );
+        // D4.3: the transcribe surface drives file transcription
+        // through the capability (the one gate) — the shell principal
+        // needs its scope beside the other built-ins.
+        soryn_core::grant_scope(
+            &self.registry,
+            self.principal.clone(),
+            soryn_core::Scope::new(soryn_ai::TRANSCRIBE_FILE_CAPABILITY),
+        );
     }
 
     /// Submit an intent whose payload carries the plan's capability
@@ -1234,6 +1242,78 @@ impl ShellBackend for CoreBackend {
             })?;
             let display = note_path.display().to_string();
             search.add_document(&display, &text);
+            Ok(display)
+        })
+    }
+
+    /// D4.3: streaming file transcription — the chat_streaming
+    /// pattern with the transcribe capability: denials surface before
+    /// any chunk, the poll-based CapabilityStream is adapted into a
+    /// futures Stream so iced's Task::run can consume it, and the
+    /// adapter owning the stream is the structural cancellation path
+    /// (dropping it drops the producer future mid-await).
+    fn transcribe_file_streaming(
+        &self,
+        path: String,
+    ) -> BackendFuture<BoxStream<'static, Result<StreamEvent, BackendError>>> {
+        let registry = Arc::clone(&self.registry);
+        let principal = self.principal.clone();
+        Box::pin(async move {
+            let mut stream = registry
+                .invoke_streaming(
+                    soryn_ai::TRANSCRIBE_FILE_CAPABILITY,
+                    &principal,
+                    json!({ "path": path }),
+                )
+                .await
+                .map_err(Self::map_core_error)?;
+            Ok(futures::stream::poll_fn(move |cx| {
+                stream
+                    .poll_next(cx)
+                    .map(|event| event.map(Ok::<_, BackendError>))
+            })
+            .boxed())
+        })
+    }
+
+    /// D4.3: persist the transcript as a searchable note — the exact
+    /// save_vision_exchange contract (D4.2's): the note lands under
+    /// the index's data directory, the write fails typed (never a
+    /// silent half-write), and the indexed body is what the user saw.
+    fn save_transcript(
+        &self,
+        source_path: String,
+        transcript_text: String,
+        segments_json: String,
+    ) -> BackendFuture<String> {
+        let search = self.search.clone();
+        Box::pin(async move {
+            let search = search.ok_or_else(|| BackendError::Unavailable {
+                reason: "no search index attached: the transcript cannot be saved here".to_string(),
+            })?;
+            let notes_dir = soryn_ai::SearchService::default_data_dir().join("notes");
+            std::fs::create_dir_all(&notes_dir).map_err(|error| {
+                BackendError::CapabilityFailed {
+                    capability: soryn_ai::TRANSCRIBE_FILE_CAPABILITY.to_string(),
+                    message: format!("creating notes directory failed: {error}"),
+                }
+            })?;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or_default();
+            let note_path = notes_dir.join(format!("transcript-{stamp}.md"));
+            let note = crate::view::transcribe::transcript_note_markdown(
+                &source_path,
+                &transcript_text,
+                &segments_json,
+            );
+            std::fs::write(&note_path, note).map_err(|error| BackendError::CapabilityFailed {
+                capability: soryn_ai::TRANSCRIBE_FILE_CAPABILITY.to_string(),
+                message: format!("writing the transcript note failed: {error}"),
+            })?;
+            let display = note_path.display().to_string();
+            search.add_document(&display, &transcript_text);
             Ok(display)
         })
     }
@@ -1746,6 +1826,15 @@ pub fn assemble_shell(
         soryn_core::Scope::new(soryn_ai::TRANSCRIBE_CAPABILITY),
     )
     .expect("transcribe.audio must register");
+    // D4.3: file-path transcription — the transcribe surface's entry.
+    // Same backend, same degradation contract: without model files the
+    // capability registers and answers typed (catalog identical).
+    soryn_ai::register_transcribe_file_capability(
+        &registry,
+        soryn_ai::transcription_backend_from_dirs(&model_dirs),
+        soryn_core::Scope::new(soryn_ai::TRANSCRIBE_FILE_CAPABILITY),
+    )
+    .expect("transcribe.file must register");
     soryn_ai::register_vision_embed_capability(
         &registry,
         soryn_ai::vision_embedding_backend_from_dirs(&model_dirs),
@@ -2013,6 +2102,101 @@ mod tests {
             "a".to_string(),
             vec![],
             None,
+        ))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("no search index attached"),
+            "typed degradation, got {error}"
+        );
+    }
+
+    /// D4.3: the file-transcription stream degrades typed without a
+    /// model — the stream opens (granted, tier met, file exists), the
+    /// run fails inside it, and the failure arrives as one `Failed`
+    /// event naming the reason: never a hang, never a transport
+    /// error, never a canned transcript. The completion path (fixture
+    /// clip, scripted backend, chunk-by-chunk progress, one-shot
+    /// parity, cancellation) is the capability's own acceptance suite
+    /// in soryn-ai, feature-gated where the decode lives.
+    #[test]
+    fn transcribe_file_degrades_typed_without_a_model() {
+        let backend = backend();
+        // A real file on disk: the capability judges existence before
+        // the backend status, so the fixture must pass that gate.
+        let clip = tempfile::tempdir().expect("clip tempdir");
+        let clip_path = clip.path().join("fixture.wav");
+        std::fs::write(&clip_path, b"not really audio").expect("fixture written");
+
+        let stream =
+            pollster::block_on(backend.transcribe_file_streaming(clip_path.display().to_string()))
+                .expect("the stream opens");
+
+        use futures::StreamExt;
+        let mut stream = Box::pin(stream);
+        let mut failures = Vec::new();
+        while let Some(event) = pollster::block_on(stream.next()) {
+            match event.expect("no transport error in this run") {
+                StreamEvent::Failed { message } => failures.push(message),
+                other => panic!("no chunk or final without a model, got {other:?}"),
+            }
+        }
+        assert_eq!(failures.len(), 1, "one typed failure, then the stream ends");
+        assert!(
+            failures[0].contains("backend unavailable"),
+            "the degradation names its reason: {}",
+            failures[0]
+        );
+    }
+
+    /// D4.3 AC (2): save persists the transcript as a note under the
+    /// index's data directory and indexes it into the SAME service
+    /// `search.query` reads — the D4.2 save contract, transcript-
+    /// shaped (segments ride along).
+    #[test]
+    fn saving_a_transcript_persists_a_note_and_indexes_it() {
+        let _index_dir = soryn_index_dir_guard();
+        let service = Arc::new(soryn_ai::SearchService::new());
+        let mut backend = backend_with_service(Arc::clone(&service));
+        backend.with_search(Arc::clone(&service));
+
+        let note_path = pollster::block_on(backend.save_transcript(
+            "~/media/standup.wav".to_string(),
+            "quarterly numbers are in the deck".to_string(),
+            r#"[{"timestamp":"[0:00–0:30]","text":"quarterly numbers"}]"#.to_string(),
+        ))
+        .expect("a save with an attached index");
+
+        let note = std::fs::read_to_string(&note_path).expect("the saved note exists");
+        assert!(note.contains("## Source"));
+        assert!(note.contains("~/media/standup.wav"));
+        assert!(note.contains("## Segments"));
+        assert!(note.contains("[0:00–0:30] quarterly numbers"));
+        assert!(note.contains("## Transcript"));
+        assert!(note.contains("quarterly numbers are in the deck"));
+
+        let response = pollster::block_on(backend.search(SearchRequest {
+            query: "quarterly".to_string(),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert!(
+            response.hits.iter().any(|hit| hit.path == note_path),
+            "the saved transcript is searchable; hits: {:?}",
+            response
+                .hits
+                .iter()
+                .map(|h| h.path.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn saving_a_transcript_without_an_attached_index_fails_typed() {
+        let backend = backend();
+        let error = pollster::block_on(backend.save_transcript(
+            "~/media/standup.wav".to_string(),
+            "text".to_string(),
+            "[]".to_string(),
         ))
         .unwrap_err();
         assert!(

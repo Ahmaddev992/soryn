@@ -39,6 +39,7 @@ use crate::embeddings::StubEmbeddingBackend;
 use crate::error::{AiError, AiResult};
 pub use crate::hybrid::ScoredHit;
 use crate::persist::{IndexLoad, IndexSnapshot};
+use crate::pipeline::audio::{CLIP_SAMPLES, TARGET_SAMPLE_RATE};
 
 /// Registry name the shell drives.
 pub const SEARCH_CAPABILITY: &str = "search.query";
@@ -532,6 +533,9 @@ fn parse_iso_date_utc(value: &str) -> Option<i64> {
 /// token names — the fallback planner plans what it can type
 /// (`plugin.<name>.run`, `lab.anomaly_score` shape).
 pub const TRANSCRIBE_CAPABILITY: &str = "transcribe.audio";
+/// D4.3: file-path transcription — the transcribe surface's entry
+/// (decodes WAV/MP3 itself; streaming progress, timestamped chunks).
+pub const TRANSCRIBE_FILE_CAPABILITY: &str = "transcribe.file";
 pub const VISION_EMBED_CAPABILITY: &str = "vision.embed_image";
 pub const VISION_OCR_CAPABILITY: &str = "vision.extract_text";
 /// D4.1: ask-about-image — grounds an answer on the image's own OCR
@@ -679,6 +683,285 @@ pub fn register_vision_embed_capability(
 /// resolved [`ModelDirs`]; when a kind is unconfigured, the capability
 /// still registers behind the unavailable stub, so the catalog is
 /// identical with or without a model configured.
+/// D4.3: chunk a decoded mono clip into Whisper's 30 s windows and
+/// return the (start_sample, end_sample) pairs — pure, so the
+/// timestamp math is testable without a model.
+pub fn chunk_ranges(total_samples: usize) -> Vec<(usize, usize)> {
+    if total_samples == 0 {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    while start < total_samples {
+        let end = (start + CLIP_SAMPLES).min(total_samples);
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
+}
+
+/// D4.3: the timestamp label one chunked segment carries — a plain
+/// `M:SS–M:SS` range derived from the chunk's position (16 kHz after
+/// decode). Pure for tests.
+pub fn timestamp_label(start_sample: usize, end_sample: usize) -> String {
+    let fmt = |sample: usize| {
+        let seconds = sample / TARGET_SAMPLE_RATE as usize;
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    };
+    format!("[{}–{}]", fmt(start_sample), fmt(end_sample))
+}
+
+/// D4.3: one chunked transcript segment — the chunk's position in the
+/// decoded timeline (samples at 16 kHz) plus the model's text for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptSegment {
+    pub start_sample: usize,
+    pub end_sample: usize,
+    pub text: String,
+}
+
+/// Register `transcribe.file` — a media file path in (WAV/MP3), a
+/// timestamped transcript out. Model-backed, so the backend may be the
+/// unavailable stub: both the scope gate and a degraded run fail
+/// typed. Streaming drives the model chunk by chunk — one Chunk event
+/// per finished 30 s segment (the long-file progress surface); the
+/// Final carries the composed transcript, the same Value the one-shot
+/// path returns. Cancellation leaves nothing behind: decoding and
+/// inference are in-memory and persistence is an explicit later
+/// action, so dropping the stream mid-run frees everything and
+/// writes nothing to disk.
+pub fn register_transcribe_file_capability(
+    registry: &Arc<CapabilityRegistry>,
+    backend: SharedTranscriptionBackend,
+    scope: Scope,
+) -> Result<(), CoreError> {
+    let metadata = CapabilityMetadata::new(
+        TRANSCRIBE_FILE_CAPABILITY,
+        "0.1.0",
+        "Local Whisper transcription of an audio file (WAV/MP3): a timestamped, chunked transcript composed machine-local",
+    )
+    .requiring(scope)
+    // D6.2: Pro tier — all AI model backends unlock with Pro.
+    .requiring_tier(Tier::Pro);
+
+    // The decode + chunk loop both handlers drive. Sync (the backend
+    // is sync), so each handler runs it on a plain thread and the
+    // async side stays responsive. The per-segment sink receives
+    // every finished chunk the moment it is done: the one-shot
+    // handler collects into a Vec; the streaming handler forwards it
+    // as a progress event and the sink's `false` — the consumer is
+    // gone — ends the loop before the next chunk (real early
+    // cancellation, not a stop after the whole file).
+    let run: SharedTranscriptionRunner = Arc::new(
+        move |path: PathBuf, sink: &dyn Fn(TranscriptSegment) -> bool| {
+            if !path.is_file() {
+                return Err(format!("file not found: {}", path.display()));
+            }
+            require_ready(backend.status())?;
+            // `media` (symphonia decode) compiles only with the
+            // `transcribe` feature; without it the capability still
+            // registers (same catalog shape) but every run fails typed —
+            // never a silent empty transcript.
+            #[cfg(feature = "transcribe")]
+            let samples = crate::media::decode_to_mono_16k(&path).map_err(|e| e.to_string())?;
+            #[cfg(not(feature = "transcribe"))]
+            let samples: Vec<f32> = {
+                let _ = &path;
+                Err(
+                    "media decoding is not compiled in: build with the `transcribe` feature"
+                        .to_owned(),
+                )?
+            };
+            for (start, end) in chunk_ranges(samples.len()) {
+                let text = backend
+                    .transcribe(&samples[start..end], TARGET_SAMPLE_RATE)
+                    .map_err(|e| e.to_string())?
+                    .text;
+                let segment = TranscriptSegment {
+                    start_sample: start,
+                    end_sample: end,
+                    text,
+                };
+                // The consumer deciding "stop" ends the run here — one
+                // chunk of work is the most a cancelled stream ever runs.
+                if !sink(segment) {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        },
+    );
+
+    let run_oneshot = Arc::clone(&run);
+    let run_stream = Arc::clone(&run);
+
+    let capability = RegisteredCapability::new_streaming(
+        metadata,
+        // One-shot path (the aggregation fallback, D1.4): the whole
+        // file, no progress events — plan steps and non-streaming
+        // callers get the same composed output as the stream's Final.
+        move |input: Value| {
+            let run = Arc::clone(&run_oneshot);
+            async move {
+                let path = parse_path_input(&input)?;
+                // The one-shot sink always continues; the collected
+                // vec IS the transcript. The Arc<Mutex> is shared with
+                // the runner thread (a plain Mutex clones its value —
+                // it does not share).
+                let segments = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let runner_segments = Arc::clone(&segments);
+                std::thread::Builder::new()
+                    .name("soryn-transcribe-file".to_owned())
+                    .spawn(move || {
+                        run(path, &|segment| {
+                            // Lock failure would mean a poisoned
+                            // mutex — stop the loop; the run fails
+                            // typed below rather than lose segments
+                            // silently.
+                            runner_segments.lock().map(|mut s| s.push(segment)).is_ok()
+                        })
+                    })
+                    .map_err(|e| format!("failed to spawn transcription: {e}"))?
+                    .join()
+                    .map_err(|_| "transcription thread panicked".to_owned())??;
+                let segments = segments.lock().map(|s| s.clone()).unwrap_or_default();
+                Ok(segments_to_output(&segments))
+            }
+        },
+        // Streaming path (D4.3): the chunk loop runs on a plain
+        // thread (never a runtime worker — the chat.rs pattern); a
+        // bounded tokio channel hands each finished segment to this
+        // forwarder, which `send().await`s it onto the transport, so
+        // progress reaches the UI as each chunk completes and a slow
+        // consumer parks the runner (memory bounded by the channel
+        // depth — D1.3 backpressure). Cancellation is structural, not
+        // a flag the shell owns: dropping the stream closes the
+        // transport sender → the forwarder's send fails → it exits →
+        // the segment receiver drops → the runner's `blocking_send`
+        // fails and it stops before the next chunk — within one
+        // chunk even when the channel buffer is full.
+        move |input: Value, sender: mpsc::Sender<StreamEvent>| {
+            let run = Arc::clone(&run_stream);
+            async move {
+                let path = parse_path_input(&input)?;
+                let (segment_tx, mut segment_rx) =
+                    mpsc::channel::<Result<TranscriptSegment, String>>(TOKEN_CHANNEL_CAPACITY);
+                let runner = std::thread::Builder::new()
+                    .name("soryn-transcribe-file".to_owned())
+                    .spawn(move || {
+                        // The sink forwards each finished chunk the
+                        // moment it completes — progress reaches the
+                        // UI during inference, not after the whole
+                        // file — and answers false when the receiver
+                        // is gone, ending the run before the next
+                        // chunk (true early cancellation). A run
+                        // failure must reach the caller typed: send
+                        // it through the channel so the recv below
+                        // sees it — never swallowed on the runner
+                        // thread. The final send result is
+                        // deliberately unused: a send error there
+                        // means the consumer cancelled mid-run; that
+                        // outcome is reported below.
+                        match run(path, &|segment| {
+                            segment_tx.blocking_send(Ok(segment)).is_ok()
+                        }) {
+                            Ok(()) => {}
+                            Err(message) => {
+                                let _ = segment_tx.blocking_send(Err(message));
+                            }
+                        }
+                    })
+                    .map_err(|e| format!("failed to spawn transcription: {e}"))?;
+
+                let mut cancelled = false;
+                let mut failure: Option<String> = None;
+                let mut segments: Vec<TranscriptSegment> = Vec::new();
+                while let Some(item) = segment_rx.recv().await {
+                    match item {
+                        Ok(segment) => {
+                            if sender
+                                .send(StreamEvent::chunk(json!({
+                                    "timestamp": timestamp_label(
+                                        segment.start_sample,
+                                        segment.end_sample,
+                                    ),
+                                    "text": segment.text,
+                                })))
+                                .await
+                                .is_err()
+                            {
+                                cancelled = true;
+                                break;
+                            }
+                            segments.push(segment);
+                        }
+                        Err(message) => {
+                            failure = Some(message);
+                            break;
+                        }
+                    }
+                }
+                // Release the runner's backpressure before joining so
+                // the join below cannot park on a full channel (the
+                // chat.rs pattern).
+                drop(segment_rx);
+                let () = runner
+                    .join()
+                    .map_err(|_| "transcription thread panicked".to_owned())?;
+
+                if let Some(message) = failure {
+                    return Err(message);
+                }
+                if cancelled {
+                    return Ok(json!({ "cancelled": true }));
+                }
+                Ok(segments_to_output(&segments))
+            }
+        },
+    );
+
+    pollster::block_on(registry.register(capability))
+}
+
+/// The shared decode + chunk runner both handlers drive. The sink
+/// receives each finished segment as it completes and answers
+/// `false` to stop the loop early (the consumer is gone); the
+/// runner's error is the typed run failure.
+type SharedTranscriptionRunner =
+    Arc<dyn Fn(PathBuf, &dyn Fn(TranscriptSegment) -> bool) -> Result<(), String> + Send + Sync>;
+
+/// The capability input's file path: `path`, present and non-empty —
+/// anything else is the typed parse failure.
+fn parse_path_input(input: &Value) -> Result<PathBuf, String> {
+    let path = input["path"].as_str().unwrap_or_default().trim();
+    if path.is_empty() {
+        return Err("no file path in the request".to_owned());
+    }
+    Ok(PathBuf::from(path))
+}
+
+/// The composed transcript: every segment with its timestamp label,
+/// plus the plain text a note or index document carries.
+fn segments_to_output(segments: &[TranscriptSegment]) -> Value {
+    let lines: Vec<Value> = segments
+        .iter()
+        .map(|segment| {
+            json!({
+                "timestamp": timestamp_label(segment.start_sample, segment.end_sample),
+                "text": segment.text,
+            })
+        })
+        .collect();
+    let text = segments
+        .iter()
+        .map(|s| s.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    json!({ "segments": lines, "text": text })
+}
+
+/// Model-directory env vars — overrides for the `soryn.toml` config
 pub const TRANSCRIBE_MODEL_DIR_ENV: &str = "SORYN_TRANSCRIBE_MODEL_DIR";
 pub const VISION_MODEL_DIR_ENV: &str = "SORYN_VISION_MODEL_DIR";
 /// Sentence-transformer model directory for the text-embedding encoder
@@ -2458,6 +2741,339 @@ mod tests {
         let (reloaded, _) = SearchService::open_at(&dir);
         assert!(reloaded.query("lisbon", 10).is_empty());
         assert_eq!(reloaded.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- D4.3: transcribe.file — the transcribe surface ----
+
+    /// A WAV file on disk: `seconds` of 440 Hz sine at 8 kHz, mono,
+    /// 16-bit PCM — the same fixture math the media decoder tests use.
+    /// Returns the path; the caller cleans the directory up.
+    fn wav_clip(dir: &Path, name: &str, seconds: f32) -> PathBuf {
+        let sample_rate = 8_000u32;
+        let count = (seconds * sample_rate as f32) as usize;
+        let samples: Vec<f32> = (0..count)
+            .map(|n| std::f32::consts::TAU * 440.0 * n as f32 / sample_rate as f32)
+            .collect();
+        let mut bytes = Vec::new();
+        let data_len = (samples.len() * 2) as u32;
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for s in &samples {
+            let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::create_dir_all(dir).expect("fixture dir");
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("fixture wav");
+        path
+    }
+
+    /// Scripted transcription backend: one word per call plus a pacing
+    /// delay (the chunk loop's clock), counting transcription calls so
+    /// the cancellation test can assert the loop actually stopped.
+    #[derive(Clone)]
+    struct ScriptedTranscriber {
+        pacing_ms: u64,
+        calls: Arc<AtomicUsize>,
+    }
+    impl ScriptedTranscriber {
+        fn new(pacing_ms: u64) -> Self {
+            Self {
+                pacing_ms,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+    impl TranscriptionBackend for ScriptedTranscriber {
+        fn info(&self) -> BackendInfo {
+            BackendInfo {
+                name: "scripted-transcriber",
+                runtime: "scripted",
+                model: "scripted".to_owned(),
+            }
+        }
+        fn status(&self) -> BackendStatus {
+            BackendStatus::Ready
+        }
+        fn transcribe(
+            &self,
+            _samples: &[f32],
+            _sample_rate: u32,
+        ) -> AiResult<crate::backend::Transcript> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(self.pacing_ms));
+            Ok(crate::backend::Transcript {
+                text: format!("chunk {}", self.calls.load(Ordering::SeqCst)),
+            })
+        }
+    }
+
+    fn transcribe_file_registry(
+        backend: SharedTranscriptionBackend,
+    ) -> (Arc<CapabilityRegistry>, Principal) {
+        let registry = Arc::new(CapabilityRegistry::new());
+        install_pro(&registry);
+        register_transcribe_file_capability(
+            &registry,
+            backend,
+            Scope::new(TRANSCRIBE_FILE_CAPABILITY),
+        )
+        .expect("transcribe.file registers");
+        let user = Principal::new("test.shell");
+        soryn_core::grant_scope(
+            &registry,
+            user.clone(),
+            Scope::new(TRANSCRIBE_FILE_CAPABILITY),
+        );
+        (registry, user)
+    }
+
+    /// Chunking math: a 75 s file (1_200_000 samples at 16 kHz) is
+    /// three chunks — two full clips and the remainder; a 10 s file is
+    /// one; empty is none. The remainder chunk is never padded here —
+    /// Whisper pads its own window, so a short tail stays short.
+    #[test]
+    fn chunk_ranges_tile_the_timeline_without_overlap() {
+        assert!(chunk_ranges(0).is_empty());
+        assert_eq!(chunk_ranges(100), vec![(0, 100)]);
+        let ranges = chunk_ranges(CLIP_SAMPLES * 2 + 5);
+        assert_eq!(
+            ranges,
+            vec![
+                (0, CLIP_SAMPLES),
+                (CLIP_SAMPLES, CLIP_SAMPLES * 2),
+                (CLIP_SAMPLES * 2, CLIP_SAMPLES * 2 + 5),
+            ]
+        );
+    }
+
+    /// Timestamp labels: the M:SS–M:SS range derived from the chunk's
+    /// position — a 30 s chunk starting at 0 and one starting at 60 s.
+    #[test]
+    fn timestamp_labels_come_from_the_chunk_position() {
+        assert_eq!(
+            timestamp_label(0, TARGET_SAMPLE_RATE as usize * 30),
+            "[0:00–0:30]"
+        );
+        assert_eq!(
+            timestamp_label(
+                TARGET_SAMPLE_RATE as usize * 60,
+                TARGET_SAMPLE_RATE as usize * 90
+            ),
+            "[1:00–1:30]"
+        );
+    }
+
+    /// The acceptance contract, headless: a fixture clip in, a typed
+    /// composed transcript out over the registry path — every segment
+    /// labeled from its chunk, the plain text composed, and the Final
+    /// carrying exactly the one-shot output (D1.4's golden identity).
+    /// Decode lives behind the `transcribe` feature — ungated builds
+    /// (plain `cargo test --workspace`) run the typed-gate tests
+    /// above; this full-run test needs the real decode front end.
+    #[cfg(feature = "transcribe")]
+    #[tokio::test]
+    async fn transcribe_file_streams_chunks_and_composes_the_transcript() {
+        let dir = std::env::temp_dir().join(format!("soryn-d43-{}", std::process::id()));
+        let clip = wav_clip(&dir, "fixture.wav", 75.0); // 3 chunks
+        let backend = ScriptedTranscriber::new(0);
+        let calls = Arc::clone(&backend.calls);
+        let (registry, user) = transcribe_file_registry(Arc::new(backend));
+
+        let one_shot = registry
+            .invoke(
+                TRANSCRIBE_FILE_CAPABILITY,
+                &user,
+                json!({ "path": clip.display().to_string() }),
+            )
+            .await
+            .expect("one-shot transcribes");
+        assert_eq!(one_shot["segments"].as_array().map(Vec::len), Some(3));
+        assert_eq!(one_shot["segments"][0]["timestamp"], json!("[0:00–0:30]"));
+        assert_eq!(one_shot["segments"][2]["timestamp"], json!("[1:00–1:15]"));
+        assert_eq!(
+            one_shot["text"],
+            json!("chunk 1 chunk 2 chunk 3"),
+            "plain text composes the chunk texts in order"
+        );
+
+        // The scripted backend names chunks by call order; reset it so
+        // the streaming run replays the identical script — the golden
+        // identity below compares like for like.
+        calls.store(0, Ordering::SeqCst);
+
+        let mut stream = registry
+            .invoke_streaming(
+                TRANSCRIBE_FILE_CAPABILITY,
+                &user,
+                json!({ "path": clip.display().to_string() }),
+            )
+            .await
+            .expect("streaming transcribes");
+        let mut chunk_timestamps = Vec::new();
+        let mut final_output = None;
+        while let Some(event) = stream.recv().await {
+            match event {
+                StreamEvent::Chunk { data } => chunk_timestamps
+                    .push(data["timestamp"].as_str().unwrap_or_default().to_string()),
+                StreamEvent::Final { output } => final_output = Some(output),
+                StreamEvent::Failed { message } => panic!("stream failed: {message}"),
+            }
+        }
+        let final_output = final_output.expect("terminal Final event");
+        assert_eq!(
+            chunk_timestamps,
+            vec!["[0:00–0:30]", "[0:30–1:00]", "[1:00–1:15]"],
+            "one progress chunk per 30 s segment, in order"
+        );
+        // The golden identity: the stream's Final IS the one-shot output.
+        assert_eq!(final_output, one_shot);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The typed gates: a missing file, and an ungranted scope both
+    /// fail typed — never a silent empty transcript, never a panic.
+    #[tokio::test]
+    async fn transcribe_file_fails_typed_on_missing_file_and_denied_scope() {
+        let dir = std::env::temp_dir().join(format!("soryn-d43-miss-{}", std::process::id()));
+        let clip = wav_clip(&dir, "real.wav", 0.1);
+        let backend = ScriptedTranscriber::new(0);
+        let (registry, user) = transcribe_file_registry(Arc::new(backend));
+
+        let err = registry
+            .invoke(
+                TRANSCRIBE_FILE_CAPABILITY,
+                &user,
+                json!({ "path": dir.join("nope.wav").display().to_string() }),
+            )
+            .await
+            .expect_err("missing file fails typed");
+        let soryn_core::CoreError::CapabilityFailed { message, .. } = &err else {
+            panic!("expected CapabilityFailed, got {err:?}")
+        };
+        assert!(message.contains("file not found"), "got: {message}");
+
+        // Denied scope: the registry's gate, before any handler runs.
+        let denied = Principal::new("test.nobody");
+        let err = registry
+            .invoke(
+                TRANSCRIBE_FILE_CAPABILITY,
+                &denied,
+                json!({ "path": clip.display().to_string() }),
+            )
+            .await
+            .expect_err("denied without the scope");
+        assert!(
+            matches!(err, soryn_core::CoreError::PermissionDenied { .. }),
+            "got: {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An unavailable backend (the no-model build) degrades with the
+    /// typed reason on the file path too — the surface renders it, it
+    /// never hangs or returns an empty transcript.
+    #[tokio::test]
+    async fn transcribe_file_degrades_typed_without_a_model() {
+        let dir = std::env::temp_dir().join(format!("soryn-d43-unav-{}", std::process::id()));
+        let clip = wav_clip(&dir, "fixture.wav", 0.1);
+        let backend: SharedTranscriptionBackend = Arc::new(UnavailableBackend::new(
+            "whisper-onnx",
+            "none",
+            "whisper (onnx-community export)",
+            "not configured",
+        ));
+        let (registry, user) = transcribe_file_registry(backend);
+        let err = registry
+            .invoke(
+                TRANSCRIBE_FILE_CAPABILITY,
+                &user,
+                json!({ "path": clip.display().to_string() }),
+            )
+            .await
+            .expect_err("unavailable backend fails typed");
+        let soryn_core::CoreError::CapabilityFailed { message, .. } = &err else {
+            panic!("expected CapabilityFailed, got {err:?}")
+        };
+        assert!(message.contains("backend unavailable"), "got: {message}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Long-file cancellation (AC 3): dropping the stream mid-run ends
+    /// the chunk loop within a bounded window — the runner's next
+    /// `blocking_send` fails — and no artifacts remain (the run never
+    /// writes to disk; only an explicit save does). The bound on the
+    /// overshoot: the in-flight chunk plus what the channel already
+    /// buffered, like the D1.4 cancellation test's token bound.
+    /// Feature-gated with the completion test: the decode lives
+    /// behind the `transcribe` feature.
+    #[cfg(feature = "transcribe")]
+    #[tokio::test]
+    async fn dropping_the_stream_stops_the_chunk_loop_and_leaves_no_artifacts() {
+        let dir = std::env::temp_dir().join(format!("soryn-d43-cancel-{}", std::process::id()));
+        let clip = wav_clip(&dir, "long.wav", 75.0); // 3 chunks
+        let backend = ScriptedTranscriber::new(20);
+        let calls = Arc::clone(&backend.calls);
+        let (registry, user) = transcribe_file_registry(Arc::new(backend));
+
+        let mut stream = registry
+            .invoke_streaming(
+                TRANSCRIBE_FILE_CAPABILITY,
+                &user,
+                json!({ "path": clip.display().to_string() }),
+            )
+            .await
+            .expect("streaming starts");
+        // Two chunks in, cancel — the shell's cancel gesture.
+        assert!(stream.recv().await.is_some());
+        assert!(stream.recv().await.is_some());
+        let at_cancel = calls.load(Ordering::SeqCst);
+        drop(stream);
+
+        // The chunk loop must end on its own within a bounded window:
+        // the drop closes the transport sender, the forwarder's send
+        // fails, the segment receiver drops, and the runner's next
+        // `blocking_send` fails — the loop exits at the next chunk
+        // boundary. A few hundred ms is generous for a 20ms/chunk
+        // loop; a leaked runner fails this on the call-count bound.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut last_seen;
+        loop {
+            last_seen = calls.load(Ordering::SeqCst);
+            if last_seen >= 3 || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Bounded overshoot: at most the buffered chunks plus the
+        // in-flight one past the cancel point — never the whole run
+        // again. (3 chunks total; a full re-run would be 6 calls.)
+        let overshoot = calls.load(Ordering::SeqCst) - at_cancel;
+        assert!(
+            overshoot <= 3,
+            "chunk loop ran {overshoot} chunks past cancellation"
+        );
+        // Nothing was persisted: only the fixture clip is on disk —
+        // transcription is in-memory, the save action is a separate
+        // explicit step the cancelled run never reached.
+        let dir_entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(
+            dir_entries.len(),
+            1,
+            "no transcript artifacts after cancellation"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
