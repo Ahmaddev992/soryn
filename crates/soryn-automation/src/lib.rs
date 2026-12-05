@@ -19,13 +19,17 @@
 //! *trusted* user automations under policy enforcement.
 
 mod audit;
+mod file_event;
 mod hotreload;
 mod model;
 mod runner;
 mod runtime;
+mod schedule;
+mod scheduler;
 mod store;
 
 pub use audit::{AuditLog, AuditRecord, AuditTrail, MemoryAuditTrail};
+pub use file_event::{action_to_event_kind, route, EventSkip, WatchEvent};
 pub use hotreload::{
     checksums_for_dir, read_script_source, reload_plan, script_checksum, sync_scripts_dir,
     ReloadAction, ScriptChecksum, ScriptChecksums, SyncError,
@@ -36,6 +40,11 @@ pub use model::{
 };
 pub use runner::{run, RunOutcome, RunStatus, TriggerMismatch};
 pub use runtime::{ScriptRuntime, TimeoutConfig};
+pub use schedule::{parse as parse_schedule, Schedule, ScheduleError};
+pub use scheduler::{
+    record_missed, Clock, FixedClock, MissedRun, ScheduleState, Scheduler, SchedulerError,
+    TickOutcome, WallClock,
+};
 pub use store::AutomationStore;
 
 use std::fmt;
