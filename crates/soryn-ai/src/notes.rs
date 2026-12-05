@@ -31,7 +31,7 @@
 //! interchange of [`crate::notes_transfer`] (D1.7), and no path touches
 //! the network.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -72,6 +72,120 @@ pub enum NoteAnchor {
     /// A transcript (a media file's transcription result). Anchored to
     /// the source media path; `start_ms` optionally points into it.
     Transcript { path: String, start_ms: Option<u64> },
+}
+
+/// The backlink key: one note anchor's exact target. Equality is the
+/// store's own (a file anchor's path string, a search anchor's query
+/// string, a transcript's path — offsets refine display, not identity,
+/// so two transcript anchors on one media file share the key).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BacklinkKey {
+    File { path: String },
+    Search { query: String },
+    Transcript { path: String },
+}
+
+/// The target→note reverse index over a set of notes (D1.4). Pure
+/// derivation: [`BacklinkIndex::build`] walks the notes' anchors and
+/// indexes every note id per anchor target — no persistence change,
+/// nothing to invalidate. An index built from a store's `list()`
+/// matches that store by construction.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BacklinkIndex {
+    ids: BTreeMap<BacklinkKey, BTreeSet<String>>,
+}
+
+impl BacklinkIndex {
+    /// Build from the notes' anchors, in the store's stable id order —
+    /// the same traversal `list()` answers from.
+    pub fn build<'a>(notes: impl IntoIterator<Item = &'a Note>) -> Self {
+        let mut ids: BTreeMap<BacklinkKey, BTreeSet<String>> = BTreeMap::new();
+        for note in notes {
+            for key in BacklinkKey::anchors_of(&note.anchor) {
+                ids.entry(key).or_default().insert(note.id.clone());
+            }
+        }
+        Self { ids }
+    }
+
+    /// Every note id anchored to this file path, ascending.
+    pub fn for_file(&self, path: &str) -> Vec<String> {
+        self.ids_for(&BacklinkKey::File {
+            path: path.to_owned(),
+        })
+    }
+
+    /// Every note id anchored to this search query, ascending.
+    pub fn for_query(&self, query: &str) -> Vec<String> {
+        self.ids_for(&BacklinkKey::Search {
+            query: query.to_owned(),
+        })
+    }
+
+    /// Every note id anchored to this transcript media path, ascending.
+    pub fn for_transcript(&self, path: &str) -> Vec<String> {
+        self.ids_for(&BacklinkKey::Transcript {
+            path: path.to_owned(),
+        })
+    }
+
+    fn ids_for(&self, key: &BacklinkKey) -> Vec<String> {
+        self.ids
+            .get(key)
+            .map(|ids| ids.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+impl BacklinkKey {
+    /// The key(s) one anchor contributes. One anchor, one key — the
+    /// array exists so a future anchor carrying two targets composes
+    /// without a call-site change.
+    fn anchors_of(anchor: &NoteAnchor) -> [BacklinkKey; 1] {
+        match anchor {
+            NoteAnchor::File { path } => [BacklinkKey::File { path: path.clone() }],
+            NoteAnchor::Search { query } => [BacklinkKey::Search {
+                query: query.clone(),
+            }],
+            NoteAnchor::Transcript { path, .. } => [BacklinkKey::Transcript { path: path.clone() }],
+        }
+    }
+}
+
+impl NoteStore {
+    /// D1.4: the notes anchored to a file path, ascending by id — the
+    /// backlink index built over `list()`, so it matches the store's
+    /// state exactly by construction (nothing cached, nothing stale).
+    pub fn backlinks_for_file(&self, path: &str) -> Vec<Note> {
+        self.backlinks_for(&BacklinkKey::File {
+            path: path.to_owned(),
+        })
+    }
+
+    /// D1.4: the notes anchored to a search query, ascending by id.
+    pub fn backlinks_for_query(&self, query: &str) -> Vec<Note> {
+        self.backlinks_for(&BacklinkKey::Search {
+            query: query.to_owned(),
+        })
+    }
+
+    /// D1.4: the notes anchored to a transcript media path, ascending
+    /// by id.
+    pub fn backlinks_for_transcript(&self, path: &str) -> Vec<Note> {
+        self.backlinks_for(&BacklinkKey::Transcript {
+            path: path.to_owned(),
+        })
+    }
+
+    fn backlinks_for(&self, key: &BacklinkKey) -> Vec<Note> {
+        let notes = self.notes.read().expect("notes mutex poisoned");
+        let index = BacklinkIndex::build(notes.values());
+        index
+            .ids
+            .get(key)
+            .map(|ids| ids.iter().filter_map(|id| notes.get(id).cloned()).collect())
+            .unwrap_or_default()
+    }
 }
 
 impl NoteAnchor {
@@ -680,6 +794,21 @@ fn normalize_notebook(notebook: Option<String>) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
+/// D1.4: the notes anchored to a target, ascending by id — the same
+/// backlinks the store answers, over the exact notes given. Pure, so
+/// the property test can hold it against `BacklinkIndex` on random
+/// graphs and the store path can cite it as the derivation it runs.
+/// Order: the store's id order (the input slice's order), which for
+/// a `list()` input is the store's stable ascending ids.
+pub fn backlinks_for<'a>(notes: &'a [Note], key: &BacklinkKey) -> Vec<&'a Note> {
+    let index = BacklinkIndex::build(notes.iter());
+    index
+        .ids
+        .get(key)
+        .map(|ids| notes.iter().filter(|note| ids.contains(&note.id)).collect())
+        .unwrap_or_default()
+}
+
 /// The typed input contract for `notes.manage` (D1.5): the `operation`
 /// switch plus the fields every operation reads, and the anchor object
 /// shape `parse_anchor` accepts. Plan validation (`validate_plan`) walks
@@ -945,6 +1074,8 @@ async fn notes_manage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use proptest::strategy::Strategy;
 
     fn store() -> Arc<NoteStore> {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1557,5 +1688,233 @@ mod tests {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].capability, NOTES_CAPABILITY);
         validate_plan(&plan, &[notes_card()]).expect("the composed notes plan validates");
+    }
+
+    // D1.4: backlinks ----------------------------------------------------
+
+    /// A random anchor over a small shared-target pool: several notes
+    /// per target, one note alone, and untouched targets all occur
+    /// across the generated graphs.
+    fn prop_anchor() -> impl Strategy<Value = NoteAnchor> {
+        (0..6u64).prop_map(|n| match n % 3 {
+            0 => NoteAnchor::File {
+                path: "/shared/file.pdf".into(),
+            },
+            1 => NoteAnchor::Search {
+                query: "shared query".into(),
+            },
+            _ => NoteAnchor::Transcript {
+                path: "/shared/media.wav".into(),
+                start_ms: (n % 2 == 0).then_some(n * 1_000),
+            },
+        })
+    }
+
+    // D1.4 acceptance (property test over random note/anchor graphs):
+    // the backlink index matches the NoteStore state exactly — for
+    // every target, the store's `backlinks_for_*` answers exactly the
+    // notes whose anchor targets it, ascending by id, and a
+    // `BacklinkIndex` built over `list()` answers the same ids.
+    proptest! {
+        #[test]
+        fn prop_backlink_index_matches_the_store_exactly(
+            anchors in prop::collection::vec(prop_anchor(), 0..24),
+        ) {
+            fn key_of(anchor: &NoteAnchor) -> BacklinkKey {
+                BacklinkKey::anchors_of(anchor)[0].clone()
+            }
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = NoteStore::open_at(dir.path()).0;
+            let service = SearchService::new();
+            let notes: Vec<Note> = anchors
+                .into_iter()
+                .enumerate()
+                .map(|(i, anchor)| Note {
+                    id: format!("n{i:02}"),
+                    title: format!("note {i}"),
+                    body: format!("body {i}"),
+                    tags: Vec::new(),
+                    notebook: None,
+                    anchor,
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                })
+                .collect();
+            for note in &notes {
+                store
+                    .create(
+                        &service,
+                        Some(note.id.clone()),
+                        NoteFields {
+                            title: note.title.clone(),
+                            body: note.body.clone(),
+                            tags: note.tags.clone(),
+                            notebook: note.notebook.clone(),
+                            anchor: note.anchor.clone(),
+                        },
+                        1_000,
+                    )
+                    .expect("ids are unique and anchors valid");
+            }
+            let stored = store.list();
+            assert_eq!(stored.len(), notes.len());
+            let index = BacklinkIndex::build(stored.iter());
+
+            // Every fixed pool target plus targets the graph missed.
+            for key in [
+                BacklinkKey::File { path: "/shared/file.pdf".into() },
+                BacklinkKey::Search { query: "shared query".into() },
+                BacklinkKey::Transcript { path: "/shared/media.wav".into() },
+                BacklinkKey::File { path: "/absent".into() },
+                BacklinkKey::Search { query: "absent".into() },
+                BacklinkKey::Transcript { path: "/absent".into() },
+            ] {
+                let expected: Vec<String> = stored
+                    .iter()
+                    .filter(|note| key_of(&note.anchor) == key)
+                    .map(|note| note.id.clone())
+                    .collect();
+                let answered = match &key {
+                    BacklinkKey::File { path } => store.backlinks_for_file(path),
+                    BacklinkKey::Search { query } => store.backlinks_for_query(query),
+                    BacklinkKey::Transcript { path } => store.backlinks_for_transcript(path),
+                };
+                let answered_ids: Vec<String> =
+                    answered.iter().map(|note| note.id.clone()).collect();
+                assert_eq!(answered_ids, expected, "store mismatch for {key:?}");
+                // Ascending by id, always — the BTreeSet contract.
+                let mut sorted = answered_ids.clone();
+                sorted.sort();
+                assert_eq!(answered_ids, sorted, "order mismatch for {key:?}");
+                // The standalone index answers the same ids.
+                let index_ids = match &key {
+                    BacklinkKey::File { path } => index.for_file(path),
+                    BacklinkKey::Search { query } => index.for_query(query),
+                    BacklinkKey::Transcript { path } => index.for_transcript(path),
+                };
+                assert_eq!(index_ids, expected, "index mismatch for {key:?}");
+            }
+        }
+    }
+
+    /// D1.4: two notes on one file both answer; transcript anchors on
+    /// the same media share the key regardless of offset (offsets
+    /// refine display, not identity); a re-anchor moves the answer
+    /// with the store — nothing cached.
+    #[test]
+    fn backlinks_answer_shared_targets_and_follow_the_store() {
+        let store = store();
+        let service = SearchService::new();
+        for (id, anchor) in [
+            ("n1", file_anchor("/shared/a.pdf")),
+            ("n2", file_anchor("/shared/a.pdf")),
+            (
+                "n3",
+                NoteAnchor::Transcript {
+                    path: "/shared/m.wav".into(),
+                    start_ms: None,
+                },
+            ),
+            (
+                "n4",
+                NoteAnchor::Transcript {
+                    path: "/shared/m.wav".into(),
+                    start_ms: Some(90_000),
+                },
+            ),
+        ] {
+            store
+                .create(
+                    &service,
+                    Some(id.into()),
+                    NoteFields {
+                        title: format!("t {id}"),
+                        body: "b".into(),
+                        tags: vec![],
+                        notebook: None,
+                        anchor,
+                    },
+                    1_000,
+                )
+                .expect("create");
+        }
+        let ids =
+            |notes: &[Note]| -> Vec<String> { notes.iter().map(|note| note.id.clone()).collect() };
+        assert_eq!(
+            ids(&store.backlinks_for_file("/shared/a.pdf")),
+            vec!["n1".to_string(), "n2".to_string()]
+        );
+        assert_eq!(
+            ids(&store.backlinks_for_transcript("/shared/m.wav")),
+            vec!["n3".to_string(), "n4".to_string()],
+            "offsets refine display, not identity"
+        );
+        assert!(store.backlinks_for_file("/other.pdf").is_empty());
+
+        store
+            .update(
+                &service,
+                "n2",
+                NoteFields {
+                    title: "t n2".into(),
+                    body: "b".into(),
+                    tags: vec![],
+                    notebook: None,
+                    anchor: file_anchor("/other.pdf"),
+                },
+                2_000,
+            )
+            .expect("update");
+        assert_eq!(
+            ids(&store.backlinks_for_file("/shared/a.pdf")),
+            vec!["n1".to_string()],
+            "the answer follows the store, never a cache"
+        );
+        assert_eq!(
+            ids(&store.backlinks_for_file("/other.pdf")),
+            vec!["n2".to_string()]
+        );
+    }
+
+    /// D1.4 (unit): the pure derivation over a slice answers the ids
+    /// the index holds — slice order for `backlinks_for` (the store
+    /// passes its ascending `list()`), ascending for the index.
+    #[test]
+    fn backlinks_for_over_a_slice_matches_the_index() {
+        let note = |id: &str, anchor: NoteAnchor| Note {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            body: String::new(),
+            tags: Vec::new(),
+            notebook: None,
+            anchor,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let notes = vec![
+            note("b", NoteAnchor::File { path: "/f".into() }),
+            note("a", NoteAnchor::File { path: "/f".into() }),
+            note(
+                "c",
+                NoteAnchor::Transcript {
+                    path: "/m.wav".into(),
+                    start_ms: Some(5_000),
+                },
+            ),
+            note("d", NoteAnchor::Search { query: "q".into() }),
+        ];
+        let key = BacklinkKey::File { path: "/f".into() };
+        let rows = backlinks_for(&notes, &key);
+        assert_eq!(
+            rows.iter().map(|note| note.id.as_str()).collect::<Vec<_>>(),
+            vec!["b", "a"],
+            "slice order, the store's stable id order for a list() input"
+        );
+        let index = BacklinkIndex::build(notes.iter());
+        assert_eq!(index.for_file("/f"), vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(index.for_file("/absent"), Vec::<String>::new());
+        assert_eq!(index.for_query("q"), vec!["d".to_string()]);
+        assert_eq!(index.for_transcript("/m.wav"), vec!["c".to_string()]);
     }
 }

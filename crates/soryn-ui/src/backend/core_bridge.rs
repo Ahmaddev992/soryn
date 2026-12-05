@@ -21,8 +21,8 @@ use super::{
     parameter_prompt, parse_chat_response, parse_index_health, parse_ocr_lines,
     parse_search_response, parse_vision_answer, BackendError, BackendFuture, ChatResponse,
     NoteSaveOutcome, PaletteCapabilityState, PermissionState, PlanPreviewSnapshot, PlanPreviewStep,
-    PluginCatalogSnapshot, PluginInstallOutcome, SearchRequest, SearchResponse, ShellBackend,
-    TierStateSnapshot,
+    PluginCatalogSnapshot, PluginInstallOutcome, SearchBacklinks, SearchRequest, SearchResponse,
+    ShellBackend, TierStateSnapshot,
 };
 
 use crate::scene::model::AuroraScene;
@@ -2059,6 +2059,44 @@ impl ShellBackend for CoreBackend {
                 // The anchor as the store's own serde value — the
                 // restore hands it back untouched.
                 anchor_json: serde_json::to_value(note.anchor).expect("a note anchor serializes"),
+            })
+        })
+    }
+
+    /// D1.4: the target→note answers for one search — the notes
+    /// anchored to the query, plus the notes anchored (as files or
+    /// transcripts) to each hit path, request order preserved. The
+    /// index is a pure read over the store map, so there is nothing
+    /// to refresh: the answer is always the store's current state.
+    fn notes_backlinks(&self, query: String, paths: Vec<String>) -> BackendFuture<SearchBacklinks> {
+        let notes = self.notes.clone();
+        Box::pin(async move {
+            let store = notes.ok_or_else(|| BackendError::Unavailable {
+                reason: "notes store not attached to the shell backend".to_string(),
+            })?;
+            let row = |note: &soryn_ai::Note| crate::view::notes::BacklinkRow {
+                id: note.id.clone(),
+                title: note.title.clone(),
+            };
+            let query_notes = store.backlinks_for_query(&query).iter().map(&row).collect();
+            let path_notes = paths
+                .into_iter()
+                .map(|path| {
+                    // A hit path can carry notes anchored to it as a
+                    // file or as a transcript target (disjoint anchor
+                    // kinds, so no dedupe) — a media file shows both.
+                    let rows = store
+                        .backlinks_for_file(&path)
+                        .into_iter()
+                        .chain(store.backlinks_for_transcript(&path))
+                        .map(|note| row(&note))
+                        .collect();
+                    (path, rows)
+                })
+                .collect();
+            Ok(SearchBacklinks {
+                query_notes,
+                path_notes,
             })
         })
     }

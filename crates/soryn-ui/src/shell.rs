@@ -17,7 +17,8 @@ use iced::{
 use crate::backend::{
     parse_chat_response, parse_usage_timings, AutomationDryRun, BackendError, ChatResponse,
     NoteSaveOutcome, PaletteCapabilityState, PermissionState, PlanPreviewSnapshot,
-    PluginCatalogSnapshot, PluginInstallOutcome, SearchResponse, ShellBackend, TierStateSnapshot,
+    PluginCatalogSnapshot, PluginInstallOutcome, SearchBacklinks, SearchResponse, ShellBackend,
+    TierStateSnapshot,
 };
 use crate::view::automation_editor::{
     invocation_line, AutomationEditor, DryRunReport, EditorError, FileEventKindDraft, TriggerField,
@@ -159,6 +160,11 @@ pub struct ShellState {
     /// first-class surface: list, anchor filter, sort, full-text
     /// search, and the preview pane. Projection in `notes_overlay`.
     notes_library: NotesLibrary,
+    /// D1.4: the backlink answers for the current search result set —
+    /// notes anchored to the query and to each hit path. Empty until
+    /// a fetch lands; a failed fetch is the empty state (logged),
+    /// never a stale answer.
+    note_backlinks: SearchBacklinks,
     /// D1.1: whether the notes overlay is open.
     notes_open: bool,
     /// D1.2: the note editor — create/edit/delete a knowledge note in
@@ -252,6 +258,7 @@ impl ShellState {
             transcribe_open: false,
             transcribe_stream_handle: None,
             notes_library: NotesLibrary::new(),
+            note_backlinks: SearchBacklinks::default(),
             notes_open: false,
             note_editor: crate::view::note_editor::NoteEditor::new(),
             note_body_content: iced::widget::text_editor::Content::new(),
@@ -748,6 +755,15 @@ pub enum Message {
     NotesSearched(Result<Vec<String>, BackendError>),
     /// D1.1: select a note row — the preview pane follows.
     NoteSelected(String),
+    /// D1.4: the backlink answers for the current search landed —
+    /// notes anchored to the query and to each hit path.
+    NoteBacklinksLoaded(Result<SearchBacklinks, BackendError>),
+    /// D1.4: a backlink row was pressed (search card or preview) —
+    /// the library opens on that note.
+    NoteBacklinkOpened(String),
+    /// D1.4: "Find in search" — run the selected note's anchor
+    /// target through the search pane (the note→target direction).
+    NoteAnchorFindPressed,
     /// D4.3: toggle the transcribe surface (badge press or Ctrl+Shift+T).
     TranscribeOverlayToggled,
     /// D4.3: the OS file picker returned (`None` is the user
@@ -1157,16 +1173,32 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                     // the backend recorded this query; the pane shows
                     // it on the next render.
                     let history_backend = Arc::clone(&state.backend);
-                    return Task::perform(
-                        history_backend.search_history(),
-                        |result| match result {
+                    let history_task =
+                        Task::perform(history_backend.search_history(), |result| match result {
                             Ok(history) => Message::SearchHistoryLoaded(history),
                             // The recording already happened (or
                             // already failed, logged); a read failure
                             // here never erases pane results.
                             Err(_) => Message::Noop,
-                        },
+                        });
+                    // D1.4: the target→note answers for this result
+                    // set — one batched read over the store (query
+                    // plus hit paths); the cards render what the
+                    // store actually holds. Distinct paths only —
+                    // grouped display repeats paths.
+                    let mut paths: Vec<String> = Vec::new();
+                    for hit in &response.hits {
+                        if !paths.contains(&hit.path) {
+                            paths.push(hit.path.clone());
+                        }
+                    }
+                    let links_backend = Arc::clone(&state.backend);
+                    let query = response.query.clone();
+                    let links_task = Task::perform(
+                        links_backend.notes_backlinks(query, paths),
+                        Message::NoteBacklinksLoaded,
                     );
+                    return Task::batch([history_task, links_task]);
                 }
                 Err(error) => state.search.failed(error.to_string()),
             }
@@ -2635,6 +2667,46 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::NoteBacklinksLoaded(result) => {
+            match result {
+                Ok(backlinks) => state.note_backlinks = backlinks,
+                // The typed degraded state: no store attached (or a
+                // failed read) renders no backlink lines — the cards
+                // show the store's answer only when it landed. The
+                // reason is logged, never invented into the pane.
+                Err(error) => {
+                    state.note_backlinks = SearchBacklinks::default();
+                    tracing::warn!("note backlinks unavailable: {error}");
+                }
+            }
+            Task::none()
+        }
+        Message::NoteBacklinkOpened(id) => {
+            // The target→note→target loop closes here: the library
+            // opens on the pressed note (selection applies on load
+            // when the list was never read), and the repairs banner
+            // drains with it — the overlay's own open batch.
+            state.notes_open = true;
+            state.notes_library.request_select(&id);
+            let backend = Arc::clone(&state.backend);
+            Task::batch([
+                Task::perform(backend.notes_list(), Message::NotesLoaded),
+                Task::perform(backend.notes_repairs(), Message::NoteRepairsDrained),
+            ])
+        }
+        Message::NoteAnchorFindPressed => {
+            // The note→target direction: the selected note's anchor
+            // target runs through the search pane. An unanchored
+            // selection cannot happen (every note has an anchor),
+            // but a stale press is a no-op, not an error.
+            let Some(note) = state.notes_library.selected_note() else {
+                return Task::none();
+            };
+            let target = note.anchor_label.clone();
+            state.notes_open = false;
+            state.search.query_changed(target);
+            submit_search(state)
+        }
 
         // D1.6: the global quick capture. The chord composes from the
         // topmost surface's draft — palette query, chat draft, search
@@ -3044,6 +3116,9 @@ fn refresh_notes_list(state: &ShellState) -> Task<Message> {
 
 fn submit_search(state: &mut ShellState) -> Task<Message> {
     if state.search.submit().is_some() {
+        // D1.4: the answers belong to the previous result set — a new
+        // query starts empty, never showing the old search's notes.
+        state.note_backlinks = SearchBacklinks::default();
         // The request carries the query plus the current scoped filters
         // (D7.2) — exactly what the pane shows, nothing hidden.
         let request = state.search.current_request();
@@ -3546,6 +3621,29 @@ fn chat_pane(state: &ShellState) -> Element<'_, Message> {
     .into()
 }
 
+/// D1.4: one backlink line — a muted label plus pressable note
+/// titles, each opening the library on that note. Empty row sets
+/// never reach here (callers gate on `is_empty`).
+fn backlink_line(
+    label: &str,
+    rows: &[crate::view::notes::BacklinkRow],
+) -> Element<'static, Message> {
+    let mut line = row![text(label.to_string())
+        .size(11)
+        .style(|_| text::Style { color: Some(MUTED) }),]
+    .spacing(6);
+    for note in rows {
+        line = line.push(
+            button(text(note.title.clone()).size(11).style(|_| text::Style {
+                color: Some(ACCENT),
+            }))
+            .on_press(Message::NoteBacklinkOpened(note.id.clone()))
+            .padding(2),
+        );
+    }
+    line.into()
+}
+
 fn search_pane(state: &ShellState) -> Element<'_, Message> {
     let mut body = column![].spacing(8);
     match state.search.status() {
@@ -3597,6 +3695,15 @@ fn search_pane(state: &ShellState) -> Element<'_, Message> {
                         .style(|_| text::Style { color: Some(MUTED) }),
                 );
             }
+            // D1.4: the notes anchored to this query — the
+            // query→note direction; each title opens the library on
+            // the note. Empty until the batched fetch lands.
+            if !state.note_backlinks.query_notes.is_empty() {
+                body = body.push(backlink_line(
+                    "Notes anchored to this search:",
+                    &state.note_backlinks.query_notes,
+                ));
+            }
             // D7.1: grouped by content type in display order; within a
             // group the ranking order is untouched — grouping is
             // presentation, never re-scoring.
@@ -3637,6 +3744,19 @@ fn search_pane(state: &ShellState) -> Element<'_, Message> {
                             .size(11)
                             .style(|_| text::Style { color: Some(MUTED) }),
                     );
+                    // D1.4: the notes anchored to this hit (as a file
+                    // or transcript target) — the target→note
+                    // direction, pressable into the library.
+                    if let Some((_, rows)) = state
+                        .note_backlinks
+                        .path_notes
+                        .iter()
+                        .find(|(path, _)| path == &hit.path)
+                    {
+                        if !rows.is_empty() {
+                            card = card.push(backlink_line("Notes:", rows));
+                        }
+                    }
                     body = body.push(surface(card));
                 }
             }
@@ -5004,6 +5124,19 @@ fn notes_overlay(state: &ShellState) -> Element<'_, Message> {
                         .style(|_| text::Style { color: Some(MUTED) }),
                 );
             }
+            // D1.4: the notes also anchored to this target — the
+            // target→note direction over the loaded library (the
+            // selected note is excluded from its own row set; the
+            // "Find in search" action below is the note→target one).
+            let siblings = crate::view::notes::backlink_rows(
+                library.notes(),
+                note.anchor_kind,
+                &note.anchor_label,
+                Some(&note.id),
+            );
+            if !siblings.is_empty() {
+                preview = preview.push(backlink_line("Also anchored here:", &siblings));
+            }
             preview = preview.push(
                 text(note.body.clone())
                     .size(14)
@@ -5024,6 +5157,14 @@ fn notes_overlay(state: &ShellState) -> Element<'_, Message> {
                         color: Some(ACCENT)
                     }))
                     .on_press(Message::NoteAnchorPanelOpened)
+                    .padding(6),
+                    // D1.4: the note→target direction — the anchor's
+                    // target runs through the search pane, whose hit
+                    // cards carry the backlinks back.
+                    button(text("Find in search").style(|_| text::Style {
+                        color: Some(ACCENT)
+                    }))
+                    .on_press(Message::NoteAnchorFindPressed)
                     .padding(6),
                 ]
                 .spacing(8),
@@ -9168,5 +9309,178 @@ mod tests {
         }
         assert!(state.quick_capture.is_visible());
         assert!(state.note_editor.is_new());
+    }
+
+    // D1.4 fixtures -------------------------------------------------------
+
+    fn search_hits_fixture() -> Vec<crate::backend::SearchHit> {
+        vec![crate::backend::SearchHit {
+            path: "~/scans/invoice.pdf".into(),
+            score: 3.2,
+            snippet: "invoice total due".into(),
+            matched_terms: vec!["invoice".into()],
+            sources: vec!["bm25".into()],
+            content_type: "document".into(),
+        }]
+    }
+
+    fn backlinks_fixture() -> SearchBacklinks {
+        SearchBacklinks {
+            query_notes: vec![crate::view::notes::BacklinkRow {
+                id: "n2".into(),
+                title: "Standup".into(),
+            }],
+            path_notes: vec![(
+                "~/scans/invoice.pdf".to_string(),
+                vec![crate::view::notes::BacklinkRow {
+                    id: "n1".into(),
+                    title: "Invoice follow-up".into(),
+                }],
+            )],
+        }
+    }
+
+    /// D1.4 acceptance (state-dump): the backlink answers land with
+    /// the search results, and a failed fetch degrades to the empty
+    /// state without touching the results themselves.
+    #[test]
+    fn note_backlinks_land_with_results_and_degrade_typed() {
+        let mut state = shell();
+        step(
+            &mut state,
+            Message::SearchDone(Ok(SearchResponse {
+                query: "invoice".into(),
+                hits: search_hits_fixture(),
+                date_unknown_skipped: 0,
+                grouping: None,
+            })),
+        );
+        assert!(!state.search.hits().is_empty());
+        step(
+            &mut state,
+            Message::NoteBacklinksLoaded(Ok(backlinks_fixture())),
+        );
+        assert_eq!(state.note_backlinks.query_notes.len(), 1);
+        assert_eq!(state.note_backlinks.path_notes[0].0, "~/scans/invoice.pdf");
+
+        // The typed degraded state: a failed fetch (store detached,
+        // read error) is the empty state — the results stay.
+        step(
+            &mut state,
+            Message::NoteBacklinksLoaded(Err(BackendError::Unavailable {
+                reason: "notes store not attached to the shell backend".into(),
+            })),
+        );
+        assert!(state.note_backlinks.query_notes.is_empty());
+        assert!(state.note_backlinks.path_notes.is_empty());
+        assert!(!state.search.hits().is_empty(), "results are untouched");
+    }
+
+    /// D1.4: a backlink press opens the library on the pressed note —
+    /// even when the list was never loaded (the request is held and
+    /// applied when the load lands), and directly when it was.
+    #[test]
+    fn a_backlink_press_opens_the_library_on_that_note() {
+        // The never-loaded path: the request survives until load.
+        let mut state = shell();
+        step(&mut state, Message::NoteBacklinkOpened("n2".into()));
+        assert!(state.notes_open, "the overlay opened");
+        assert!(state.notes_library.selected_id().is_none());
+        step(&mut state, Message::NotesLoaded(Ok(notes_fixture())));
+        assert_eq!(
+            state.notes_library.selected_id(),
+            Some("n2"),
+            "the held request wins over keep-or-first"
+        );
+
+        // The already-loaded path: selection applies immediately.
+        let mut loaded = shell();
+        step(&mut loaded, Message::NotesOverlayToggled);
+        step(&mut loaded, Message::NotesLoaded(Ok(notes_fixture())));
+        step(&mut loaded, Message::NoteSelected("n1".into()));
+        step(&mut loaded, Message::NoteBacklinkOpened("n2".into()));
+        assert_eq!(loaded.notes_library.selected_id(), Some("n2"));
+    }
+
+    /// D1.4: "Find in search" runs the selected note's anchor target
+    /// through the search pane — the note→target direction; a stale
+    /// press with no selection is a no-op, never an error.
+    #[test]
+    fn find_in_search_runs_the_anchor_target() {
+        let mut state = shell();
+        step(&mut state, Message::NotesOverlayToggled);
+        step(&mut state, Message::NotesLoaded(Ok(notes_fixture())));
+        step(&mut state, Message::NoteSelected("n1".into()));
+        step(&mut state, Message::NoteAnchorFindPressed);
+        assert!(!state.notes_open, "the overlay closed");
+        assert_eq!(state.search.query(), "~/scans/invoice.pdf");
+        assert!(
+            matches!(state.search.status(), SearchStatus::Loading),
+            "the search is in flight"
+        );
+
+        // No selection: the no-op branch.
+        let mut empty = shell();
+        step(&mut empty, Message::NoteAnchorFindPressed);
+        assert_eq!(empty.search.query(), "");
+    }
+
+    /// D1.4: the search cards and the notes preview render their
+    /// backlink rows — offscreen, with PNG captures when
+    /// `SORYN_NOTES_CAPTURE` points at a directory (the D1.3
+    /// convention; CI keeps exercising the render path without the
+    /// env var).
+    #[test]
+    fn note_backlinks_render_offscreen() {
+        let capture_dir = std::env::var("SORYN_NOTES_CAPTURE").ok();
+
+        // The search pane: the query-anchored line plus the hit
+        // card's backlink row.
+        let mut state = shell();
+        step(
+            &mut state,
+            Message::SearchDone(Ok(SearchResponse {
+                query: "invoice".into(),
+                hits: search_hits_fixture(),
+                date_unknown_skipped: 0,
+                grouping: None,
+            })),
+        );
+        step(
+            &mut state,
+            Message::NoteBacklinksLoaded(Ok(backlinks_fixture())),
+        );
+        let png = first_run_capture_frame(&state);
+        if let Some(dir) = &capture_dir {
+            std::fs::create_dir_all(dir).expect("create capture dir");
+            std::fs::write(format!("{dir}/tc-5-search-card-backlinks.png"), &png)
+                .expect("write capture PNG");
+        }
+
+        // The notes preview: two notes sharing one file anchor — the
+        // selected note's preview shows the sibling row.
+        let mut same_target = notes_fixture();
+        same_target[1].anchor_kind = crate::view::notes::NoteAnchorKind::File;
+        same_target[1].anchor_label = "~/scans/invoice.pdf".into();
+        let mut preview = shell();
+        step(&mut preview, Message::NotesOverlayToggled);
+        step(&mut preview, Message::NotesLoaded(Ok(same_target.clone())));
+        step(&mut preview, Message::NoteSelected("n1".into()));
+        let siblings = crate::view::notes::backlink_rows(
+            preview.notes_library.notes(),
+            crate::view::notes::NoteAnchorKind::File,
+            "~/scans/invoice.pdf",
+            Some("n1"),
+        );
+        assert_eq!(
+            siblings.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["n2"],
+            "the preview's sibling row is derived from the library"
+        );
+        let preview_png = first_run_capture_frame(&preview);
+        if let Some(dir) = &capture_dir {
+            std::fs::write(format!("{dir}/tc-6-preview-siblings.png"), &preview_png)
+                .expect("write capture PNG");
+        }
     }
 }

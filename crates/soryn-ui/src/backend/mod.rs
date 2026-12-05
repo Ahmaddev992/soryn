@@ -413,6 +413,15 @@ impl SearchRequest {
 /// `Arc<dyn ShellBackend>` and the transport can be swapped freely.
 pub type BackendFuture<T> = Pin<Box<dyn Future<Output = Result<T, BackendError>> + Send>>;
 
+/// D1.4: the target→note answers for one search — the notes anchored
+/// to the query itself, and the notes anchored to each hit path (file
+/// or transcript anchors), in request order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SearchBacklinks {
+    pub query_notes: Vec<crate::view::notes::BacklinkRow>,
+    pub path_notes: Vec<(String, Vec<crate::view::notes::BacklinkRow>)>,
+}
+
 /// What the shell needs from SORYN: search, chat, and the intent loop.
 /// Every call is async so the in-process bridge and a later gRPC client
 /// both fit without shell changes.
@@ -774,6 +783,13 @@ pub trait ShellBackend: Send + Sync {
     /// answer is the empty journal, not an error — the banner simply
     /// has nothing to show.
     fn notes_repairs(&self) -> BackendFuture<Vec<crate::view::notes::AnchorRepairNotice>>;
+
+    /// D1.4 — the notes anchored to a search's targets: the query
+    /// itself (search-anchor notes, "notes about this search") plus
+    /// every hit path (file- and transcript-anchor notes, the
+    /// per-card backlink rows). Answers come back in request order;
+    /// one round-trip per search keeps the pane to one extra hop.
+    fn notes_backlinks(&self, query: String, paths: Vec<String>) -> BackendFuture<SearchBacklinks>;
 
     /// D1.1 — the notes library's full-text search: the same
     /// `search.query` capability the search pane drives, scoped to
