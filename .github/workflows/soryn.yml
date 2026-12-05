@@ -67,6 +67,16 @@ jobs:
           SORYN_APP_BINARY=target/debug/soryn-ui ./deployment/provision-install.sh \
             /tmp/soryn-provision-smoke deployment/smoke-staging
 
+  # D7.1: the docs link check as its own gate. Docs-only PRs learn about
+  # a broken relative link without paying the Rust build; every PR still
+  # runs it, so a code change that renames a doc cannot land broken.
+  docs-links:
+    name: docs link check (D7.1)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 ci/docs_link_check.py
+
   measurement:
     name: stage-5 measurement benches
     runs-on: ubuntu-latest
