@@ -55,6 +55,7 @@ impl Default for Settings {
             usage_recording: true,
             theme: String::new(),
             saved_searches: Vec::new(),
+            saved_search_folders: Vec::new(),
             indexed_folders: Vec::new(),
             quick_action_pins: Vec::new(),
         }
@@ -116,6 +117,15 @@ pub struct Settings {
     /// replace-by-name so the section can never grow unbounded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     saved_searches: Vec<SavedSearch>,
+    /// Saved-search folders (D5.5): the user's named organization
+    /// groups for saved searches, in display order. The folder name is
+    /// the join key — `SavedSearch::folder` references it; a delete
+    /// unassigns members rather than deleting them, so organization
+    /// changes can never cost a search. Capped at
+    /// [`SAVED_SEARCH_FOLDERS_CAP`] with a typed error on overflow —
+    /// a silently dropped folder would orphan member references.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    saved_search_folders: Vec<String>,
     /// Indexed folders (D2.3): the machine-local folder scope the
     /// indexer covers, in add order. Paused folders keep their place
     /// and documents but are skipped by reindex/scan work. The status
@@ -151,6 +161,12 @@ pub struct SavedSearch {
     /// as the ISO string the user typed — validated at query time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// The saved-search folder this search belongs to (D5.5), if any —
+    /// a name in the settings' folder list. Absent means unassigned.
+    /// The name is the join key: a folder rename rewrites its members,
+    /// a folder delete unassigns them — the reference never dangles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
 
 /// The indexer's last-known outcome for one indexed folder (D2.3).
@@ -394,6 +410,190 @@ impl Settings {
         Ok(())
     }
 
+    /// The saved-search folders (D5.5), in display order.
+    pub fn saved_search_folders(&self) -> &[String] {
+        &self.saved_search_folders
+    }
+
+    /// Create a saved-search folder in memory; [`SettingsStore::update`]
+    /// persists it. The name is trimmed, non-empty, and unique — the
+    /// folder name is the join key member searches reference, so a
+    /// duplicate create is a typed error, never a silent second entry.
+    /// Overflow past [`SAVED_SEARCH_FOLDERS_CAP`] is a typed error, not
+    /// a drop: a silently removed folder would orphan its members.
+    pub fn create_saved_search_folder(&mut self, name: &str) -> Result<(), SettingsError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(SettingsError::InvalidSearchFolder(
+                "saved-search folder needs a name".into(),
+            ));
+        }
+        if self.saved_search_folders.iter().any(|f| f == name) {
+            return Err(SettingsError::InvalidSearchFolder(format!(
+                "'{name}' is already a saved-search folder"
+            )));
+        }
+        if self.saved_search_folders.len() >= SAVED_SEARCH_FOLDERS_CAP {
+            return Err(SettingsError::InvalidSearchFolder(format!(
+                "saved-search folder list is full (cap {SAVED_SEARCH_FOLDERS_CAP})"
+            )));
+        }
+        self.saved_search_folders.push(name.to_string());
+        Ok(())
+    }
+
+    /// Rename a saved-search folder in place, keeping its position in
+    /// the display order. Member searches are rewritten in the same
+    /// mutation, so the join key never dangles. The new name follows
+    /// [`Self::create_saved_search_folder`]'s rules.
+    pub fn rename_saved_search_folder(
+        &mut self,
+        old: &str,
+        new: &str,
+    ) -> Result<(), SettingsError> {
+        let old = old.trim();
+        let new = new.trim();
+        if new.is_empty() {
+            return Err(SettingsError::InvalidSearchFolder(
+                "saved-search folder needs a name".into(),
+            ));
+        }
+        if new != old && self.saved_search_folders.iter().any(|f| f == new) {
+            return Err(SettingsError::InvalidSearchFolder(format!(
+                "'{new}' is already a saved-search folder"
+            )));
+        }
+        self.saved_search_folders
+            .iter_mut()
+            .find(|f| f.as_str() == old)
+            .ok_or_else(|| {
+                SettingsError::InvalidSearchFolder(format!("'{old}' is not a saved-search folder"))
+            })?
+            .replace_range(.., new);
+        for search in &mut self.saved_searches {
+            if search.folder.as_deref() == Some(old) {
+                search.folder = Some(new.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete a saved-search folder by name. Member searches survive,
+    /// unassigned — deleting organization never deletes the searches.
+    /// Returns whether a folder was removed; deleting an unknown name
+    /// is a no-op, not an error (idempotent like
+    /// [`Settings::remove_indexed_folder`]).
+    pub fn delete_saved_search_folder(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        let before = self.saved_search_folders.len();
+        self.saved_search_folders.retain(|f| f != name);
+        let removed = self.saved_search_folders.len() != before;
+        if removed {
+            for search in &mut self.saved_searches {
+                if search.folder.as_deref() == Some(name) {
+                    search.folder = None;
+                }
+            }
+        }
+        removed
+    }
+
+    /// Assign a saved search to a folder, or unassign with `None`, in
+    /// memory; [`SettingsStore::update`] persists it. An unknown search
+    /// or an unknown target folder is a typed error — a silent miss
+    /// would hide the drift between the editor and the list.
+    pub fn assign_saved_search_to_folder(
+        &mut self,
+        search_name: &str,
+        folder: Option<&str>,
+    ) -> Result<(), SettingsError> {
+        let search_name = search_name.trim();
+        let folder = folder.map(str::trim).filter(|f| !f.is_empty());
+        if let Some(folder) = folder {
+            if !self.saved_search_folders.iter().any(|f| f == folder) {
+                return Err(SettingsError::InvalidSearchFolder(format!(
+                    "'{folder}' is not a saved-search folder"
+                )));
+            }
+        }
+        self.saved_searches
+            .iter_mut()
+            .find(|s| s.name == search_name)
+            .ok_or_else(|| {
+                SettingsError::InvalidSearch(format!("'{search_name}' is not a saved search"))
+            })?
+            .folder = folder.map(str::to_string);
+        Ok(())
+    }
+
+    /// Move a saved search to a position in the list (D5.5 ordering) in
+    /// memory; [`SettingsStore::update`] persists it. The position
+    /// clamps to the list length; an unknown search is a typed error.
+    pub fn move_saved_search(&mut self, name: &str, to: usize) -> Result<(), SettingsError> {
+        let name = name.trim();
+        let from = self
+            .saved_searches
+            .iter()
+            .position(|s| s.name == name)
+            .ok_or_else(|| {
+                SettingsError::InvalidSearch(format!("'{name}' is not a saved search"))
+            })?;
+        let to = to.min(self.saved_searches.len() - 1);
+        let moved = self.saved_searches.remove(from);
+        self.saved_searches.insert(to, moved);
+        Ok(())
+    }
+
+    /// Move a saved-search folder to a position in the display order
+    /// (D5.5), same contract as [`Self::move_saved_search`].
+    pub fn move_saved_search_folder(&mut self, name: &str, to: usize) -> Result<(), SettingsError> {
+        let name = name.trim();
+        let from = self
+            .saved_search_folders
+            .iter()
+            .position(|f| f == name)
+            .ok_or_else(|| {
+                SettingsError::InvalidSearchFolder(format!("'{name}' is not a saved-search folder"))
+            })?;
+        let to = to.min(self.saved_search_folders.len() - 1);
+        let moved = self.saved_search_folders.remove(from);
+        self.saved_search_folders.insert(to, moved);
+        Ok(())
+    }
+
+    /// Merge a verified saved-search snippet (D5.5) in memory: folders
+    /// by name — existing folders keep their position, new ones append
+    /// — then searches by the same replace-by-name rule
+    /// [`Self::add_saved_search`] applies. Every member is validated
+    /// before anything mutates, so an invalid snippet is rejected whole,
+    /// never half-applied.
+    pub fn merge_saved_search_snippet(
+        &mut self,
+        folders: &[String],
+        searches: &[SavedSearch],
+    ) -> Result<(), SettingsError> {
+        // Folders first: member searches reference these names, so the
+        // folders must exist before any search lands.
+        for folder in folders {
+            if !self.saved_search_folders.iter().any(|f| f == folder) {
+                self.create_saved_search_folder(folder)?;
+            }
+        }
+        for search in searches {
+            let name = search.name.trim();
+            let query = search.query.trim();
+            if name.is_empty() || query.is_empty() {
+                return Err(SettingsError::InvalidSearch(format!(
+                    "snippet search needs a name and a query (name: {name:?})"
+                )));
+            }
+        }
+        for search in searches {
+            self.add_saved_search(search.clone())?;
+        }
+        Ok(())
+    }
+
     /// The indexed folders (D2.3), in add order.
     pub fn indexed_folders(&self) -> &[IndexedFolder] {
         &self.indexed_folders
@@ -585,6 +785,11 @@ fn is_true(value: &bool) -> bool {
 /// `[settings]` section stays bounded no matter how much it is used.
 pub const SAVED_SEARCHES_CAP: usize = 20;
 
+/// Saved-search folder cap (D5.5): creation past the cap is a typed
+/// error, not a silent drop — a dropped folder would orphan the
+/// member searches' join key.
+pub const SAVED_SEARCH_FOLDERS_CAP: usize = 12;
+
 /// The quick-action pin cap (D4.4): the palette's quick-action row
 /// stays one row — pins beyond the cap drop the oldest.
 pub const QUICK_ACTION_PINS_CAP: usize = 6;
@@ -710,6 +915,11 @@ pub enum SettingsError {
     /// A saved search needs a name/query before it can be re-invoked.
     #[error("invalid saved search: {0}")]
     InvalidSearch(String),
+    /// A saved-search folder operation was invalid (D5.5): a blank or
+    /// duplicate name, an operation naming a folder that is not in the
+    /// list, or a full folder list.
+    #[error("invalid saved-search folder: {0}")]
+    InvalidSearchFolder(String),
     /// A folder-scope operation was invalid: a blank path, a duplicate
     /// add, or a pause/status change naming a folder that is not in
     /// the list.
@@ -926,6 +1136,7 @@ mod tests {
             directory: Some("~/scans".to_string()),
             content_type: Some("document".to_string()),
             after: Some("2026-01-01".to_string()),
+            folder: None,
         }
     }
 
@@ -1011,6 +1222,158 @@ mod tests {
         let settings = load_settings_file(&path).expect("parses");
         assert!(settings.saved_searches().is_empty());
         assert_eq!(settings.tier(), Tier::Pro);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// D5.5 acceptance (1): saved-search folder CRUD — create appends,
+    /// a duplicate create is a typed error, rename rewrites member
+    /// searches in the same mutation, delete unassigns members without
+    /// deleting them — and the whole organization survives a
+    /// save/reload (the restart-persistence contract).
+    #[test]
+    fn saved_search_folder_crud_round_trips_through_the_file() {
+        let path = tmp_path("soryn-saved-search-folders");
+        std::fs::remove_file(&path).ok();
+
+        let mut settings = load_settings_file(&path).expect("absent file is defaults");
+        assert!(settings.saved_search_folders().is_empty());
+
+        settings
+            .create_saved_search_folder("  work ")
+            .expect("create trims");
+        settings
+            .create_saved_search_folder("personal")
+            .expect("second create");
+        assert_eq!(settings.saved_search_folders(), ["work", "personal"]);
+
+        // Duplicate create is a typed error — the name is the join key.
+        assert!(matches!(
+            settings.create_saved_search_folder("work"),
+            Err(SettingsError::InvalidSearchFolder(_))
+        ));
+        // Blank name likewise.
+        assert!(matches!(
+            settings.create_saved_search_folder("   "),
+            Err(SettingsError::InvalidSearchFolder(_))
+        ));
+
+        // Assign a search to a folder; unknown search or folder is typed.
+        settings
+            .add_saved_search(sample_search("invoices", "invoice total"))
+            .expect("save");
+        settings
+            .assign_saved_search_to_folder("invoices", Some("work"))
+            .expect("assign");
+        assert!(matches!(
+            settings.assign_saved_search_to_folder("invoices", Some("nope")),
+            Err(SettingsError::InvalidSearchFolder(_))
+        ));
+        assert!(matches!(
+            settings.assign_saved_search_to_folder("nope", Some("work")),
+            Err(SettingsError::InvalidSearch(_))
+        ));
+
+        // Rename rewrites the members — the join key never dangles.
+        settings
+            .rename_saved_search_folder("work", "invoices-work")
+            .expect("rename");
+        assert_eq!(
+            settings.saved_search_folders(),
+            ["invoices-work", "personal"]
+        );
+        assert_eq!(
+            settings.saved_searches()[0].folder.as_deref(),
+            Some("invoices-work")
+        );
+
+        // Delete unassigns members; the searches survive.
+        assert!(settings.delete_saved_search_folder("invoices-work"));
+        assert!(!settings.delete_saved_search_folder("invoices-work"));
+        assert_eq!(settings.saved_search_folders(), ["personal"]);
+        assert_eq!(settings.saved_searches()[0].folder, None);
+        assert_eq!(settings.saved_searches().len(), 1);
+
+        // Persist everything, then reload: the organization survives.
+        save_settings_file(&path, settings).expect("save");
+        let reloaded = load_settings_file(&path).expect("re-opens");
+        assert_eq!(reloaded.saved_search_folders(), ["personal"]);
+        assert_eq!(reloaded.saved_searches()[0].name, "invoices");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// D5.5 acceptance (1), ordering: a saved search and a folder can
+    /// move to a position in their lists, positions clamp, and the
+    /// order survives a save/reload.
+    #[test]
+    fn saved_search_ordering_moves_persist() {
+        let path = tmp_path("soryn-saved-search-ordering");
+        std::fs::remove_file(&path).ok();
+
+        let mut settings = Settings::default();
+        for name in ["a", "b", "c"] {
+            settings
+                .add_saved_search(sample_search(name, "q"))
+                .expect("save");
+            settings.create_saved_search_folder(name).expect("create");
+        }
+
+        // Move the last search to the front; move the first folder last.
+        settings.move_saved_search("c", 0).expect("move");
+        settings.move_saved_search_folder("a", 99).expect("clamps");
+        assert_eq!(
+            settings
+                .saved_searches()
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "a", "b"]
+        );
+        assert_eq!(settings.saved_search_folders(), ["b", "c", "a"]);
+
+        // Moving an unknown name is a typed error, not a silent miss.
+        assert!(matches!(
+            settings.move_saved_search("nope", 0),
+            Err(SettingsError::InvalidSearch(_))
+        ));
+        assert!(matches!(
+            settings.move_saved_search_folder("nope", 0),
+            Err(SettingsError::InvalidSearchFolder(_))
+        ));
+
+        save_settings_file(&path, settings).expect("save");
+        let reloaded = load_settings_file(&path).expect("re-opens");
+        assert_eq!(
+            reloaded
+                .saved_searches()
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "a", "b"]
+        );
+        assert_eq!(reloaded.saved_search_folders(), ["b", "c", "a"]);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A settings file without saved-search folders (pre-D5.5) parses
+    /// with an empty list — no migration; and a search carrying a
+    /// folder in its file entry round-trips the folder field.
+    #[test]
+    fn saved_search_folder_field_round_trips_through_the_file() {
+        let path = tmp_path("soryn-saved-search-folder-field");
+        std::fs::remove_file(&path).ok();
+        let mut settings = load_settings_file(&path).expect("absent file is defaults");
+        settings.create_saved_search_folder("work").expect("create");
+        let mut search = sample_search("invoices", "invoice total");
+        search.folder = Some("work".to_string());
+        settings.add_saved_search(search).expect("save");
+
+        save_settings_file(&path, settings).expect("save");
+        let reloaded = load_settings_file(&path).expect("re-opens");
+        assert_eq!(
+            reloaded.saved_searches()[0].folder.as_deref(),
+            Some("work"),
+            "the folder field is file-persistent, not memory-only"
+        );
         std::fs::remove_file(&path).ok();
     }
 

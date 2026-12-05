@@ -17,6 +17,7 @@ pub mod permission;
 pub mod planner;
 pub mod policy;
 pub mod registry;
+pub mod search_transfer;
 pub mod settings;
 pub mod settings_transfer;
 pub mod streaming;
@@ -44,6 +45,11 @@ pub use policy::{
     PolicyValidator,
 };
 pub use registry::{grant_scope, install_entitlements, install_policy, CapabilityRegistry};
+pub use search_transfer::{
+    apply_saved_search_snippet, export_saved_search_snippet_bytes,
+    verify_saved_search_snippet_bytes, SavedSearchSnippet, SavedSearchSnippetError,
+    SAVED_SEARCH_SNIPPET_VERSION,
+};
 pub use settings::{FolderStatus, IndexedFolder, SavedSearch, Settings, SettingsStore, Tier};
 pub use settings_transfer::{
     apply_imported_settings, export_settings_bytes, verify_settings_bytes, SettingsTransferError,
