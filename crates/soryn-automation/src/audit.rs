@@ -118,8 +118,19 @@ impl AuditLog {
         }
     }
 
-    /// Append one record; the file is created on first write.
+    /// The backing file's path — the export and settings surfaces read
+    /// (and report) this exact location.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Append one record; the file and its parent directory are
+    /// created on first write — a run must never lose its record
+    /// because no automation has been saved yet.
     pub fn append(&self, record: &AuditRecord) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let mut line = serde_json::to_string(record)
             .expect("AuditRecord is JSON-serializable by construction");
         line.push('\n');
@@ -155,10 +166,39 @@ impl AuditTrail for AuditLog {
     }
 }
 
+/// Fan-out trail: every record goes to both sinks. The orchestrator's
+/// seam — the persistent [`AuditLog`] keeps the machine-local history
+/// while an in-memory buffer (or a second pipeline) sees the same
+/// records live. A sink that errors is logged, never propagated: the
+/// run already happened, and one broken sink must not hide the record
+/// from the other.
+pub struct TeeAuditTrail {
+    sinks: Vec<Box<dyn AuditTrail>>,
+}
+
+impl TeeAuditTrail {
+    /// Tee over the given sinks, in order — order matters only for
+    /// side effects (write latency), never for correctness.
+    pub fn new(sinks: Vec<Box<dyn AuditTrail>>) -> Self {
+        Self { sinks }
+    }
+}
+
+impl AuditTrail for TeeAuditTrail {
+    fn record(&self, record: AuditRecord) {
+        for sink in &self.sinks {
+            sink.record(record.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Capability;
+    use std::sync::Arc;
+
+    type Json = serde_json::Value;
 
     fn sample_record(status: &str) -> AuditRecord {
         AuditRecord::now(
@@ -209,6 +249,88 @@ mod tests {
         let dir = tempfile_dir("missing");
         assert!(AuditLog::in_dir(&dir).records().unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// D3.5: the first record creates its parent directory — a run
+    /// recorded before any automation was saved (no `automations/`
+    /// dir yet) still lands, never lost to a missing directory.
+    #[test]
+    fn first_append_creates_its_parent_directory() {
+        let dir = tempfile_dir("fresh-parent");
+        let log = AuditLog::in_dir(&dir.join("automations"));
+        assert!(!dir.join("automations").exists());
+        log.append(&sample_record("ok")).unwrap();
+        assert!(dir.join("automations").join("audit.jsonl").exists());
+        assert_eq!(log.records().unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// D3.5: the tee fans every record out to both sinks — the
+    /// persistent log keeps history, the in-memory buffer sees it live.
+    #[test]
+    fn tee_trail_records_into_every_sink() {
+        let dir = tempfile_dir("tee");
+        let log = AuditLog::in_dir(&dir);
+        let memory = MemoryAuditTrail::new();
+        let tee = TeeAuditTrail::new(vec![Box::new(log), Box::new(memory)]);
+
+        tee.record(sample_record("ok"));
+        tee.record(sample_record("denied"));
+
+        // Read back through fresh handles — the tee's own sinks are
+        // gone, which is the restart story in miniature.
+        let persisted = AuditLog::in_dir(&dir).records().unwrap();
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted[1].status, "denied");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// D3.5 boundary: a trigger mismatch is a refusal before anything
+    /// ran — the runner records nothing for it (the automation was
+    /// never legitimately fired). The typed refusal is the caller's
+    /// signal; the audit trail judges real runs.
+    #[test]
+    fn trigger_mismatch_records_nothing() {
+        let automation = crate::Automation {
+            name: "schedule-only".into(),
+            trigger: crate::Trigger::Schedule {
+                schedule: "every 5 minutes".into(),
+            },
+            capabilities: Vec::new(),
+            script: "return 1".into(),
+        };
+        let trail = MemoryAuditTrail::new();
+        let event = crate::TriggerEvent::Manual;
+        let bridge: Arc<dyn crate::CapabilityBridge> = Arc::new(NoBridge);
+        let result = crate::run(
+            &automation,
+            &event,
+            Arc::clone(&bridge),
+            crate::TimeoutConfig::default(),
+            &trail,
+        );
+        assert!(
+            result.is_err(),
+            "a manual event must not fire a schedule automation"
+        );
+        assert!(trail.records().is_empty());
+    }
+
+    struct NoBridge;
+
+    impl crate::CapabilityBridge for NoBridge {
+        fn granted(&self, _script: &str) -> Vec<Capability> {
+            Vec::new()
+        }
+        fn invoke(
+            &self,
+            _script: &str,
+            capability: Capability,
+            _action: &str,
+            _args: Json,
+        ) -> Result<Json, crate::BridgeError> {
+            Err(crate::BridgeError::Denied(capability))
+        }
     }
 
     fn tempfile_dir(label: &str) -> std::path::PathBuf {

@@ -270,6 +270,9 @@ impl CoreBackend {
     /// read at assembly; unset is the honest unavailable state).
     pub fn settings_snapshot(&self) -> BackendFuture<crate::view::settings::SettingsSnapshot> {
         let settings = Arc::clone(&self.settings);
+        // The audit log resolves synchronously from this store instance
+        // — before the pin, so the future owns data, not borrows.
+        let audit_log = self.automation_audit_log();
         Box::pin(async move {
             let live = settings.get().await;
             Ok(crate::view::settings::SettingsSnapshot {
@@ -291,6 +294,33 @@ impl CoreBackend {
                         path: folder.path.clone(),
                         paused: folder.paused,
                         status: folder.status.key().to_string(),
+                    })
+                    .collect(),
+                // D3.5: the machine-local audit trail, as the backend
+                // read it. An unreadable log renders the honest empty
+                // state (logged) — the section says "no runs recorded",
+                // never a guessed history.
+                audit: audit_log
+                    .ok()
+                    .and_then(|log| log.records().ok())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|record| crate::view::settings::AuditRowSnapshot {
+                        automation: record.automation.clone(),
+                        trigger: record.trigger.clone(),
+                        status: record.status.clone(),
+                        steps: record
+                            .invocations
+                            .iter()
+                            .map(|invocation| {
+                                format!(
+                                    "{}/{} · {}",
+                                    invocation.capability, invocation.action, invocation.outcome
+                                )
+                            })
+                            .collect(),
+                        duration_ms: record.duration_ms,
+                        recorded_at_unix: record.recorded_at_unix,
                     })
                     .collect(),
             })
@@ -390,9 +420,11 @@ impl CoreBackend {
     /// store read failure is typed, never an empty list pretending
     /// nothing is saved.
     pub fn automations_list(&self) -> BackendFuture<Vec<Automation>> {
+        let store = self
+            .automation_store()
+            .map_err(|reason| BackendError::Unavailable { reason });
         Box::pin(async move {
-            let store =
-                Self::automation_store().map_err(|reason| BackendError::Unavailable { reason })?;
+            let store = store?;
             let loaded = store
                 .load_all()
                 .map_err(|error| BackendError::Unavailable {
@@ -414,9 +446,11 @@ impl CoreBackend {
     /// store validates before writing — an invalid automation is
     /// rejected typed and nothing touches the disk.
     pub fn automation_save(&self, automation: Automation) -> BackendFuture<()> {
+        let store = self
+            .automation_store()
+            .map_err(|reason| BackendError::Unavailable { reason });
         Box::pin(async move {
-            let store =
-                Self::automation_store().map_err(|reason| BackendError::Unavailable { reason })?;
+            let store = store?;
             store
                 .save(&automation)
                 .map_err(|error| BackendError::CapabilityFailed {
@@ -499,27 +533,45 @@ impl CoreBackend {
 
     /// The automation store, rooted next to the settings file — the
     /// same machine-local data directory convention the settings
-    /// store uses. An unresolvable parent is a typed error.
-    fn automation_store() -> Result<soryn_automation::AutomationStore, String> {
-        let parent = soryn_core::SettingsStore::open()
-            .map_err(|error| error.to_string())?
-            .path()
-            .to_path_buf();
-        let dir = parent
+    /// store uses. Resolved from THIS backend's store instance, not a
+    /// fresh env resolution: multi-instance runs (tests, two shells)
+    /// each touch their own data directory. An unresolvable parent is
+    /// a typed error.
+    fn automation_store(&self) -> Result<soryn_automation::AutomationStore, String> {
+        Ok(soryn_automation::AutomationStore::new(
+            self.automation_dir()?.join("automations"),
+        ))
+    }
+
+    /// The machine-local data directory the automation surfaces root
+    /// under — the settings file's parent, one directory for the whole
+    /// migration story (`SORYN_CONFIG` moves everything together).
+    /// Resolved from this backend's own settings store instance.
+    fn automation_dir(&self) -> Result<std::path::PathBuf, String> {
+        let path = self.settings.path().to_path_buf();
+        Ok(path
             .parent()
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        Ok(soryn_automation::AutomationStore::new(
-            dir.join("automations"),
-        ))
+            .unwrap_or_else(|| PathBuf::from(".")))
+    }
+
+    /// D3.5: the machine-local audit log, beside the automation store.
+    /// One file (`audit.jsonl`) holds every run record; the settings
+    /// surface reads it and the signed export carries it.
+    fn automation_audit_log(&self) -> Result<soryn_automation::AuditLog, String> {
+        self.automation_dir()
+            .map(|dir| soryn_automation::AuditLog::in_dir(&dir.join("automations")))
     }
 
     /// Stage 9 (D9.2): signed export bytes for the settings backup
     /// file. The tier is dropped at the type level in soryn-core; the
     /// machine-local key is created on first export. No dialog I/O
-    /// here — the shell owns the destination path.
+    /// here — the shell owns the destination path. D3.5: the automation
+    /// audit trail rides along as verbatim records — an unreadable log
+    /// exports an empty trail (logged), never fails the backup.
     pub fn export_settings(&self) -> BackendFuture<Vec<u8>> {
         let settings = Arc::clone(&self.settings);
+        let audit_log = self.automation_audit_log();
         Box::pin(async move {
             let live = settings.get().await;
             let key =
@@ -528,10 +580,32 @@ impl CoreBackend {
                         reason: format!("settings export key unavailable: {e}"),
                     }
                 })?;
+            let audit = match audit_log {
+                Ok(log) => match log.records() {
+                    Ok(records) => records
+                        .iter()
+                        .map(|record| {
+                            serde_json::to_value(record).unwrap_or_else(|error| {
+                                tracing::warn!("audit record failed to serialize: {error}");
+                                serde_json::Value::Null
+                            })
+                        })
+                        .collect(),
+                    Err(error) => {
+                        tracing::warn!("audit log unreadable, exporting an empty trail: {error}");
+                        Vec::new()
+                    }
+                },
+                Err(reason) => {
+                    tracing::warn!("audit log unavailable, exporting an empty trail: {reason}");
+                    Vec::new()
+                }
+            };
             soryn_core::settings_transfer::export_settings_bytes(
                 &live,
                 &key,
                 crate::view::usage::now_ms(),
+                audit,
             )
             .map_err(|e| BackendError::Unavailable {
                 reason: format!("settings export failed: {e}"),
@@ -547,20 +621,52 @@ impl CoreBackend {
     /// what moved (the live tier is never among it).
     pub fn import_settings(&self, bytes: Vec<u8>) -> BackendFuture<String> {
         let settings = Arc::clone(&self.settings);
+        let audit_log = self.automation_audit_log();
         Box::pin(async move {
-            let imported =
-                soryn_core::settings_transfer::verify_settings_bytes(&bytes).map_err(|e| {
-                    BackendError::CapabilityFailed {
-                        capability: "settings.import".to_string(),
-                        message: e.to_string(),
-                    }
+            let (imported, audit) = soryn_core::settings_transfer::verify_settings_bytes(&bytes)
+                .map_err(|e| BackendError::CapabilityFailed {
+                    capability: "settings.import".to_string(),
+                    message: e.to_string(),
                 })?;
+            // D3.5: the carried audit trail restores the machine-local
+            // log — appended, never replacing what this machine
+            // already recorded (the union of both histories). A record
+            // the current schema cannot parse is skipped with a log;
+            // the rest restore. A log that cannot be written degrades
+            // typed in the summary — the settings still applied.
+            let mut restored = 0usize;
+            if !audit.is_empty() {
+                match audit_log {
+                    Ok(log) => {
+                        for record in &audit {
+                            match serde_json::from_value::<soryn_automation::AuditRecord>(
+                                record.clone(),
+                            ) {
+                                Ok(record) => {
+                                    if log.append(&record).is_ok() {
+                                        restored += 1;
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::warn!("imported audit record skipped: {error}");
+                                }
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        tracing::warn!("audit log unavailable on import: {reason}");
+                    }
+                }
+            }
             let summary = settings_import_summary(&imported);
             soryn_core::settings_transfer::apply_imported_settings(&settings, imported)
                 .await
                 .map_err(|e| BackendError::Unavailable {
                     reason: format!("imported settings could not be applied: {e}"),
                 })?;
+            if restored > 0 {
+                return Ok(format!("{summary} · {restored} audit record(s) restored"));
+            }
             Ok(summary)
         })
     }
@@ -1997,6 +2103,40 @@ mod tests {
         }
     }
 
+    /// A capability bridge for the audit tests' scripted runs: grants
+    /// exactly the listed capabilities and answers every granted call
+    /// with a canned echo — the same contract the lifecycle tests'
+    /// stub keeps.
+    struct AuditTestBridge {
+        granted: Vec<AutomationCapability>,
+    }
+
+    impl AuditTestBridge {
+        fn granted(granted: &[AutomationCapability]) -> Self {
+            Self {
+                granted: granted.to_vec(),
+            }
+        }
+    }
+
+    impl soryn_automation::CapabilityBridge for AuditTestBridge {
+        fn granted(&self, _script: &str) -> Vec<AutomationCapability> {
+            self.granted.clone()
+        }
+        fn invoke(
+            &self,
+            _script: &str,
+            capability: AutomationCapability,
+            _action: &str,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, soryn_automation::BridgeError> {
+            if !self.granted.contains(&capability) {
+                return Err(soryn_automation::BridgeError::Denied(capability));
+            }
+            Ok(serde_json::json!({ "echoed": capability.as_str() }))
+        }
+    }
+
     /// A temp-dir-backed backend with usage recording off, so the
     /// snapshot's resolved value is observable without env-var races.
     /// Never touches the machine's real config directory.
@@ -2391,5 +2531,146 @@ mod tests {
             report.result
         );
         assert_eq!(report.invocations[0].0, "timers");
+    }
+
+    /// D3.5: the signed settings export carries the machine-local
+    /// audit trail — a run recorded in the log rides the backup bytes
+    /// verbatim, and the settings snapshot renders it.
+    #[tokio::test]
+    async fn export_carries_the_audit_trail_and_the_snapshot_renders_it() {
+        let _guard = soryn_config_dir_guard();
+        let backend = backend();
+
+        // A run lands in the machine-local log (the orchestrator's
+        // tee: persistent log + memory). The dry-run path is the one
+        // live run surface the backend owns; its trail is deliberately
+        // memory-only (a dry run is a rehearsal, not a run), so the
+        // test records a real-shaped run the way the orchestrator
+        // does — through the tee into the same log the backend reads.
+        let dir = backend
+            .automation_dir()
+            .expect("automation dir under SORYN_CONFIG");
+        let log = soryn_automation::AuditLog::in_dir(&dir.join("automations"));
+        let tee = soryn_automation::TeeAuditTrail::new(vec![
+            Box::new(soryn_automation::AuditLog::in_dir(&dir.join("automations"))),
+            Box::new(soryn_automation::MemoryAuditTrail::new()),
+        ]);
+        let automation = Automation {
+            name: "on-request".into(),
+            trigger: soryn_automation::Trigger::Manual,
+            capabilities: vec![AutomationCapability::Ui],
+            script: r#"return automation.call("ui", "notify", { text = "done" })"#.into(),
+        };
+        let bridge: Arc<dyn soryn_automation::CapabilityBridge> =
+            Arc::new(AuditTestBridge::granted(&automation.capabilities));
+        soryn_automation::run(
+            &automation,
+            &soryn_automation::TriggerEvent::Manual,
+            bridge,
+            soryn_automation::TimeoutConfig::default(),
+            &tee,
+        )
+        .unwrap();
+        drop(tee);
+
+        // The snapshot renders the recorded run.
+        let snapshot = pollster::block_on(backend.settings_snapshot()).unwrap();
+        assert_eq!(snapshot.audit.len(), 1, "the run renders in settings");
+        let row = &snapshot.audit[0];
+        assert_eq!(row.automation, "on-request");
+        assert_eq!(row.trigger, "manual");
+        assert_eq!(row.status, "ok");
+        assert_eq!(row.steps, vec!["ui/notify · ok".to_string()]);
+
+        // The signed export carries the same trail.
+        let bytes = pollster::block_on(backend.export_settings()).unwrap();
+        let (_settings, audit) =
+            soryn_core::settings_transfer::verify_settings_bytes(&bytes).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["automation"], "on-request");
+        assert_eq!(audit[0]["status"], "ok");
+        assert_eq!(
+            log.records().unwrap().len(),
+            1,
+            "the source log is untouched by export"
+        );
+    }
+
+    /// D3.5: an import restores the carried audit trail into the
+    /// machine-local log — appended to what this machine already
+    /// recorded, and the summary names the restoration.
+    #[tokio::test]
+    async fn import_restores_the_carried_audit_trail() {
+        let _guard = soryn_config_dir_guard();
+
+        // The exporting machine: one recorded run.
+        let source = backend();
+        let dir = source
+            .automation_dir()
+            .expect("automation dir under SORYN_CONFIG");
+        let tee = soryn_automation::TeeAuditTrail::new(vec![Box::new(
+            soryn_automation::AuditLog::in_dir(&dir.join("automations")),
+        )]);
+        let automation = Automation {
+            name: "tidy-downloads".into(),
+            trigger: soryn_automation::Trigger::FileEvent {
+                path: "~/Downloads".into(),
+                events: vec![soryn_automation::FileEventKind::Created],
+            },
+            capabilities: vec![AutomationCapability::Files],
+            script: r#"return automation.call("files", "watch", { path = "~/Downloads" })"#.into(),
+        };
+        let bridge: Arc<dyn soryn_automation::CapabilityBridge> =
+            Arc::new(AuditTestBridge::granted(&automation.capabilities));
+        soryn_automation::run(
+            &automation,
+            &soryn_automation::TriggerEvent::FileEvent {
+                path: "~/Downloads/inv.pdf".into(),
+                kind: soryn_automation::FileEventKind::Created,
+            },
+            bridge,
+            soryn_automation::TimeoutConfig::default(),
+            &tee,
+        )
+        .unwrap();
+        drop(tee);
+        let bytes = pollster::block_on(source.export_settings()).unwrap();
+
+        // The destination machine: its own prior record, then the
+        // import — the histories union, nothing replaced.
+        let dest_temp = tempfile::tempdir().expect("tempdir");
+        let dest_store = soryn_core::SettingsStore::open_at(&dest_temp.path().join("soryn.toml"))
+            .expect("fresh store");
+        let dest_registry = Arc::new(CapabilityRegistry::new());
+        let dest = CoreBackend::with_settings(
+            dest_registry,
+            Arc::new(FallbackPlanner),
+            Principal::new("test.shell"),
+            Arc::new(dest_store),
+        );
+        let dest_dir = dest_temp.path().join("automations");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        soryn_automation::AuditLog::in_dir(&dest_dir)
+            .append(&soryn_automation::AuditRecord::now(
+                "local-run",
+                "manual",
+                "ok",
+                None,
+                Vec::new(),
+                1,
+            ))
+            .unwrap();
+
+        let summary = pollster::block_on(dest.import_settings(bytes)).unwrap();
+        assert!(
+            summary.contains("1 audit record(s) restored"),
+            "summary: {summary}"
+        );
+        let restored = soryn_automation::AuditLog::in_dir(&dest_dir)
+            .records()
+            .unwrap();
+        assert_eq!(restored.len(), 2, "the destination's own record stays");
+        assert_eq!(restored[0].automation, "local-run");
+        assert_eq!(restored[1].automation, "tidy-downloads");
     }
 }

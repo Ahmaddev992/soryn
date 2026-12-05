@@ -43,11 +43,14 @@ pub enum SettingsSection {
     /// Backup & migration (D9.2) — signed export/import of the local
     /// settings file.
     Backup,
+    /// Automation audit (D3.5) — every automation run's record:
+    /// trigger, capabilities invoked, duration, outcome.
+    AutomationAudit,
 }
 
 impl SettingsSection {
     /// Every section, in display/index order.
-    pub const ALL: [SettingsSection; 7] = [
+    pub const ALL: [SettingsSection; 8] = [
         SettingsSection::TierUpgrade,
         SettingsSection::Catalog,
         SettingsSection::Presets,
@@ -55,6 +58,7 @@ impl SettingsSection {
         SettingsSection::Folders,
         SettingsSection::LabEndpoint,
         SettingsSection::Backup,
+        SettingsSection::AutomationAudit,
     ];
 
     /// The section's index label as the view renders it (`1.` … `6.`).
@@ -76,6 +80,7 @@ impl SettingsSection {
             SettingsSection::Folders => "Indexed folders",
             SettingsSection::LabEndpoint => "Lab endpoint",
             SettingsSection::Backup => "Backup & migration",
+            SettingsSection::AutomationAudit => "Automation audit",
         }
     }
 
@@ -91,6 +96,7 @@ impl SettingsSection {
             SettingsSection::Folders => "SORYN_CONFIG moves the whole soryn.toml (the indexed-folder list lives in its [settings] section)",
             SettingsSection::LabEndpoint => "SORYN_LAB_ENDPOINT configures the lab sidecar (unix socket path or host:port); unset is the honest unavailable state",
             SettingsSection::Backup => "SORYN_CONFIG moves the settings file and the machine-local export key together; SORYN_LICENSE_PUBKEY stays license-side and is never read here",
+            SettingsSection::AutomationAudit => "SORYN_CONFIG moves the whole soryn.toml and the machine-local audit log beside it (the trail lives in automations/audit.jsonl)",
         }
     }
 
@@ -114,6 +120,9 @@ impl SettingsSection {
                 "lab sidecar configuration: analytics pipelines register behind the endpoint"
             }
             SettingsSection::Backup => "signed export/import of this machine's settings (no cloud)",
+            SettingsSection::AutomationAudit => {
+                "the machine-local run log: every automation's trigger, capabilities, duration, outcome"
+            }
         }
     }
 }
@@ -138,6 +147,30 @@ pub struct SettingsSnapshot {
     /// order, with the indexer's last-known status. Empty is the
     /// honest zero-folder state — the section says so.
     pub folders: Vec<FolderSnapshot>,
+    /// The automation audit trail (D3.5): the machine-local run log,
+    /// newest last, as the backend read it from `audit.jsonl`. Empty
+    /// is the honest no-runs-yet state — the section says so.
+    pub audit: Vec<AuditRowSnapshot>,
+}
+
+/// One automation run as the audit section renders it (D3.5). The
+/// fields mirror soryn-automation's `AuditRecord` — the view renders
+/// what was recorded, never a re-interpretation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRowSnapshot {
+    /// The automation that ran.
+    pub automation: String,
+    /// The trigger kind that fired it.
+    pub trigger: String,
+    /// `ok` or the failure/denial kind.
+    pub status: String,
+    /// The capabilities the run invoked, in order (`capability/action
+    /// · outcome`), already rendered by the backend.
+    pub steps: Vec<String>,
+    /// Wall-clock duration in milliseconds.
+    pub duration_ms: u64,
+    /// Unix seconds when the run finished.
+    pub recorded_at_unix: u64,
 }
 
 /// One indexed folder as the settings surface renders it (D2.3).
@@ -292,10 +325,11 @@ mod tests {
     #[test]
     fn index_lists_every_section_in_order() {
         let sections = SettingsSection::ALL;
-        assert_eq!(sections.len(), 7);
+        assert_eq!(sections.len(), 8);
         assert_eq!(sections[0], SettingsSection::TierUpgrade);
         assert_eq!(sections[4], SettingsSection::Folders);
         assert_eq!(sections[6], SettingsSection::Backup);
+        assert_eq!(sections[7], SettingsSection::AutomationAudit);
         // Index numbers are 1-based and complete.
         for (position, section) in sections.iter().enumerate() {
             assert_eq!(section.index_number(), position + 1);
@@ -343,11 +377,39 @@ mod tests {
             usage_recording: false,
             lab_endpoint_configured: false,
             folders: Vec::new(),
+            audit: Vec::new(),
         });
         let snapshot = view.snapshot().expect("snapshot loaded");
         assert_eq!(snapshot.theme.as_deref(), Some("calm"));
         assert!(!snapshot.checkout_configured);
         assert!(!snapshot.usage_recording);
+    }
+
+    /// D3.5: the audit trail rides the snapshot — the rows the audit
+    /// section renders are exactly what the backend read from the
+    /// machine-local log, in recorded order.
+    #[test]
+    fn audit_rows_ride_the_snapshot() {
+        let mut view = SettingsView::new();
+        let rows = vec![AuditRowSnapshot {
+            automation: "tidy-downloads".to_string(),
+            trigger: "file-event".to_string(),
+            status: "ok".to_string(),
+            steps: vec!["files/watch · ok".to_string()],
+            duration_ms: 12,
+            recorded_at_unix: 1_700_000_000,
+        }];
+        view.snapshot_loaded(SettingsSnapshot {
+            theme: None,
+            checkout_configured: false,
+            catalog_url: None,
+            usage_recording: true,
+            lab_endpoint_configured: false,
+            folders: Vec::new(),
+            audit: rows.clone(),
+        });
+        let snapshot = view.snapshot().expect("snapshot loaded");
+        assert_eq!(snapshot.audit, rows);
     }
 
     /// D2.3: the Folders section's draft and notice state — typing
