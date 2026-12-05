@@ -5924,6 +5924,7 @@ dependencies = [
  "toml",
  "tracing",
  "wgpu 24.0.5",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
