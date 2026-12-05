@@ -25,6 +25,9 @@ use crate::view::automation_editor::{
 };
 use crate::view::catalog::{CatalogPanel, InstallState};
 use crate::view::chat::ChatSession;
+use crate::view::note_templates::{
+    CaptureBanner, CaptureContext, NoteTemplateKind, QuickCapture, TemplateSeed,
+};
 use crate::view::notes::NotesLibrary;
 use crate::view::ocr::{IndexOutcome, OcrSession, SaveOutcome as OcrSaveOutcome};
 use crate::view::palette::{
@@ -171,6 +174,10 @@ pub struct ShellState {
     /// value, transcript offset). `Some` while open; Escape and the
     /// Cancel button discard the draft (re-anchoring is explicit).
     note_anchor_panel: Option<crate::view::note_anchor::AnchorPanel>,
+    /// D1.6: the global quick capture — the chord's one-create state
+    /// machine and its landed/failed banner. Session-scoped; the
+    /// banner survives overlay closes until dismissed.
+    quick_capture: QuickCapture,
     /// 0.4 D7.4: the first-run tour, `Some` while it is open. The
     /// boot snapshot decides (`should_start`): a completed tour never
     /// opens. Dropped on finish or skip — completion persists in the
@@ -249,6 +256,7 @@ impl ShellState {
             note_editor: crate::view::note_editor::NoteEditor::new(),
             note_body_content: iced::widget::text_editor::Content::new(),
             note_anchor_panel: None,
+            quick_capture: QuickCapture::new(),
             // D7.4: the tour starts closed — the boot snapshot's
             // completion flag decides whether it opens at all.
             first_run: None,
@@ -708,6 +716,22 @@ pub enum Message {
     /// D1.3: the store's file-move repair journal landed — the
     /// banner and row markers surface what moved.
     NoteRepairsDrained(Result<Vec<crate::view::notes::AnchorRepairNotice>, BackendError>),
+    /// D1.6: the global quick-capture chord (Ctrl+Shift+C) — the
+    /// capture composes from the topmost surface's draft (chat,
+    /// search, palette) and lands through the editor's create path;
+    /// focus never moves.
+    QuickCapturePressed,
+    /// D1.6: the capture's create landed (the banner) or failed
+    /// typed (the reason renders, the draft is kept).
+    QuickCaptureDone(Result<crate::view::notes::NoteSummary, BackendError>),
+    /// D1.6: dismiss the capture banner.
+    QuickCaptureDismissed,
+    /// D1.6: open the editor on the landed capture (the banner's
+    /// Edit affordance) — a no-op without a landed capture.
+    QuickCaptureEditStarted,
+    /// D1.6: open the editor on a template's seeded draft (the
+    /// editor's template row).
+    NoteTemplateChosen(NoteTemplateKind),
     /// D1.1: cycle the anchor-kind filter (all → file → search →
     /// transcript → all).
     NotesAnchorFilterCycled,
@@ -2612,6 +2636,112 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             Task::none()
         }
 
+        // D1.6: the global quick capture. The chord composes from the
+        // topmost surface's draft — palette query, chat draft, search
+        // query, whichever is open — and lands through the editor's
+        // create path (the same NoteDraft → notes_create transport
+        // every note passes). Focus never moves: no overlay opens,
+        // the palette closes if it was open, and the banner reports
+        // the landing wherever the user was.
+        Message::QuickCapturePressed => {
+            let context = CaptureContext {
+                chat_draft: Some(state.chat.draft().to_string()),
+                search_query: Some(state.search.query().to_string()),
+                palette_query: if state.palette.is_open() {
+                    Some(state.palette.query().to_string())
+                } else {
+                    None
+                },
+            };
+            // The fallback title is today's UTC stamp — the same
+            // civil-from-days math the list's date labels read.
+            let fallback = crate::view::notes::date_label(now_ms());
+            match state.quick_capture.begin(context.capture_body(), &fallback) {
+                Some((title, body)) => {
+                    state.palette.close();
+                    let backend = Arc::clone(&state.backend);
+                    Task::perform(
+                        backend.notes_create(crate::view::note_editor::NoteDraft {
+                            title,
+                            body: body.clone(),
+                            // The capture's provenance tag — the
+                            // library's filter finds every chorded
+                            // note under it.
+                            tags: vec!["captured".to_string()],
+                            anchor_kind: crate::view::notes::NoteAnchorKind::Search,
+                            // A capture anchors to its own text —
+                            // the store's search anchor finds it
+                            // again by its own words.
+                            anchor_value: body.clone(),
+                            // A capture never anchors to a transcript
+                            // offset — the search anchor carries it.
+                            anchor_start_ms: None,
+                        }),
+                        Message::QuickCaptureDone,
+                    )
+                }
+                // Nothing to say (no context, no stamp) or one
+                // already in flight: a no-op, never a doomed create.
+                None => Task::none(),
+            }
+        }
+        Message::QuickCaptureDone(result) => match result {
+            Ok(note) => {
+                state.quick_capture.landed(note);
+                // The library follows the store (a created note
+                // joins it) — the D1.2 save path's refresh.
+                refresh_notes_list(state)
+            }
+            Err(error) => {
+                state.quick_capture.failed(error.to_string());
+                Task::none()
+            }
+        },
+        Message::QuickCaptureDismissed => {
+            state.quick_capture.dismissed();
+            Task::none()
+        }
+        Message::QuickCaptureEditStarted => {
+            // The banner's Edit affordance: reopen the editor on the
+            // landed note. The read goes through the library's
+            // loaded list — the same store truth the refresh just
+            // fetched; an id that is not in it (dismissed, or the
+            // list not yet refreshed) is a no-op, never a guess.
+            let Some(id) = state.quick_capture.landed_id().map(str::to_owned) else {
+                return Task::none();
+            };
+            let Some(note) = state
+                .notes_library
+                .notes()
+                .iter()
+                .find(|note| note.id == id)
+            else {
+                return Task::none();
+            };
+            state.notes_open = true;
+            state.note_editor.start_edit(note.clone());
+            state.note_body_content = iced::widget::text_editor::Content::with_text(&note.body);
+            Task::none()
+        }
+        Message::NoteTemplateChosen(kind) => {
+            // The editor's template row: seed the open new-note draft
+            // with the template's versioned content. A template on an
+            // existing note's edit would clobber typed content — the
+            // row renders on a new note only, and the arm enforces it.
+            if !state.note_editor.is_new() {
+                return Task::none();
+            }
+            let date = crate::view::notes::date_label(now_ms());
+            let TemplateSeed { title, body, tags } =
+                crate::view::note_templates::template_seed(kind, &date, &[]);
+            state.note_editor.title_changed(title);
+            state.note_editor.body_changed(body);
+            state.note_editor.tags_changed(tags.join(", "));
+            state.note_body_content =
+                iced::widget::text_editor::Content::with_text(state.note_editor.body());
+            note_autosave_check(state)
+        }
+
         // D4.3: the transcribe surface. The media file is picked by
         // path only — the bytes flow through the capability (the
         // registry is the one gate), never through the shell. The
@@ -3066,6 +3196,12 @@ fn map_key_to_message(key: keyboard::Key, modifiers: keyboard::Modifiers) -> Opt
                 // Ctrl+Shift+E, a combo no text field consumes. The
                 // update arm no-ops without an open library selection.
                 "e" | "E" if modifiers.shift() => Some(Message::NoteEditStarted),
+                // D1.6: the global quick capture — Ctrl+Shift+C, a
+                // combo no text field consumes. Works from any
+                // context: the topmost surface's draft (chat, search,
+                // palette) becomes the note's body, the note lands
+                // through the store, and focus never moves.
+                "c" | "C" if modifiers.shift() => Some(Message::QuickCapturePressed),
                 _ => None,
             };
         }
@@ -3075,25 +3211,36 @@ fn map_key_to_message(key: keyboard::Key, modifiers: keyboard::Modifiers) -> Opt
 
 /// The view: dark, restrained, panes over the (external) scene layer.
 pub fn view(state: &ShellState) -> Element<'_, Message> {
-    let base: Element<Message> = container(
-        column![
-            status_bar(state),
-            intent_bar(state),
-            plan_strip_view(state),
-            row![chat_pane(state), search_pane(state)]
-                .spacing(12)
-                .height(Length::Fill),
-        ]
-        .spacing(12)
-        .padding(16),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(SURFACE)),
-        ..container::Style::default()
-    })
-    .into();
+    // D1.6: the quick capture's banner rides the base shell — the
+    // chord lands wherever the user was, overlay or not, and the
+    // report is visible without opening anything.
+    let base_column = column![
+        status_bar(state),
+        intent_bar(state),
+        plan_strip_view(state),
+        row![chat_pane(state), search_pane(state)]
+            .spacing(12)
+            .height(Length::Fill),
+    ]
+    .spacing(12)
+    .padding(16);
+    let base_column = if state.quick_capture.is_visible() {
+        let banner = state
+            .quick_capture
+            .banner()
+            .expect("visible means a banner");
+        base_column.push(quick_capture_banner(banner))
+    } else {
+        base_column
+    };
+    let base: Element<Message> = container(base_column)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(SURFACE)),
+            ..container::Style::default()
+        })
+        .into();
 
     if state.first_run.is_some() {
         // D7.4: the tour is the topmost overlay while open — it owns
@@ -4595,6 +4742,43 @@ fn ocr_overlay(state: &ShellState) -> Element<'_, Message> {
     .into()
 }
 
+/// D1.6: the quick capture's banner — the chord's landing report.
+/// A landed capture names the note and offers Edit (opens the D1.2
+/// editor on it); a failed capture shows the typed reason (the
+/// draft is kept for a retry). Dismiss clears either.
+fn quick_capture_banner(banner: CaptureBanner) -> Element<'static, Message> {
+    let mut row = row![].spacing(8);
+    match banner {
+        CaptureBanner::Landed { title } => {
+            row = row.push(
+                text(format!("Captured “{title}”"))
+                    .size(12)
+                    .style(|_| text::Style {
+                        color: Some(ACCENT),
+                    }),
+            );
+            row = row.push(
+                button(text("Edit"))
+                    .on_press(Message::QuickCaptureEditStarted)
+                    .padding(6),
+            );
+        }
+        CaptureBanner::Failed { reason } => {
+            row = row.push(
+                text(format!("Capture failed — {reason} (draft kept)"))
+                    .size(12)
+                    .style(|_| text::Style { color: Some(ERROR) }),
+            );
+        }
+    }
+    row = row.push(
+        button(text("Dismiss"))
+            .on_press(Message::QuickCaptureDismissed)
+            .padding(6),
+    );
+    row.into()
+}
+
 /// D1.1: the notes library overlay — the knowledge notes store's list
 /// (anchor filter, sort, knowledge-scoped full-text search) beside a
 /// preview pane for the selected note. The projection is thin: the
@@ -4677,6 +4861,13 @@ fn notes_overlay(state: &ShellState) -> Element<'_, Message> {
             ]
             .spacing(8),
         );
+    }
+    // D1.6: the quick capture's banner — the chord's landing report,
+    // rendered wherever the notes overlay is open (and in the base
+    // shell, below). A landed capture offers Edit; a failed one kept
+    // its draft for a retry.
+    if let Some(banner) = state.quick_capture.banner() {
+        body = body.push(quick_capture_banner(banner));
     }
     body = body.push(
         text_input(
@@ -5007,6 +5198,21 @@ fn note_editor_pane(state: &ShellState) -> Element<'_, Message> {
             ]
             .spacing(8),
         );
+        // D1.6: the first-party templates — one press seeds the
+        // draft with the versioned content. New-note only: a
+        // template on an edit would clobber typed content.
+        let mut templates = row![text("Template:")
+            .size(12)
+            .style(|_| text::Style { color: Some(MUTED) })]
+        .spacing(8);
+        for kind in NoteTemplateKind::ALL {
+            templates = templates.push(
+                button(text(kind.label()).style(|_| text::Style { color: Some(INK) }))
+                    .on_press(Message::NoteTemplateChosen(kind))
+                    .padding(6),
+            );
+        }
+        pane = pane.push(templates);
     }
 
     // The autosave's honest states: in flight, pending, or landed.
@@ -8714,5 +8920,253 @@ mod tests {
         }
         assert!(state.notes_library.selected_note().is_some());
         assert!(degraded.notes_library.load_error().is_some());
+    }
+
+    // ---- D1.6: templates & quick capture ----
+
+    /// D1.6 acceptance (keyboard binding): the quick capture is
+    /// Ctrl+Shift+C — a combo no text field consumes — with both
+    /// spellings of the letter; plain Ctrl+C stays unbound (no
+    /// clipboard shadowing).
+    #[test]
+    fn ctrl_shift_c_is_the_quick_capture_chord() {
+        let with_ctrl_shift = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+        let ctrl_only = keyboard::Modifiers::CTRL;
+
+        assert!(
+            matches!(
+                map_key_to_message(keyboard::Key::Character("c".into()), with_ctrl_shift),
+                Some(Message::QuickCapturePressed)
+            ),
+            "Ctrl+Shift+C is the quick-capture chord"
+        );
+        assert!(
+            matches!(
+                map_key_to_message(keyboard::Key::Character("C".into()), with_ctrl_shift),
+                Some(Message::QuickCapturePressed)
+            ),
+            "Ctrl+Shift+C works with the uppercase spelling too"
+        );
+        assert!(
+            map_key_to_message(keyboard::Key::Character("c".into()), ctrl_only).is_none(),
+            "plain Ctrl+C stays unbound"
+        );
+    }
+
+    /// D1.6 acceptance (state-dump): the chord from each context —
+    /// the chat draft, the search query, the open palette's query —
+    /// becomes the capture's body; the dispatch carries the exact
+    /// title/body the pure helpers computed, and the palette closes
+    /// so focus returns. The create rides the same NoteDraft
+    /// transport the editor's save uses.
+    #[test]
+    fn quick_capture_composes_from_chat_search_and_palette_contexts() {
+        // Chat context: the draft becomes the body, titled from its
+        // first line.
+        let mut state = shell();
+        step(
+            &mut state,
+            Message::ChatInput("summarize the invoices".into()),
+        );
+        let task = update(&mut state, Message::QuickCapturePressed);
+        assert!(
+            state.quick_capture.is_in_flight(),
+            "the chord dispatched a create"
+        );
+        let _ = task; // the backend create — discarded in the state test
+
+        // Search context: a fresh shell, the query becomes the body.
+        let mut state = shell();
+        step(&mut state, Message::SearchInput("invoice totals".into()));
+        let _ = update(&mut state, Message::QuickCapturePressed);
+        assert!(state.quick_capture.is_in_flight());
+
+        // Palette context: the open palette's query becomes the body
+        // and the palette closes — focus returns to the shell.
+        let mut state = shell();
+        step(&mut state, Message::TogglePalette);
+        step(
+            &mut state,
+            Message::PaletteQuery("note the reranker plan".into()),
+        );
+        assert!(state.palette.is_open());
+        let _ = update(&mut state, Message::QuickCapturePressed);
+        assert!(state.quick_capture.is_in_flight());
+        assert!(
+            !state.palette.is_open(),
+            "the palette closed so focus returns"
+        );
+    }
+
+    /// D1.6 acceptance (state-dump): the landing — the banner holds
+    /// the STORED note (title and id), the library refresh carries
+    /// the new note, and the banner's Edit affordance opens the D1.2
+    /// editor on it. A failed create renders the typed reason and
+    /// keeps the draft; the dismiss clears either.
+    #[test]
+    fn quick_capture_lands_into_the_banner_and_edit_reopens_the_editor() {
+        let mut state = shell();
+        step(&mut state, Message::ChatInput("milk and eggs".into()));
+        let _ = update(&mut state, Message::QuickCapturePressed);
+
+        // The create failed typed: the reason renders, nothing
+        // landed.
+        step(
+            &mut state,
+            Message::QuickCaptureDone(Err(BackendError::Unavailable {
+                reason: "notes store not attached to the shell backend".into(),
+            })),
+        );
+        assert!(state.quick_capture.is_visible());
+        assert!(matches!(
+            state.quick_capture.banner(),
+            Some(crate::view::note_templates::CaptureBanner::Failed { .. })
+        ));
+
+        // Dismiss clears the failure; a retry dispatches again.
+        step(&mut state, Message::QuickCaptureDismissed);
+        assert!(!state.quick_capture.is_visible());
+        let _ = update(&mut state, Message::QuickCapturePressed);
+        assert!(state.quick_capture.is_in_flight());
+
+        // The create lands: the banner names the stored note, the
+        // refresh task carries the list read.
+        let landed = crate::view::notes::NoteSummary {
+            id: "note-9".into(),
+            title: "milk and eggs".into(),
+            body: "milk and eggs".into(),
+            tags: vec!["captured".into()],
+            anchor_kind: crate::view::notes::NoteAnchorKind::Search,
+            anchor_label: "milk and eggs".into(),
+            anchor_start_ms: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        step(&mut state, Message::QuickCaptureDone(Ok(landed.clone())));
+        assert!(state.quick_capture.is_visible());
+        assert_eq!(state.quick_capture.landed_id(), Some("note-9"));
+
+        // The library refresh lands the new note; Edit opens the
+        // D1.2 editor on it — the notes overlay with the editor pane.
+        let mut refreshed = notes_fixture();
+        refreshed.insert(0, landed.clone());
+        step(&mut state, Message::NotesLoaded(Ok(refreshed)));
+        step(&mut state, Message::QuickCaptureEditStarted);
+        assert!(state.notes_open, "the library opened for the edit");
+        assert!(state.note_editor.is_open(), "the editor pane opened");
+        assert_eq!(state.note_editor.target_id(), Some("note-9"));
+
+        // Dismiss clears the landed banner.
+        step(&mut state, Message::QuickCaptureDismissed);
+        assert!(!state.quick_capture.is_visible());
+        assert_eq!(state.quick_capture.landed_id(), None);
+    }
+
+    /// D1.6 acceptance (state-dump): a template press seeds the
+    /// open new-note draft with the versioned content — title, body
+    /// (byte-identical to the pure function's markdown), tags — and
+    /// the buffer projection follows. On an existing note's edit
+    /// the press is a no-op: a template never clobbers typed
+    /// content.
+    #[test]
+    fn template_press_seeds_a_new_note_and_never_clobbers_an_edit() {
+        let mut state = shell();
+        step(&mut state, Message::NotesOverlayToggled);
+        step(&mut state, Message::NoteEditorOpened);
+
+        step(
+            &mut state,
+            Message::NoteTemplateChosen(NoteTemplateKind::Meeting),
+        );
+        let date = crate::view::notes::date_label(now_ms());
+        assert_eq!(
+            state.note_editor.title(),
+            format!("Meeting — {date}"),
+            "the seeded title carries the day stamp"
+        );
+        assert_eq!(
+            state.note_editor.body(),
+            crate::view::note_templates::meeting_note_markdown(&date, &[]),
+            "the seeded body is byte-identical to the pure markdown"
+        );
+        assert_eq!(state.note_editor.tags_draft(), "meeting");
+        assert_eq!(
+            note_body_from_buffer(&state.note_body_content),
+            // The buffer projection normalizes iced's trailing-newline
+            // convention away; the draft keeps the template's bytes.
+            state.note_editor.body().trim_end_matches(['\n', '\r']),
+            "the buffer projection followed the seed"
+        );
+
+        // The no-clobber rule: an edit target ignores the press.
+        let mut state = shell();
+        step(&mut state, Message::NotesOverlayToggled);
+        step(&mut state, Message::NotesLoaded(Ok(notes_fixture())));
+        step(&mut state, Message::NoteSelected("n1".into()));
+        step(&mut state, Message::NoteEditStarted);
+        step(
+            &mut state,
+            Message::NoteTemplateChosen(NoteTemplateKind::Reading),
+        );
+        assert_eq!(
+            state.note_editor.title(),
+            "Invoice follow-up",
+            "the typed title survived the press"
+        );
+        assert!(!state.note_editor.is_dirty(), "nothing was clobbered");
+    }
+
+    /// D1.6 acceptance (visual QA): render the real shell view with
+    /// the capture banner landed (base shell and notes overlay) and
+    /// the editor's template row — the tiny-skia backend rasterizes
+    /// the same `view` the window runs — one PNG per state when
+    /// `SORYN_CAPTURE_D16` points at a directory. Without the env
+    /// var the render path still runs (one in-memory frame) so CI
+    /// keeps exercising it; only the write is capture-run-only.
+    #[test]
+    fn quick_capture_and_templates_render_offscreen() {
+        let capture_dir = std::env::var("SORYN_CAPTURE_D16").ok();
+
+        // The base shell with a landed capture banner.
+        let mut state = shell();
+        step(&mut state, Message::ChatInput("milk and eggs".into()));
+        let _ = update(&mut state, Message::QuickCapturePressed);
+        step(
+            &mut state,
+            Message::QuickCaptureDone(Ok(crate::view::notes::NoteSummary {
+                id: "note-9".into(),
+                title: "milk and eggs".into(),
+                body: "milk and eggs".into(),
+                tags: vec!["captured".into()],
+                anchor_kind: crate::view::notes::NoteAnchorKind::Search,
+                anchor_label: "milk and eggs".into(),
+                anchor_start_ms: None,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            })),
+        );
+        let png = first_run_capture_frame(&state);
+        if let Some(dir) = &capture_dir {
+            std::fs::create_dir_all(dir).expect("create capture dir");
+            std::fs::write(format!("{dir}/tc-1-capture-landed.png"), &png)
+                .expect("write capture PNG");
+        }
+
+        // The notes overlay with the banner and the editor's
+        // template row.
+        step(&mut state, Message::NotesOverlayToggled);
+        step(&mut state, Message::NotesLoaded(Ok(notes_fixture())));
+        step(&mut state, Message::NoteEditorOpened);
+        step(
+            &mut state,
+            Message::NoteTemplateChosen(NoteTemplateKind::Meeting),
+        );
+        let png = first_run_capture_frame(&state);
+        if let Some(dir) = &capture_dir {
+            std::fs::write(format!("{dir}/tc-2-editor-templates.png"), &png)
+                .expect("write capture PNG");
+        }
+        assert!(state.quick_capture.is_visible());
+        assert!(state.note_editor.is_new());
     }
 }

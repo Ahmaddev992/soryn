@@ -9,6 +9,7 @@ pub mod chat;
 pub mod first_run;
 pub mod note_anchor;
 pub mod note_editor;
+pub mod note_templates;
 pub mod notes;
 pub mod ocr;
 pub mod palette;
