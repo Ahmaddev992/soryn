@@ -12,7 +12,9 @@
 
 use std::sync::Arc;
 
+use futures::stream::{BoxStream, StreamExt};
 use serde_json::{json, Value};
+use soryn_core::streaming::StreamEvent;
 use soryn_core::{CoreError, Intent, Planner, Principal};
 
 use super::{
@@ -579,6 +581,37 @@ impl ShellBackend for CoreBackend {
         })
     }
 
+    fn chat_streaming(
+        &self,
+        message: String,
+    ) -> BackendFuture<BoxStream<'static, Result<StreamEvent, BackendError>>> {
+        let registry = Arc::clone(&self.registry);
+        let principal = self.principal.clone();
+        Box::pin(async move {
+            // Denials (policy, scope, tier) surface here, before any
+            // token — the same typed errors the one-shot path raises.
+            let mut stream = registry
+                .invoke_streaming(CHAT_CAPABILITY, &principal, json!({ "message": message }))
+                .await
+                .map_err(Self::map_core_error)?;
+            // Adapt the poll-based CapabilityStream into a futures
+            // Stream so iced's Task::run can consume it. The adapter
+            // owns the stream: dropping the returned BoxStream drops
+            // the CapabilityStream, which drops the producer future —
+            // the structural cancellation path.
+            Ok(futures::stream::poll_fn(move |cx| {
+                stream.poll_next(cx).map(|event| {
+                    event.map(|event| {
+                        // Failed is a terminal event, not a transport
+                        // error — the shell renders it from the event.
+                        Ok::<_, BackendError>(event)
+                    })
+                })
+            })
+            .boxed())
+        })
+    }
+
     fn submit_intent(
         &self,
         text: String,
@@ -1087,13 +1120,29 @@ pub fn assemble_shell(
     // (`models.chat` in soryn.toml, or its env override — see the D5.4
     // resolution above); the unavailable stub otherwise (same
     // owning-crate pattern as the other model-backed capabilities).
-    // Per-token deltas aggregate into the one-shot capability reply
-    // until D1.4 wires chat onto the registry's streaming transport
-    // (`invoke_streaming`, D1.3); the shell surfaces the typed failure
-    // when no model is configured — no canned answers.
+    // D1.4: the capability registers its streaming handler — token
+    // chunks over the D1.3 transport, the Final carrying the composed
+    // reply — and the shell's chat pane consumes it; the one-shot
+    // aggregation path stays as the fallback for non-streaming
+    // callers. The shell surfaces the typed failure when no model is
+    // configured — no canned answers. `SORYN_CHAT_DEMO=1` selects the
+    // scripted demo backend ahead of model resolution (the env-selected
+    // backend pattern): QA evidence and demos without a model, always
+    // a deliberate act, never the default.
+    let chat_backend: soryn_ai::SharedChatBackend =
+        if std::env::var_os("SORYN_CHAT_DEMO").is_some_and(|v| v == "1") {
+            Arc::new(soryn_ai::DemoChatBackend {
+                pacing_ms: std::env::var("SORYN_CHAT_DEMO_PACING_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(120),
+            })
+        } else {
+            soryn_ai::chat_backend_from_dirs(&model_dirs)
+        };
     soryn_ai::register_chat_capability(
         &registry,
-        soryn_ai::chat_backend_from_dirs(&model_dirs),
+        chat_backend,
         soryn_core::Scope::new(CHAT_CAPABILITY),
     )
     .expect("chat.respond must register");

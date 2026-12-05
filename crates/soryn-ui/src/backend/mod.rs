@@ -9,7 +9,9 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use futures::stream::BoxStream;
 use serde_json::{json, Value};
+use soryn_core::streaming::StreamEvent;
 
 pub mod bridges;
 pub mod core_bridge;
@@ -303,6 +305,17 @@ pub trait ShellBackend: Send + Sync {
 
     /// Local chat with cited answers.
     fn chat(&self, message: String) -> BackendFuture<ChatResponse>;
+
+    /// D1.4: streaming chat over the D1.3 transport — a stream of
+    /// typed events (token chunks, then the terminal `Final` carrying
+    /// the same composed `ChatResponse` the one-shot path returns).
+    /// The shell renders chunks as they arrive; the one-shot `chat`
+    /// stays as the aggregation fallback for non-streaming callers.
+    /// Dropping the returned stream cancels generation.
+    fn chat_streaming(
+        &self,
+        message: String,
+    ) -> BackendFuture<BoxStream<'static, Result<StreamEvent, BackendError>>>;
 
     /// Full intent → plan → execute loop; the plan/execute/result strip
     /// renders the returned trace.
