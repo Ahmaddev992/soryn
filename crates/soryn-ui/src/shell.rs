@@ -25,6 +25,7 @@ use crate::view::automation_editor::{
 };
 use crate::view::catalog::{CatalogPanel, InstallState};
 use crate::view::chat::ChatSession;
+use crate::view::notes::NotesLibrary;
 use crate::view::ocr::{IndexOutcome, OcrSession, SaveOutcome as OcrSaveOutcome};
 use crate::view::palette::{
     recent_line, slowest_line, CommandPalette, PaletteAction, PaletteEntry, PaletteOutcome,
@@ -151,6 +152,12 @@ pub struct ShellState {
     /// Cancel button aborts it, dropping the event stream and
     /// cancelling the chunk loop structurally (the D1.4 pattern).
     transcribe_stream_handle: Option<iced::task::Handle>,
+    /// D1.1: the notes library — the knowledge notes store's
+    /// first-class surface: list, anchor filter, sort, full-text
+    /// search, and the preview pane. Projection in `notes_overlay`.
+    notes_library: NotesLibrary,
+    /// D1.1: whether the notes overlay is open.
+    notes_open: bool,
     /// 0.4 D7.4: the first-run tour, `Some` while it is open. The
     /// boot snapshot decides (`should_start`): a completed tour never
     /// opens. Dropped on finish or skip — completion persists in the
@@ -224,6 +231,8 @@ impl ShellState {
             transcribe: TranscribeSession::new(),
             transcribe_open: false,
             transcribe_stream_handle: None,
+            notes_library: NotesLibrary::new(),
+            notes_open: false,
             // D7.4: the tour starts closed — the boot snapshot's
             // completion flag decides whether it opens at all.
             first_run: None,
@@ -600,6 +609,29 @@ pub enum Message {
     /// persist action, the only path that writes anything.
     OcrSavePressed,
     OcrSaveDone(Result<String, BackendError>),
+    /// D1.1: toggle the notes library (badge press or Ctrl+Shift+N).
+    /// Opening fires a fresh notes read — the list is always the
+    /// store's current state, never a stale snapshot.
+    NotesOverlayToggled,
+    /// D1.1: the notes list landed (or its typed failure did — the
+    /// degraded state renders the reason, never a silent empty list).
+    NotesLoaded(Result<Vec<crate::view::notes::NoteSummary>, BackendError>),
+    /// D1.1: cycle the anchor-kind filter (all → file → search →
+    /// transcript → all).
+    NotesAnchorFilterCycled,
+    /// D1.1: cycle the sort order (updated → created → title).
+    NotesSortCycled,
+    /// D1.1: the search box's draft changed. A blank draft clears the
+    /// ranked results — the list returns to show-all immediately.
+    NotesQueryChanged(String),
+    /// D1.1: run the full-text search (Enter in the box, or the
+    /// button) — the `search.query` capability, scoped to knowledge.
+    NotesSearchPressed,
+    /// D1.1: the search's ranked note ids landed (or the typed
+    /// failure did — the previous list order is kept).
+    NotesSearched(Result<Vec<String>, BackendError>),
+    /// D1.1: select a note row — the preview pane follows.
+    NoteSelected(String),
     /// D4.3: toggle the transcribe surface (badge press or Ctrl+Shift+T).
     TranscribeOverlayToggled,
     /// D4.3: the OS file picker returned (`None` is the user
@@ -730,6 +762,8 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                 state.ocr_open = false;
             } else if state.transcribe_open {
                 state.transcribe_open = false;
+            } else if state.notes_open {
+                state.notes_open = false;
             }
             Task::none()
         }
@@ -742,7 +776,11 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::PaletteMove(delta) => {
-            if let Some(preview) = state.plan_preview.as_mut() {
+            if state.notes_open {
+                // The notes library owns the arrows while it is open:
+                // the selection cursor walks the visible list.
+                state.notes_library.move_selection(delta);
+            } else if let Some(preview) = state.plan_preview.as_mut() {
                 // The preview owns the arrows while it is open: move
                 // the step cursor.
                 preview.move_selection(delta);
@@ -2212,6 +2250,69 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             Task::none()
         }
 
+        // D1.1: the notes library. Every read rides the backend
+        // trait — the store itself never leaks into the shell — and
+        // every failure lands typed in the view-model.
+        Message::NotesOverlayToggled => {
+            state.notes_open = !state.notes_open;
+            if state.notes_open {
+                let backend = Arc::clone(&state.backend);
+                Task::batch([
+                    Task::perform(backend.notes_list(), Message::NotesLoaded),
+                    // Keyboard-first: the search box is focused on
+                    // open, the palette's pattern.
+                    text_input::focus::<Message>(NOTES_SEARCH_INPUT_ID).map(|_| Message::Noop),
+                ])
+            } else {
+                Task::none()
+            }
+        }
+        Message::NotesLoaded(result) => match result {
+            Ok(notes) => {
+                state.notes_library.notes_loaded(notes);
+                Task::none()
+            }
+            Err(error) => {
+                state.notes_library.load_failed(error.to_string());
+                Task::none()
+            }
+        },
+        Message::NotesAnchorFilterCycled => {
+            state.notes_library.cycle_anchor_filter();
+            Task::none()
+        }
+        Message::NotesSortCycled => {
+            state.notes_library.cycle_sort();
+            Task::none()
+        }
+        Message::NotesQueryChanged(query) => {
+            state.notes_library.search_changed(query);
+            Task::none()
+        }
+        Message::NotesSearchPressed => {
+            if state.notes_library.begin_search() {
+                let backend = Arc::clone(&state.backend);
+                let query = state.notes_library.search_draft().to_string();
+                Task::perform(backend.notes_search(query), Message::NotesSearched)
+            } else {
+                Task::none()
+            }
+        }
+        Message::NotesSearched(result) => match result {
+            Ok(ranked) => {
+                state.notes_library.search_landed(ranked);
+                Task::none()
+            }
+            Err(error) => {
+                state.notes_library.search_failed(error.to_string());
+                Task::none()
+            }
+        },
+        Message::NoteSelected(id) => {
+            state.notes_library.select(&id);
+            Task::none()
+        }
+
         // D4.3: the transcribe surface. The media file is picked by
         // path only — the bytes flow through the capability (the
         // registry is the one gate), never through the shell. The
@@ -2601,6 +2702,9 @@ fn map_key_to_message(key: keyboard::Key, modifiers: keyboard::Modifiers) -> Opt
                 // D4.3: the transcribe surface is keyboard-openable —
                 // Ctrl+Shift+T, a combo no text field consumes.
                 "t" | "T" if modifiers.shift() => Some(Message::TranscribeOverlayToggled),
+                // D1.1: the notes library is keyboard-openable —
+                // Ctrl+Shift+N, a combo no text field consumes.
+                "n" | "N" if modifiers.shift() => Some(Message::NotesOverlayToggled),
                 _ => None,
             };
         }
@@ -2674,6 +2778,12 @@ pub fn view(state: &ShellState) -> Element<'_, Message> {
         // picks load the media file, Save is the only persistence
         // path.
         let overlay: Element<Message> = transcribe_overlay(state);
+        stack![base, overlay].into()
+    } else if state.notes_open {
+        // D1.1: the notes library overlay — Escape closes, the search
+        // box runs the knowledge-scoped full-text search, arrows walk
+        // the visible list.
+        let overlay: Element<Message> = notes_overlay(state);
         stack![base, overlay].into()
     } else {
         base
@@ -2759,6 +2869,17 @@ fn status_bar(state: &ShellState) -> Element<'_, Message> {
                 .style(|_| text::Style { color: Some(MUTED) }),
         )
         .on_press(Message::TranscribeOverlayToggled)
+        .padding(6),
+    );
+    // D1.1: the Notes badge — a press opens the knowledge notes
+    // library (list, filter, sort, full-text search, preview).
+    bar = bar.push(
+        button(
+            text("Notes")
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        )
+        .on_press(Message::NotesOverlayToggled)
         .padding(6),
     );
     // D7.4: the Plugins badge — a press opens the catalog panel and,
@@ -3109,6 +3230,9 @@ const PALETTE_INPUT_ID: &str = "palette-command-input";
 /// D3.2: the automation editor's name field — focused on open so
 /// authoring starts keyboard-first.
 const AUTOMATION_NAME_INPUT_ID: &str = "automation-name-input";
+/// D1.1: the notes library's search box — focused on open so browsing
+/// starts keyboard-first.
+const NOTES_SEARCH_INPUT_ID: &str = "notes-search-input";
 
 /// Palette entry button style: quiet surface normally, a subtle
 /// accent highlight on the selected row — never the default filled
@@ -4088,6 +4212,224 @@ fn ocr_overlay(state: &ShellState) -> Element<'_, Message> {
             .style(|_| text::Style { color: Some(MUTED) }),
     );
 
+    container(container(body).padding(16).style(|_| container::Style {
+        background: Some(Background::Color(SURFACE_RAISED)),
+        border: Border {
+            radius: 10.0.into(),
+            width: 1.0,
+            color: ACCENT,
+        },
+        ..container::Style::default()
+    }))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// D1.1: the notes library overlay — the knowledge notes store's list
+/// (anchor filter, sort, knowledge-scoped full-text search) beside a
+/// preview pane for the selected note. The projection is thin: the
+/// [`NotesLibrary`] owns every decision; a failed store read renders
+/// its typed reason, never a silent empty list.
+fn notes_overlay(state: &ShellState) -> Element<'_, Message> {
+    let library = &state.notes_library;
+    let mut body = column![].spacing(10).width(Length::Fill);
+
+    body = body.push(text("Notes").size(24).style(|_| text::Style {
+        color: Some(ACCENT),
+    }));
+    body = body.push(
+        text(
+            "Every note in the knowledge store — filtered by anchor kind, ordered by \
+             your sort, searchable full-text. Everything stays on this machine.",
+        )
+        .size(12)
+        .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    // The typed degraded state: the store is not attached (or the
+    // read failed) — the reason renders, nothing else pretends.
+    if let Some(reason) = library.load_error() {
+        body = body.push(
+            text(format!("Notes unavailable — {reason}"))
+                .size(13)
+                .style(|_| text::Style { color: Some(ERROR) }),
+        );
+        return overlay_shell(body);
+    }
+
+    // The controls: filter and sort are cycle buttons (keyboard-only
+    // friendly — one press walks the whole vocabulary), the search
+    // box runs the knowledge-scoped full-text search on Enter.
+    let filter_label = match library.anchor_filter() {
+        Some(kind) => format!("Anchor: {}", kind.label()),
+        None => "Anchor: all".to_string(),
+    };
+    body = body.push(
+        row![
+            button(text(filter_label).style(|_| text::Style { color: Some(INK) }))
+                .on_press(Message::NotesAnchorFilterCycled)
+                .padding(6),
+            button(
+                text(format!("Sort: {}", library.sort().label()))
+                    .style(|_| text::Style { color: Some(INK) }),
+            )
+            .on_press(Message::NotesSortCycled)
+            .padding(6),
+        ]
+        .spacing(8),
+    );
+    body = body.push(
+        text_input(
+            "Search notes — Enter runs the full-text search",
+            library.search_draft(),
+        )
+        .on_input(Message::NotesQueryChanged)
+        .on_submit(Message::NotesSearchPressed)
+        .id(text_input::Id::new(NOTES_SEARCH_INPUT_ID))
+        .size(14)
+        .width(Length::Fill),
+    );
+    // The search's honest states: in-flight, failed, or ranked.
+    if library.is_searching() {
+        body = body.push(
+            text("Searching…")
+                .size(12)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        );
+    }
+    if let Some(error) = library.search_error() {
+        body = body.push(
+            text(format!("Search failed — {error}"))
+                .size(12)
+                .style(|_| text::Style { color: Some(ERROR) }),
+        );
+    }
+    if library.is_ranked() {
+        body = body.push(
+            text(format!(
+                "Full-text results for “{}” — clear the box to show all",
+                library.search_draft().trim()
+            ))
+            .size(12)
+            .style(|_| text::Style { color: Some(MUTED) }),
+        );
+    }
+
+    // Two panes: the list (every visible note, cursor-highlighted)
+    // and the selected note's preview.
+    let mut list = column![].spacing(4);
+    let visible = library.visible();
+    if visible.is_empty() {
+        list = list.push(
+            text("No notes match — adjust the filter or clear the search")
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        );
+    }
+    for note in &visible {
+        let selected = library.selected_id() == Some(note.id.as_str());
+        let marker = if selected { "▸ " } else { "  " };
+        list = list.push(
+            button(
+                column![
+                    text(format!("{marker}{}", note.title))
+                        .size(14)
+                        .style(move |_| text::Style {
+                            color: Some(if selected { ACCENT } else { INK }),
+                        }),
+                    text(format!(
+                        "{} · {} · updated {}",
+                        note.anchor_kind.label(),
+                        note.anchor_label,
+                        crate::view::notes::date_label(note.updated_at_ms),
+                    ))
+                    .size(11)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+                ]
+                .spacing(2),
+            )
+            .on_press(Message::NoteSelected(note.id.clone()))
+            .padding(6),
+        );
+    }
+
+    let mut preview = column![].spacing(8);
+    match library.selected_note() {
+        Some(note) => {
+            preview = preview.push(
+                text(note.title.clone())
+                    .size(20)
+                    .style(|_| text::Style { color: Some(INK) }),
+            );
+            preview = preview.push(
+                text(format!(
+                    "Anchored to {} · {} | created {} · updated {} | id {}",
+                    note.anchor_kind.label(),
+                    note.anchor_label,
+                    crate::view::notes::date_label(note.created_at_ms),
+                    crate::view::notes::date_label(note.updated_at_ms),
+                    note.id,
+                ))
+                .size(12)
+                .style(|_| text::Style { color: Some(MUTED) }),
+            );
+            preview = preview.push(
+                text(note.body.clone())
+                    .size(14)
+                    .style(|_| text::Style { color: Some(INK) }),
+            );
+        }
+        None => {
+            preview = preview.push(
+                text("Select a note to preview it")
+                    .size(13)
+                    .style(|_| text::Style { color: Some(MUTED) }),
+            );
+        }
+    }
+
+    body = body.push(
+        row![
+            container(column![list].height(Length::Fill))
+                .width(Length::FillPortion(2))
+                .height(Length::Fill),
+            container(column![preview])
+                .padding(12)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.05, 0.06, 0.09))),
+                    border: Border {
+                        radius: 8.0.into(),
+                        width: 1.0,
+                        color: MUTED,
+                    },
+                    ..container::Style::default()
+                })
+                .width(Length::FillPortion(3))
+                .height(Length::Fill),
+        ]
+        .spacing(12)
+        .height(Length::Fill),
+    );
+
+    body = body.push(
+        text("↑/↓ move · Enter search · Escape to close")
+            .size(11)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    overlay_shell(body)
+}
+
+/// The notes overlay's shared wrapper: the raised, accent-bordered
+/// panel over the dimmed base — the ocr/transcribe overlay's frame,
+/// factored so the degraded early-return renders identically.
+fn overlay_shell(body: iced::widget::Column<'_, Message>) -> Element<'_, Message> {
     container(container(body).padding(16).style(|_| container::Style {
         background: Some(Background::Color(SURFACE_RAISED)),
         border: Border {
@@ -7013,7 +7355,7 @@ mod tests {
             "the progress capture must show the running state"
         );
 
-        if let Some(dir) = std::env::var("SORYN_INDEX_HEALTH_CAPTURE").ok() {
+        if let Ok(dir) = std::env::var("SORYN_INDEX_HEALTH_CAPTURE") {
             std::fs::create_dir_all(&dir).expect("create capture dir");
             std::fs::write(
                 format!("{dir}/tc-1-index-health-panel.png"),
@@ -7026,5 +7368,271 @@ mod tests {
             )
             .expect("write capture PNG");
         }
+    }
+
+    /// D1.1: the notes fixture — two knowledge notes with different
+    /// anchor kinds and created/updated times, so list order, the
+    /// anchor filter, and the sort are all observable.
+    fn notes_fixture() -> Vec<crate::view::notes::NoteSummary> {
+        vec![
+            crate::view::notes::NoteSummary {
+                id: "n1".into(),
+                title: "Invoice follow-up".into(),
+                body: "check the total".into(),
+                anchor_kind: crate::view::notes::NoteAnchorKind::File,
+                anchor_label: "~/scans/invoice.pdf".into(),
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_010_000,
+            },
+            crate::view::notes::NoteSummary {
+                id: "n2".into(),
+                title: "Standup".into(),
+                body: "weekly notes".into(),
+                anchor_kind: crate::view::notes::NoteAnchorKind::Transcript,
+                anchor_label: "~/media/interview.wav @ 90000 ms".into(),
+                created_at_ms: 1_700_000_100_000,
+                updated_at_ms: 1_700_000_001_000,
+            },
+        ]
+    }
+
+    /// D1.1 acceptance (state-dump): the list renders every stored
+    /// note with correct metadata — the load step lands every fixture
+    /// note in the view-model with its anchor kind, labels, and
+    /// timestamps intact; selection moves the preview.
+    #[test]
+    fn notes_library_lists_every_note_with_its_metadata() {
+        let mut state = shell();
+        step(&mut state, Message::NotesOverlayToggled);
+        assert!(state.notes_open, "the overlay is open");
+        step(&mut state, Message::NotesLoaded(Ok(notes_fixture())));
+
+        let visible = state.notes_library.visible();
+        assert_eq!(
+            visible.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            vec!["n1", "n2"],
+            "the show-all order is the updated-desc sort (n1 edited last)"
+        );
+        assert_eq!(visible[0].title, "Invoice follow-up");
+        assert_eq!(
+            visible[0].anchor_kind,
+            crate::view::notes::NoteAnchorKind::File
+        );
+        assert_eq!(
+            visible[1].anchor_kind,
+            crate::view::notes::NoteAnchorKind::Transcript
+        );
+        assert_eq!(visible[1].anchor_label, "~/media/interview.wav @ 90000 ms");
+        assert_eq!(visible[1].title, "Standup");
+        assert_eq!(visible[1].created_at_ms, 1_700_000_100_000);
+        assert_eq!(visible[1].updated_at_ms, 1_700_000_001_000);
+
+        // Selecting a note moves the preview pane.
+        step(&mut state, Message::NoteSelected("n1".into()));
+        let preview = state.notes_library.selected_note().expect("preview");
+        assert_eq!(preview.id, "n1");
+        assert_eq!(preview.title, "Invoice follow-up");
+        assert_eq!(preview.body, "check the total");
+        assert_eq!(
+            preview.anchor_kind,
+            crate::view::notes::NoteAnchorKind::File
+        );
+    }
+
+    /// D1.1: the anchor filter and the sort cycle — the state machine
+    /// walks its typed vocabulary, and the visible list follows.
+    #[test]
+    fn notes_filter_and_sort_cycles_reorder_the_visible_list() {
+        let mut state = shell();
+        step(&mut state, Message::NotesOverlayToggled);
+        step(&mut state, Message::NotesLoaded(Ok(notes_fixture())));
+
+        // The anchor filter narrows to the transcript note.
+        step(&mut state, Message::NotesAnchorFilterCycled);
+        step(&mut state, Message::NotesAnchorFilterCycled);
+        step(&mut state, Message::NotesAnchorFilterCycled); // all → file → search → transcript
+        assert_eq!(
+            state.notes_library.anchor_filter(),
+            Some(crate::view::notes::NoteAnchorKind::Transcript)
+        );
+        assert_eq!(
+            state
+                .notes_library
+                .visible()
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["n2"],
+            "only the transcript-anchored note stays visible"
+        );
+
+        // A fourth cycle wraps back to all; the sort cycles too.
+        step(&mut state, Message::NotesAnchorFilterCycled);
+        assert!(state.notes_library.anchor_filter().is_none());
+        step(&mut state, Message::NotesSortCycled); // updated → created
+        assert_eq!(
+            state.notes_library.sort(),
+            crate::view::notes::NoteSort::CreatedDesc
+        );
+        assert_eq!(
+            state
+                .notes_library
+                .visible()
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["n2", "n1"],
+            "created-desc: n2 was created later"
+        );
+    }
+
+    /// D1.1: the full-text search flow — a draft, the run, the ranked
+    /// landing; the typed failure keeps the previous order and shows
+    /// its reason; clearing the draft returns to show-all.
+    #[test]
+    fn notes_search_ranks_lands_and_fails_typed() {
+        let mut state = shell();
+        step(&mut state, Message::NotesOverlayToggled);
+        step(&mut state, Message::NotesLoaded(Ok(notes_fixture())));
+
+        // An empty draft never fires the backend.
+        step(&mut state, Message::NotesQueryChanged("   ".into()));
+        assert!(!state.notes_library.is_searching());
+
+        step(&mut state, Message::NotesQueryChanged("total".into()));
+        step(&mut state, Message::NotesSearchPressed);
+        assert!(state.notes_library.is_searching(), "the run is in-flight");
+        step(&mut state, Message::NotesSearched(Ok(vec!["n1".into()])));
+        assert!(!state.notes_library.is_searching());
+        assert_eq!(
+            state
+                .notes_library
+                .visible()
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["n1"],
+            "the ranked result is the only visible note"
+        );
+
+        // Clearing the draft returns the list to show-all.
+        step(&mut state, Message::NotesQueryChanged(String::new()));
+        assert_eq!(state.notes_library.visible().len(), 2);
+        assert!(!state.notes_library.is_ranked());
+
+        // A typed failure keeps the previous order and records why.
+        step(&mut state, Message::NotesQueryChanged("total".into()));
+        step(&mut state, Message::NotesSearchPressed);
+        step(
+            &mut state,
+            Message::NotesSearched(Err(BackendError::Unavailable {
+                reason: "search capability missing".into(),
+            })),
+        );
+        assert!(state.notes_library.search_error().is_some());
+        assert_eq!(state.notes_library.visible().len(), 2);
+    }
+
+    /// D1.1: the overlay joins the CloseOverlay ladder (Escape
+    /// closes it) and owns the arrow keys while open — the keyboard
+    /// cursor walks the visible list with wraparound.
+    #[test]
+    fn notes_overlay_joins_the_close_ladder_and_owns_the_arrows() {
+        use keyboard::key;
+        let mut state = shell();
+        step(&mut state, Message::NotesOverlayToggled);
+        step(&mut state, Message::NotesLoaded(Ok(notes_fixture())));
+
+        // The arrows walk the visible list, with wraparound — the
+        // load pre-selected the first row (the preview is live on
+        // open), so down moves to the second.
+        step(&mut state, Message::PaletteMove(1));
+        assert_eq!(state.notes_library.selected_id(), Some("n2"));
+        step(&mut state, Message::PaletteMove(1));
+        assert_eq!(state.notes_library.selected_id(), Some("n1"));
+        step(&mut state, Message::PaletteMove(1));
+        assert_eq!(
+            state.notes_library.selected_id(),
+            Some("n2"),
+            "the cursor wraps past the last row"
+        );
+
+        // Escape closes the overlay — the ladder's notes arm.
+        step(
+            &mut state,
+            map_key_to_message(
+                keyboard::Key::Named(key::Named::Escape),
+                keyboard::Modifiers::empty(),
+            )
+            .expect("Escape maps"),
+        );
+        assert!(!state.notes_open, "Escape closed the notes overlay");
+    }
+
+    /// D1.1: the notes library is keyboard-openable — Ctrl+Shift+N
+    /// from the main shell, no pointer required (the D4.2 pattern).
+    #[test]
+    fn ctrl_shift_n_opens_the_notes_library() {
+        let with_ctrl_shift = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+        let ctrl_only = keyboard::Modifiers::CTRL;
+
+        assert!(
+            matches!(
+                map_key_to_message(keyboard::Key::Character("n".into()), with_ctrl_shift),
+                Some(Message::NotesOverlayToggled)
+            ),
+            "Ctrl+Shift+N opens the notes library"
+        );
+        assert!(
+            matches!(
+                map_key_to_message(keyboard::Key::Character("N".into()), with_ctrl_shift),
+                Some(Message::NotesOverlayToggled)
+            ),
+            "Ctrl+Shift+N opens the notes library (uppercase spelling)"
+        );
+        assert!(
+            map_key_to_message(keyboard::Key::Character("n".into()), ctrl_only).is_none(),
+            "plain Ctrl+N stays unbound"
+        );
+    }
+
+    /// D1.1 acceptance (visual QA): render the real shell view with
+    /// the notes library open — the tiny-skia backend rasterizes the
+    /// same `view` the window runs — and write one PNG per state when
+    /// `SORYN_NOTES_CAPTURE` points at a directory. Without the env
+    /// var the render path still runs (one in-memory frame) so CI
+    /// keeps exercising it; only the write is capture-run-only.
+    #[test]
+    fn notes_library_renders_offscreen() {
+        let capture_dir = std::env::var("SORYN_NOTES_CAPTURE").ok();
+
+        // The populated library: list, selection, and preview live.
+        let mut state = shell();
+        step(&mut state, Message::NotesOverlayToggled);
+        step(&mut state, Message::NotesLoaded(Ok(notes_fixture())));
+        step(&mut state, Message::NoteSelected("n1".into()));
+        let png = first_run_capture_frame(&state);
+        if let Some(dir) = &capture_dir {
+            std::fs::create_dir_all(dir).expect("create capture dir");
+            std::fs::write(format!("{dir}/tc-3-notes-library.png"), &png)
+                .expect("write capture PNG");
+        }
+
+        // The typed degraded state: no store attached.
+        let mut degraded = shell();
+        step(&mut degraded, Message::NotesOverlayToggled);
+        step(
+            &mut degraded,
+            Message::NotesLoaded(Err(BackendError::Unavailable {
+                reason: "notes store not attached to the shell backend".into(),
+            })),
+        );
+        let degraded_png = first_run_capture_frame(&degraded);
+        if let Some(dir) = &capture_dir {
+            std::fs::write(format!("{dir}/tc-4-notes-degraded.png"), &degraded_png)
+                .expect("write capture PNG");
+        }
+        assert!(state.notes_library.selected_note().is_some());
+        assert!(degraded.notes_library.load_error().is_some());
     }
 }
