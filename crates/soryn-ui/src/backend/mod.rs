@@ -758,6 +758,23 @@ pub trait ShellBackend: Send + Sync {
         deleted: crate::view::note_editor::DeletedNote,
     ) -> BackendFuture<crate::view::notes::NoteSummary>;
 
+    /// D1.3 — re-anchor one note with the editor's optimistic
+    /// concurrency: the panel's base `updated_at_ms` is compared to
+    /// the store's copy before anything is written; a mismatch answers
+    /// [`NoteSaveOutcome::Conflict`]. Title, body, tags, and notebook
+    /// are preserved from the store's copy — the anchor is the only
+    /// thing this write touches.
+    fn notes_reanchor(
+        &self,
+        request: crate::view::note_anchor::ReanchorRequest,
+    ) -> BackendFuture<NoteSaveOutcome>;
+
+    /// D1.3 — drain the file-move repair journal (take-semantics:
+    /// each repair surfaces once). Without the store attached the
+    /// answer is the empty journal, not an error — the banner simply
+    /// has nothing to show.
+    fn notes_repairs(&self) -> BackendFuture<Vec<crate::view::notes::AnchorRepairNotice>>;
+
     /// D1.1 — the notes library's full-text search: the same
     /// `search.query` capability the search pane drives, scoped to
     /// the knowledge type (the notes-only filter — `note://` docs are

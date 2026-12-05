@@ -167,6 +167,10 @@ pub struct ShellState {
     /// pattern (`ocr_text_content`): the view-model holds the typed
     /// text, this holds the widget's cursor and selection.
     note_body_content: iced::widget::text_editor::Content,
+    /// D1.3: the anchor panel — re-anchoring the selected note (kind,
+    /// value, transcript offset). `Some` while open; Escape and the
+    /// Cancel button discard the draft (re-anchoring is explicit).
+    note_anchor_panel: Option<crate::view::note_anchor::AnchorPanel>,
     /// 0.4 D7.4: the first-run tour, `Some` while it is open. The
     /// boot snapshot decides (`should_start`): a completed tour never
     /// opens. Dropped on finish or skip — completion persists in the
@@ -244,6 +248,7 @@ impl ShellState {
             notes_open: false,
             note_editor: crate::view::note_editor::NoteEditor::new(),
             note_body_content: iced::widget::text_editor::Content::new(),
+            note_anchor_panel: None,
             // D7.4: the tour starts closed — the boot snapshot's
             // completion flag decides whether it opens at all.
             first_run: None,
@@ -676,6 +681,33 @@ pub enum Message {
     /// D1.2: the restore landed (the undo is spent) or failed typed
     /// (the buffer survives, the button lives).
     NoteRestored(Result<crate::view::notes::NoteSummary, BackendError>),
+    /// D1.3: open the anchor panel on the selected note — re-anchor
+    /// it (kind, value, transcript offset). A no-op without an open
+    /// library selection.
+    NoteAnchorPanelOpened,
+    /// D1.3: the anchor panel's Cancel (or Escape) — the draft is
+    /// discarded, nothing saved.
+    NoteAnchorPanelClosed,
+    /// D1.3: cycle the panel's anchor kind (file → search →
+    /// transcript), the editor's create-time order.
+    NoteAnchorPanelKindCycled,
+    /// D1.3: the panel's anchor value changed (a path or a query,
+    /// per the cycled kind).
+    NoteAnchorPanelValueChanged(String),
+    /// D1.3: the panel's transcript offset draft changed (blank =
+    /// start of the media).
+    NoteAnchorPanelStartMsChanged(String),
+    /// D1.3: the panel's Apply — a validated draft dispatches the
+    /// re-anchor; a draft that fails validation answers typed and
+    /// nothing dispatches.
+    NoteAnchorPanelApplyPressed,
+    /// D1.3: the re-anchor landed — the note as stored, or a typed
+    /// conflict carrying the store's current copy (nothing
+    /// overwritten).
+    NoteAnchorSaved(Result<NoteSaveOutcome, BackendError>),
+    /// D1.3: the store's file-move repair journal landed — the
+    /// banner and row markers surface what moved.
+    NoteRepairsDrained(Result<Vec<crate::view::notes::AnchorRepairNotice>, BackendError>),
     /// D1.1: cycle the anchor-kind filter (all → file → search →
     /// transcript → all).
     NotesAnchorFilterCycled,
@@ -827,8 +859,12 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                 // is the editor's — cancel the armed delete confirm,
                 // then close the editor (a dirty draft dispatches its
                 // save on the way out); only then does the overlay
-                // itself close.
-                if state.note_editor.confirm_delete() {
+                // itself close. D1.3: the anchor panel is the
+                // innermost surface — Escape discards its draft
+                // first.
+                if state.note_anchor_panel.is_some() {
+                    state.note_anchor_panel = None;
+                } else if state.note_editor.confirm_delete() {
                     state.note_editor.cancel_delete();
                 } else if state.note_editor.is_open() {
                     if let Some(save) = state.note_editor.close() {
@@ -2332,6 +2368,9 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                 let backend = Arc::clone(&state.backend);
                 Task::batch([
                     Task::perform(backend.notes_list(), Message::NotesLoaded),
+                    // D1.3: surface the moves that landed while the
+                    // overlay was closed — the repair banner's source.
+                    Task::perform(backend.notes_repairs(), Message::NoteRepairsDrained),
                     // Keyboard-first: the search box is focused on
                     // open, the palette's pattern.
                     text_input::focus::<Message>(NOTES_SEARCH_INPUT_ID).map(|_| Message::Noop),
@@ -2496,6 +2535,82 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                 Task::none()
             }
         },
+
+        // ── D1.3: anchor management — the panel and the repairs ────
+        Message::NoteAnchorPanelOpened => {
+            if state.note_editor.is_open() {
+                return Task::none(); // the editor owns the right pane
+            }
+            if let Some(note) = state.notes_library.selected_note() {
+                state.note_anchor_panel =
+                    Some(crate::view::note_anchor::AnchorPanel::open_for(note));
+            }
+            Task::none()
+        }
+        Message::NoteAnchorPanelClosed => {
+            if let Some(panel) = state.note_anchor_panel.as_mut() {
+                panel.close();
+            }
+            state.note_anchor_panel = None;
+            Task::none()
+        }
+        Message::NoteAnchorPanelKindCycled => {
+            if let Some(panel) = state.note_anchor_panel.as_mut() {
+                panel.kind_cycled();
+            }
+            Task::none()
+        }
+        Message::NoteAnchorPanelValueChanged(value) => {
+            if let Some(panel) = state.note_anchor_panel.as_mut() {
+                panel.value_changed(value);
+            }
+            Task::none()
+        }
+        Message::NoteAnchorPanelStartMsChanged(draft) => {
+            if let Some(panel) = state.note_anchor_panel.as_mut() {
+                panel.start_ms_changed(draft);
+            }
+            Task::none()
+        }
+        Message::NoteAnchorPanelApplyPressed => match state.note_anchor_panel.as_mut() {
+            Some(panel) => match panel.dispatch() {
+                Some(request) => {
+                    let backend = Arc::clone(&state.backend);
+                    Task::perform(backend.notes_reanchor(request), Message::NoteAnchorSaved)
+                }
+                None => Task::none(), // the typed reason renders inline
+            },
+            None => Task::none(),
+        },
+        Message::NoteAnchorSaved(result) => match result {
+            Ok(NoteSaveOutcome::Saved(note)) => {
+                if let Some(panel) = state.note_anchor_panel.as_mut() {
+                    panel.saved(&note);
+                }
+                refresh_notes_list(state)
+            }
+            Ok(NoteSaveOutcome::Conflict(theirs)) => {
+                if let Some(panel) = state.note_anchor_panel.as_mut() {
+                    panel.failed(format!(
+                        "the note changed since you opened the panel — it is now anchored to {} (re-open the panel to try again)",
+                        theirs.anchor_label
+                    ));
+                }
+                Task::none()
+            }
+            Err(error) => {
+                if let Some(panel) = state.note_anchor_panel.as_mut() {
+                    panel.failed(error.to_string());
+                }
+                Task::none()
+            }
+        },
+        Message::NoteRepairsDrained(result) => {
+            if let Ok(repairs) = result {
+                state.notes_library.repairs_landed(repairs);
+            }
+            Task::none()
+        }
 
         // D4.3: the transcribe surface. The media file is picked by
         // path only — the bytes flow through the capability (the
@@ -4600,6 +4715,27 @@ fn notes_overlay(state: &ShellState) -> Element<'_, Message> {
         );
     }
 
+    // D1.3: the repair banner — every file-move repair the journal
+    // surfaced this session, oldest first. The note's anchor in the
+    // list and preview is already the new path (the store retargeted
+    // it); the banner names both paths so the move is never silent.
+    if !library.repairs().is_empty() {
+        let mut banner = column![].spacing(2);
+        for repair in library.repairs() {
+            banner = banner.push(
+                text(format!(
+                    "Anchor repaired: {} moved — {} → {}",
+                    repair.note_title, repair.from_label, repair.to_label
+                ))
+                .size(12)
+                .style(|_| text::Style {
+                    color: Some(ACCENT),
+                }),
+            );
+        }
+        body = body.push(banner);
+    }
+
     // Two panes: the list (every visible note, cursor-highlighted)
     // and the selected note's preview.
     let mut list = column![].spacing(4);
@@ -4614,6 +4750,23 @@ fn notes_overlay(state: &ShellState) -> Element<'_, Message> {
     for note in &visible {
         let selected = library.selected_id() == Some(note.id.as_str());
         let marker = if selected { "▸ " } else { "  " };
+        // D1.3: a moved note's row names the repair — the anchor is
+        // the new path; the meta line shows where it came from.
+        let meta = match library.repair_for(&note.id) {
+            Some(repair) => format!(
+                "{} · {} · moved from {} · updated {}",
+                note.anchor_kind.label(),
+                crate::view::notes::anchor_display(note),
+                repair.from_label,
+                crate::view::notes::date_label(note.updated_at_ms),
+            ),
+            None => format!(
+                "{} · {} · updated {}",
+                note.anchor_kind.label(),
+                crate::view::notes::anchor_display(note),
+                crate::view::notes::date_label(note.updated_at_ms),
+            ),
+        };
         list = list.push(
             button(
                 column![
@@ -4622,14 +4775,9 @@ fn notes_overlay(state: &ShellState) -> Element<'_, Message> {
                         .style(move |_| text::Style {
                             color: Some(if selected { ACCENT } else { INK }),
                         }),
-                    text(format!(
-                        "{} · {} · updated {}",
-                        note.anchor_kind.label(),
-                        note.anchor_label,
-                        crate::view::notes::date_label(note.updated_at_ms),
-                    ))
-                    .size(11)
-                    .style(|_| text::Style { color: Some(MUTED) }),
+                    text(meta)
+                        .size(11)
+                        .style(|_| text::Style { color: Some(MUTED) }),
                 ]
                 .spacing(2),
             )
@@ -4650,7 +4798,7 @@ fn notes_overlay(state: &ShellState) -> Element<'_, Message> {
                 text(format!(
                     "Anchored to {} · {} | created {} · updated {} | id {}",
                     note.anchor_kind.label(),
-                    note.anchor_label,
+                    crate::view::notes::anchor_display(note),
                     crate::view::notes::date_label(note.created_at_ms),
                     crate::view::notes::date_label(note.updated_at_ms),
                     note.id,
@@ -4673,14 +4821,72 @@ fn notes_overlay(state: &ShellState) -> Element<'_, Message> {
             // D1.2: edit opens the editor in this pane's slot (the
             // dedicated pane, not an in-place mutation of the
             // preview); delete is the editor's once-asked flow.
+            // D1.3: Anchor… opens the re-anchor panel below.
             preview = preview.push(
-                row![button(text("Edit").style(|_| text::Style {
-                    color: Some(ACCENT)
-                }))
-                .on_press(Message::NoteEditStarted)
-                .padding(6),]
+                row![
+                    button(text("Edit").style(|_| text::Style {
+                        color: Some(ACCENT)
+                    }))
+                    .on_press(Message::NoteEditStarted)
+                    .padding(6),
+                    button(text("Anchor…").style(|_| text::Style {
+                        color: Some(ACCENT)
+                    }))
+                    .on_press(Message::NoteAnchorPanelOpened)
+                    .padding(6),
+                ]
                 .spacing(8),
             );
+            // D1.3: the anchor panel — kind, value, and (transcripts)
+            // the offset, the typed error inline. Apply is explicit;
+            // Escape and Cancel discard the draft.
+            if let Some(panel) = state.note_anchor_panel.as_ref() {
+                preview = preview.push(
+                    text("Re-anchor this note")
+                        .size(13)
+                        .style(|_| text::Style { color: Some(MUTED) }),
+                );
+                preview = preview.push(
+                    button(
+                        text(format!("Kind: {}", panel.kind().label()))
+                            .style(|_| text::Style { color: Some(INK) }),
+                    )
+                    .on_press(Message::NoteAnchorPanelKindCycled)
+                    .padding(6),
+                );
+                preview = preview.push(
+                    text_input("Path or query", panel.value())
+                        .on_input(Message::NoteAnchorPanelValueChanged)
+                        .padding(6),
+                );
+                if panel.kind() == crate::view::notes::NoteAnchorKind::Transcript {
+                    preview = preview.push(
+                        text_input("Start offset in ms (blank = start)", panel.start_ms_draft())
+                            .on_input(Message::NoteAnchorPanelStartMsChanged)
+                            .padding(6),
+                    );
+                }
+                if let Some(error) = panel.error() {
+                    preview = preview.push(
+                        text(error.to_string())
+                            .size(12)
+                            .style(|_| text::Style { color: Some(ERROR) }),
+                    );
+                }
+                preview = preview.push(
+                    row![
+                        button(text("Apply").style(|_| text::Style {
+                            color: Some(ACCENT)
+                        }))
+                        .on_press(Message::NoteAnchorPanelApplyPressed)
+                        .padding(6),
+                        button(text("Cancel").style(|_| text::Style { color: Some(INK) }))
+                            .on_press(Message::NoteAnchorPanelClosed)
+                            .padding(6),
+                    ]
+                    .spacing(8),
+                );
+            }
         }
         None => {
             preview = preview.push(
@@ -6565,6 +6771,64 @@ mod tests {
         crate::capture::encode_png(&frame).expect("encode capture PNG")
     }
 
+    /// D1.3: the anchor surfaces render offscreen — the same
+    /// convention as the first-run capture: the tiny-skia backend
+    /// drives the real `view`, and the PNGs are written only when
+    /// `SORYN_NOTES_CAPTURE` points at a directory (the render still
+    /// runs in CI; only the write is capture-run-only).
+    #[test]
+    fn notes_anchor_surfaces_render_offscreen() {
+        let capture_dir = std::env::var("SORYN_NOTES_CAPTURE").ok();
+
+        // tc-1: the repair surface — banner line plus the moved
+        // note's row marker, over a selected note with its anchor.
+        let mut moved = shell();
+        step(&mut moved, Message::NotesOverlayToggled);
+        step(&mut moved, Message::NotesLoaded(Ok(notes_fixture())));
+        step(
+            &mut moved,
+            Message::NoteRepairsDrained(Ok(vec![crate::view::notes::AnchorRepairNotice {
+                note_id: "n1".into(),
+                note_title: "Invoice follow-up".into(),
+                from_label: "~/scans/invoice.pdf".into(),
+                to_label: "~/2026/invoice.pdf".into(),
+                at_ms: 1_700_000_030_000,
+            }])),
+        );
+        step(&mut moved, Message::NoteSelected("n1".into()));
+
+        // tc-2: the re-anchor panel open mid-edit — kind cycled to
+        // transcript so the offset field renders, the typed error
+        // slot empty (a clean draft).
+        let mut panel = shell();
+        step(&mut panel, Message::NotesOverlayToggled);
+        step(&mut panel, Message::NotesLoaded(Ok(notes_fixture())));
+        step(&mut panel, Message::NoteSelected("n1".into()));
+        step(&mut panel, Message::NoteAnchorPanelOpened);
+        step(&mut panel, Message::NoteAnchorPanelKindCycled);
+        step(&mut panel, Message::NoteAnchorPanelKindCycled);
+        step(
+            &mut panel,
+            Message::NoteAnchorPanelValueChanged("~/media/interview.wav".into()),
+        );
+        step(
+            &mut panel,
+            Message::NoteAnchorPanelStartMsChanged("90_000".into()),
+        );
+
+        for (name, state) in [
+            ("tc-1-repair-banner", &moved),
+            ("tc-2-reanchor-panel", &panel),
+        ] {
+            let png = first_run_capture_frame(state);
+            if let Some(dir) = &capture_dir {
+                std::fs::create_dir_all(dir).expect("create capture dir");
+                let path = format!("{dir}/{name}.png");
+                std::fs::write(&path, &png).expect("write capture PNG");
+            }
+        }
+    }
+
     /// D6.4: the analytics row is the shell's own in-memory state —
     /// its clear press drops every recorded usage event synchronously
     /// (no backend round-trip) and records the outcome.
@@ -7843,6 +8107,7 @@ mod tests {
                 tags: vec!["invoices".into()],
                 anchor_kind: crate::view::notes::NoteAnchorKind::File,
                 anchor_label: "~/scans/invoice.pdf".into(),
+                anchor_start_ms: None,
                 created_at_ms: 1_700_000_000_000,
                 updated_at_ms: 1_700_000_010_000,
             },
@@ -7852,7 +8117,8 @@ mod tests {
                 body: "weekly notes".into(),
                 tags: Vec::new(),
                 anchor_kind: crate::view::notes::NoteAnchorKind::Transcript,
-                anchor_label: "~/media/interview.wav @ 90000 ms".into(),
+                anchor_label: "~/media/interview.wav".into(),
+                anchor_start_ms: Some(90_000),
                 created_at_ms: 1_700_000_100_000,
                 updated_at_ms: 1_700_000_001_000,
             },
@@ -7885,7 +8151,14 @@ mod tests {
             visible[1].anchor_kind,
             crate::view::notes::NoteAnchorKind::Transcript
         );
-        assert_eq!(visible[1].anchor_label, "~/media/interview.wav @ 90000 ms");
+        assert_eq!(visible[1].anchor_label, "~/media/interview.wav");
+        assert_eq!(visible[1].anchor_start_ms, Some(90_000));
+        // The decorated transcript text is render-time: the display
+        // helper composes the raw label with the offset.
+        assert_eq!(
+            crate::view::notes::anchor_display(visible[1]),
+            "~/media/interview.wav @ 90000 ms"
+        );
         assert_eq!(visible[1].title, "Standup");
         assert_eq!(visible[1].created_at_ms, 1_700_000_100_000);
         assert_eq!(visible[1].updated_at_ms, 1_700_000_001_000);
@@ -8050,6 +8323,7 @@ mod tests {
             tags: vec!["invoices".into()],
             anchor_kind: crate::view::notes::NoteAnchorKind::File,
             anchor_label: "~/scans/invoice.pdf".into(),
+            anchor_start_ms: None,
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_000,
         };
@@ -8210,6 +8484,133 @@ mod tests {
         );
         assert!(state.notes_library.search_error().is_some());
         assert_eq!(state.notes_library.visible().len(), 2);
+    }
+
+    /// D1.3 (state-dump): the re-anchor flow at the shell — the
+    /// panel opens on the selected note pre-filled with its current
+    /// anchor, edits mark it dirty, Apply dispatches (the backend
+    /// call is the store's concurrency-checked update), and the
+    /// landing moves the panel's base to the stored note. Escape
+    /// discards the draft before the overlay itself closes.
+    #[test]
+    fn reanchor_panel_walks_open_edit_apply_and_lands() {
+        let mut state = shell();
+        step(&mut state, Message::NotesOverlayToggled);
+        step(&mut state, Message::NotesLoaded(Ok(notes_fixture())));
+        step(&mut state, Message::NoteSelected("n1".into()));
+        assert!(state.note_anchor_panel.is_none());
+
+        // Open: the draft starts as the note's current anchor.
+        step(&mut state, Message::NoteAnchorPanelOpened);
+        let panel = state.note_anchor_panel.as_ref().expect("panel open");
+        assert_eq!(panel.note_id(), "n1");
+        assert_eq!(panel.value(), "~/scans/invoice.pdf");
+        assert!(!panel.is_dirty());
+
+        // Edit: re-anchor to a search query.
+        step(
+            &mut state,
+            Message::NoteAnchorPanelValueChanged("invoice total".into()),
+        );
+        step(&mut state, Message::NoteAnchorPanelKindCycled); // file → search
+        assert!(state
+            .note_anchor_panel
+            .as_ref()
+            .is_some_and(|p| p.is_dirty()));
+
+        // Escape discards the draft, the overlay stays.
+        step(&mut state, Message::CloseOverlay);
+        assert!(state.note_anchor_panel.is_none());
+        assert!(state.notes_open, "only the panel closed");
+
+        // Re-open, edit again, apply — the request is in flight.
+        step(&mut state, Message::NoteAnchorPanelOpened);
+        step(&mut state, Message::NoteAnchorPanelKindCycled); // file → search
+        step(
+            &mut state,
+            Message::NoteAnchorPanelValueChanged("invoice total".into()),
+        );
+        step(&mut state, Message::NoteAnchorPanelApplyPressed);
+        assert!(state
+            .note_anchor_panel
+            .as_ref()
+            .is_some_and(crate::view::note_anchor::AnchorPanel::is_saving));
+
+        // The re-anchor lands: the stored note (later stamp, new
+        // anchor) resolves the draft and refreshes the list.
+        let stored = crate::view::notes::NoteSummary {
+            anchor_kind: crate::view::notes::NoteAnchorKind::Search,
+            anchor_label: "invoice total".into(),
+            anchor_start_ms: None,
+            updated_at_ms: 1_700_000_020_000,
+            ..notes_fixture().remove(0)
+        };
+        step(
+            &mut state,
+            Message::NoteAnchorSaved(Ok(NoteSaveOutcome::Saved(stored))),
+        );
+        let panel = state.note_anchor_panel.as_ref().expect("still open");
+        assert!(!panel.is_saving());
+        assert!(!panel.is_dirty(), "the draft matches what was stored");
+        assert!(panel.error().is_none());
+    }
+
+    /// D1.3 (state-dump): a failed re-anchor answers typed — the
+    /// reason renders, the draft survives for the retry — and a
+    /// drained repair journal marks the moved note across list
+    /// refreshes (the banner's state, never a silent dangling
+    /// anchor).
+    #[test]
+    fn reanchor_failure_and_repair_markers_survive_refresh() {
+        let mut state = shell();
+        step(&mut state, Message::NotesOverlayToggled);
+        step(&mut state, Message::NotesLoaded(Ok(notes_fixture())));
+        step(&mut state, Message::NoteSelected("n1".into()));
+        step(&mut state, Message::NoteAnchorPanelOpened);
+        step(
+            &mut state,
+            Message::NoteAnchorPanelValueChanged("~/2026/invoice.pdf".into()),
+        );
+        step(&mut state, Message::NoteAnchorPanelApplyPressed);
+
+        // A typed failure: the reason lands in the panel, the draft
+        // stays dirty for the retry.
+        step(
+            &mut state,
+            Message::NoteAnchorSaved(Err(BackendError::CapabilityFailed {
+                capability: "notes.manage".into(),
+                message: "registry down".into(),
+            })),
+        );
+        let panel = state.note_anchor_panel.as_ref().expect("panel open");
+        assert_eq!(
+            panel.error(),
+            Some("capability 'notes.manage' failed: registry down"),
+            "the backend's typed failure reaches the panel verbatim"
+        );
+        assert!(panel.is_dirty());
+
+        // The move's repair journal lands: the note is marked.
+        step(
+            &mut state,
+            Message::NoteRepairsDrained(Ok(vec![crate::view::notes::AnchorRepairNotice {
+                note_id: "n1".into(),
+                note_title: "Invoice follow-up".into(),
+                from_label: "~/scans/invoice.pdf".into(),
+                to_label: "~/2026/invoice.pdf".into(),
+                at_ms: 1_700_000_030_000,
+            }])),
+        );
+        assert!(state.notes_library.repair_for("n1").is_some());
+
+        // A list refresh (an edit's reload) keeps the marker — the
+        // repair surface outlives reloads within the session.
+        step(&mut state, Message::NotesLoaded(Ok(notes_fixture())));
+        let marked = state
+            .notes_library
+            .repair_for("n1")
+            .expect("the marker survives the refresh");
+        assert_eq!(marked.to_label, "~/2026/invoice.pdf");
     }
 
     /// D1.1: the overlay joins the CloseOverlay ladder (Escape
