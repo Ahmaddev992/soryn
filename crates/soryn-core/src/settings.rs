@@ -56,6 +56,7 @@ impl Default for Settings {
             theme: String::new(),
             saved_searches: Vec::new(),
             indexed_folders: Vec::new(),
+            quick_action_pins: Vec::new(),
         }
     }
 }
@@ -123,6 +124,13 @@ pub struct Settings {
     /// status is overwritten at the next scan, not trusted).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     indexed_folders: Vec<IndexedFolder>,
+    /// Pinned quick actions (D4.4): capability ids the user pinned to
+    /// the palette's quick-action row, in pin order — re-pinning moves
+    /// a pin to the end. Machine-local like every setting here; capped
+    /// at [`QUICK_ACTION_PINS_CAP`] so the palette row cannot grow
+    /// unbounded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    quick_action_pins: Vec<String>,
 }
 
 /// One saved search (D7.2): a named query plus its scoped filters.
@@ -391,6 +399,65 @@ impl Settings {
         &self.indexed_folders
     }
 
+    /// The pinned quick actions (D4.4), in pin order (oldest first).
+    pub fn quick_action_pins(&self) -> &[String] {
+        &self.quick_action_pins
+    }
+
+    /// Pin a capability to the quick-action row in memory;
+    /// [`SettingsStore::update`] persists it. The id is trimmed and
+    /// must be non-empty; pinning an already-pinned id moves it to the
+    /// end (a re-pin is a refresh, not a duplicate). The list is
+    /// capped at [`QUICK_ACTION_PINS_CAP`]; pinning beyond the cap
+    /// drops the oldest entry.
+    pub fn pin_quick_action(&mut self, capability: &str) -> Result<(), SettingsError> {
+        let id = capability.trim();
+        if id.is_empty() {
+            return Err(SettingsError::InvalidQuickAction(
+                "quick-action pin needs a capability id".into(),
+            ));
+        }
+        self.quick_action_pins.retain(|existing| existing != id);
+        self.quick_action_pins.push(id.to_string());
+        if self.quick_action_pins.len() > QUICK_ACTION_PINS_CAP {
+            let overflow = self.quick_action_pins.len() - QUICK_ACTION_PINS_CAP;
+            self.quick_action_pins.drain(..overflow);
+        }
+        Ok(())
+    }
+
+    /// Unpin a capability from the quick-action row. Returns whether a
+    /// pin was removed — unpinning an unknown id is a no-op, not an
+    /// error (the toggle is idempotent by design).
+    pub fn unpin_quick_action(&mut self, capability: &str) -> bool {
+        let id = capability.trim();
+        let before = self.quick_action_pins.len();
+        self.quick_action_pins.retain(|existing| existing != id);
+        self.quick_action_pins.len() != before
+    }
+
+    /// Replace the whole pin list in memory; [`SettingsStore::update`]
+    /// persists it. Each id is validated like [`Self::pin_quick_action`]
+    /// (trimmed, non-empty, deduped, capped) — the whole list is
+    /// rejected when any id is invalid, so a half-written row can
+    /// never persist.
+    pub fn set_quick_action_pins(&mut self, pins: Vec<String>) -> Result<(), SettingsError> {
+        let mut next = Vec::new();
+        for pin in pins {
+            let id = pin.trim();
+            if id.is_empty() {
+                return Err(SettingsError::InvalidQuickAction(
+                    "quick-action pin needs a capability id".into(),
+                ));
+            }
+            next.retain(|existing: &String| existing != id);
+            next.push(id.to_string());
+        }
+        next.truncate(QUICK_ACTION_PINS_CAP);
+        self.quick_action_pins = next;
+        Ok(())
+    }
+
     /// Add an indexed folder in memory; [`SettingsStore::update`]
     /// persists it. The path is trimmed and must be non-empty; a
     /// duplicate add is a typed error (the caller re-scans instead of
@@ -518,6 +585,10 @@ fn is_true(value: &bool) -> bool {
 /// `[settings]` section stays bounded no matter how much it is used.
 pub const SAVED_SEARCHES_CAP: usize = 20;
 
+/// The quick-action pin cap (D4.4): the palette's quick-action row
+/// stays one row — pins beyond the cap drop the oldest.
+pub const QUICK_ACTION_PINS_CAP: usize = 6;
+
 /// File-backed settings store: loads `[settings]` from `soryn.toml`,
 /// applies the env override, and saves changes back without disturbing
 /// the `[models]` section or any comments in the file (round-trip
@@ -644,6 +715,9 @@ pub enum SettingsError {
     /// the list.
     #[error("invalid indexed folder: {0}")]
     InvalidFolder(String),
+    /// A quick-action pin was invalid: a blank capability id.
+    #[error("invalid quick-action pin: {0}")]
+    InvalidQuickAction(String),
 }
 
 #[cfg(test)]
@@ -1014,5 +1088,65 @@ mod tests {
         assert!(!reloaded.remove_indexed_folder("/home/user/scans"));
         assert_eq!(reloaded.indexed_folders().len(), 1);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn quick_action_pins_round_trip_across_restart() {
+        let path = tmp_path("soryn-settings-pins");
+        std::fs::remove_file(&path).ok();
+        let mut settings = load_settings_file(&path).expect("absent file is defaults");
+        assert!(
+            settings.quick_action_pins().is_empty(),
+            "zero-config install has no pins"
+        );
+
+        settings.pin_quick_action("search.query").expect("pin");
+        settings.pin_quick_action("chat.respond").expect("pin");
+        // A blank id is a typed error, never a silent empty pin.
+        assert!(matches!(
+            settings.pin_quick_action("   "),
+            Err(SettingsError::InvalidQuickAction(_))
+        ));
+        // Re-pinning refreshes order (moves to the end), not a duplicate.
+        settings.pin_quick_action(" search.query ").expect("re-pin");
+        assert_eq!(
+            settings.quick_action_pins(),
+            ["chat.respond", "search.query"]
+        );
+
+        save_settings_file(&path, settings).expect("save");
+
+        // Restart: a fresh store reads the same pins back in order.
+        let mut reloaded = load_settings_file(&path).expect("re-parse");
+        assert_eq!(
+            reloaded.quick_action_pins(),
+            ["chat.respond", "search.query"]
+        );
+
+        // Unpin is exact-match and idempotent.
+        assert!(reloaded.unpin_quick_action("chat.respond"));
+        assert!(!reloaded.unpin_quick_action("chat.respond"));
+        assert_eq!(reloaded.quick_action_pins(), ["search.query"]);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn quick_action_pins_capped_oldest_drops_first() {
+        let mut settings = Settings::default();
+        for index in 0..QUICK_ACTION_PINS_CAP + 2 {
+            settings
+                .pin_quick_action(&format!("cap.test{index}"))
+                .expect("pin");
+        }
+        assert_eq!(settings.quick_action_pins().len(), QUICK_ACTION_PINS_CAP);
+        assert_eq!(
+            settings.quick_action_pins()[0],
+            "cap.test2",
+            "the two oldest pins dropped"
+        );
+        assert_eq!(
+            settings.quick_action_pins().last(),
+            Some(&"cap.test7".to_string())
+        );
     }
 }

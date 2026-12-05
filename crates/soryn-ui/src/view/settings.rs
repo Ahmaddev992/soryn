@@ -140,6 +140,10 @@ pub struct SettingsSnapshot {
     /// Whether session usage recording is on (the analytics-privacy
     /// stop's state). Default ON.
     pub usage_recording: bool,
+    /// The palette's pinned quick actions (D4.4): capability ids in
+    /// pin order, restored at boot so pins survive restart. Empty is
+    /// the no-pins state.
+    pub quick_action_pins: Vec<String>,
     /// Whether a lab sidecar endpoint is configured (env only — the
     /// lab reads `SORYN_LAB_ENDPOINT` at assembly).
     pub lab_endpoint_configured: bool,
@@ -375,6 +379,7 @@ mod tests {
             checkout_configured: false,
             catalog_url: Some("https://catalog.example.test/catalog.json".to_string()),
             usage_recording: false,
+            quick_action_pins: Vec::new(),
             lab_endpoint_configured: false,
             folders: Vec::new(),
             audit: Vec::new(),
@@ -404,6 +409,7 @@ mod tests {
             checkout_configured: false,
             catalog_url: None,
             usage_recording: true,
+            quick_action_pins: Vec::new(),
             lab_endpoint_configured: false,
             folders: Vec::new(),
             audit: rows.clone(),
