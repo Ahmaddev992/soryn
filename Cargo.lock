@@ -5800,6 +5800,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "soryn-egress"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "soryn-fsevents"
 version = "0.1.0"
 dependencies = [
@@ -5822,6 +5829,7 @@ dependencies = [
  "memmap2",
  "prost",
  "sha2",
+ "soryn-egress",
  "thiserror 1.0.69",
  "tokio",
  "tokio-stream",
@@ -5839,6 +5847,7 @@ dependencies = [
  "prost",
  "serde_json",
  "soryn-core",
+ "soryn-egress",
  "soryn-ipc",
  "thiserror 1.0.69",
  "tokio",
@@ -5913,6 +5922,7 @@ dependencies = [
  "soryn-ai",
  "soryn-automation",
  "soryn-core",
+ "soryn-egress",
  "soryn-fsevents",
  "soryn-lab",
  "soryn-native",

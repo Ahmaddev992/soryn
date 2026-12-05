@@ -1,0 +1,17 @@
+[package]
+name = "soryn-egress"
+description = "SORYN egress guard (D6.5): the network tripwire behind the first-class egress audit suite — zero dependencies by design"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+# Deliberately empty: the guard sits in the trust core, so it links
+# nothing. Any crate that can dial (soryn-lab, soryn-ipc) depends on
+# this one; the audit suite arms it.
+[dependencies]
+
+[dev-dependencies]
+# The funnel-acceptance tests are async (they mirror the transports'
+# own tokio dial paths).
+tokio.workspace = true

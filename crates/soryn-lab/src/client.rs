@@ -156,6 +156,17 @@ pub fn connect_channel(
     match endpoint {
         SidecarEndpoint::UnixSocket(path) => Box::pin(async move { lazy_uds_channel(path) }),
         SidecarEndpoint::Tcp(addr) => Box::pin(async move {
+            // D6.5: the guarded dial funnel — an armed egress audit
+            // refuses and records any non-local endpoint here, before
+            // the socket exists. Loopback TCP (the Julia sidecar's
+            // documented local transport) passes.
+            let (host, port) = (addr.ip().to_string(), addr.port());
+            if let soryn_egress::DialDecision::Refused = soryn_egress::guarded_dial(&host, port) {
+                return Err(LabError::connect(
+                    addr,
+                    "egress audit: non-local dial refused (D6.5)",
+                ));
+            }
             let uri = format!("http://{addr}");
             Endpoint::from_shared(uri)
                 .map_err(|e| LabError::connect(addr, e))?
