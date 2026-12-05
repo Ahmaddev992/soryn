@@ -40,6 +40,9 @@ pub enum SettingsSection {
     /// sidecar registers behind (unset is the honest unavailable state,
     /// not an error).
     LabEndpoint,
+    /// Index health (D2.4) — the indexer's own counters, the recent
+    /// error ring, and the one-command full reindex with progress.
+    IndexHealth,
     /// Backup & migration (D9.2) — signed export/import of the local
     /// settings file.
     Backup,
@@ -62,7 +65,7 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// Every section, in display/index order.
-    pub const ALL: [SettingsSection; 11] = [
+    pub const ALL: [SettingsSection; 12] = [
         SettingsSection::TierUpgrade,
         SettingsSection::Catalog,
         SettingsSection::Presets,
@@ -70,13 +73,14 @@ impl SettingsSection {
         SettingsSection::Folders,
         SettingsSection::Capabilities,
         SettingsSection::LabEndpoint,
+        SettingsSection::IndexHealth,
         SettingsSection::Backup,
         SettingsSection::AutomationAudit,
         SettingsSection::PermissionGrants,
         SettingsSection::Privacy,
     ];
 
-    /// The section's index label as the view renders it (`1.` … `10.`).
+    /// The section's index label as the view renders it (`1.` … `12.`).
     pub fn index_number(self) -> usize {
         Self::ALL
             .iter()
@@ -94,6 +98,7 @@ impl SettingsSection {
             SettingsSection::AnalyticsPrivacy => "Analytics privacy",
             SettingsSection::Folders => "Indexed folders",
             SettingsSection::LabEndpoint => "Lab endpoint",
+            SettingsSection::IndexHealth => "Index health",
             SettingsSection::Backup => "Backup & migration",
             SettingsSection::AutomationAudit => "Automation audit",
             SettingsSection::PermissionGrants => "Permissions",
@@ -113,6 +118,7 @@ impl SettingsSection {
             SettingsSection::AnalyticsPrivacy => "SORYN_USAGE_OFF=1 stops usage recording for the run, file or no file",
             SettingsSection::Folders => "SORYN_CONFIG moves the whole soryn.toml (the indexed-folder list lives in its [settings] section)",
             SettingsSection::LabEndpoint => "SORYN_LAB_ENDPOINT configures the lab sidecar (unix socket path or host:port); unset is the honest unavailable state",
+            SettingsSection::IndexHealth => "The index lives in SORYN_INDEX_DIR (else beside soryn.toml); no env override — the health read is the indexer's own state, and the reindex runs through the index.reindex capability",
             SettingsSection::Backup => "SORYN_CONFIG moves the settings file and the machine-local export key together; SORYN_LICENSE_PUBKEY stays license-side and is never read here",
             SettingsSection::AutomationAudit => "SORYN_CONFIG moves the whole soryn.toml and the machine-local audit log beside it (the trail lives in automations/audit.jsonl)",
             SettingsSection::PermissionGrants => "SORYN_CONFIG moves the whole soryn.toml (the grant list lives in its [settings] section); grants never ride the signed export",
@@ -139,6 +145,9 @@ impl SettingsSection {
             }
             SettingsSection::LabEndpoint => {
                 "lab sidecar configuration: analytics pipelines register behind the endpoint"
+            }
+            SettingsSection::IndexHealth => {
+                "index health panel: document count, pending queue, last update, errors, one-command reindex"
             }
             SettingsSection::Backup => "signed export/import of this machine's settings (no cloud)",
             SettingsSection::AutomationAudit => {
@@ -294,6 +303,50 @@ pub enum PrivacyClearState {
     Failed(String),
 }
 
+/// The index health panel's data (D2.4), read from the backend — the
+/// indexer's own counters, not a re-derivation. Rendered verbatim by
+/// the section body.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IndexHealthSnapshot {
+    /// Currently indexed documents.
+    pub document_count: u64,
+    /// Ingested-but-not-yet-embedded documents.
+    pub pending_count: u64,
+    /// Unix seconds of the last completed index write, `None` on a
+    /// never-touched index (the honest fresh-install state).
+    pub last_update_unix: Option<i64>,
+    /// Recent indexing errors, oldest first.
+    pub errors: Vec<IndexErrorLine>,
+}
+
+/// One rendered error line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexErrorLine {
+    pub source: String,
+    pub message: String,
+    pub at_unix: i64,
+}
+
+/// The reindex action's UI state (D2.4): idle, running with live
+/// progress, or the terminal outcome — completed or cancelled with the
+/// count actually built. A failure carries the typed reason.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ReindexUiState {
+    /// Nothing attempted (or the section was reopened).
+    #[default]
+    Idle,
+    /// A run is in progress: `processed` of `total` documents built.
+    Running { processed: u64, total: u64 },
+    /// The run completed: the corpus now holds `documents` documents.
+    Completed { documents: u64 },
+    /// The run was cancelled mid-build: the live index was untouched
+    /// (the engine's contract) and still holds what it held before.
+    Cancelled { documents: u64 },
+    /// The run failed typed (plan enumeration, transport). The live
+    /// index is untouched here too.
+    Failed(String),
+}
+
 /// The signed transfer's last outcome (D9.2). Each state maps to a
 /// visible line in the Backup section; nothing here applies bytes —
 /// verification and application live in soryn-core and the bridge.
@@ -319,8 +372,8 @@ pub enum TransferState {
 }
 
 /// The settings view's state: open/closed, the active section, the
-/// snapshot the sections render, the transfer state, and the folder
-/// section's draft state (D2.3).
+/// snapshot the sections render, the transfer state, the folder
+/// section's draft state (D2.3), and the D2.4 index-health state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SettingsView {
     open: bool,
@@ -348,6 +401,11 @@ pub struct SettingsView {
     /// view, not the snapshot — it is the outcome of a press this
     /// session, not backend state.
     privacy_clear: PrivacyClearState,
+    /// The index-health section's data and reindex action state
+    /// (D2.4). `None` until the first backend read lands — the honest
+    /// loading state, same rule as the settings snapshot.
+    health: Option<IndexHealthSnapshot>,
+    reindex: ReindexUiState,
 }
 
 impl SettingsView {
@@ -514,6 +572,52 @@ impl SettingsView {
     pub fn privacy_clear_finished(&mut self, state: PrivacyClearState) {
         self.privacy_clear = state;
     }
+
+    // -- D2.4: the index-health section ----------------------------------
+
+    /// The index-health read landed.
+    pub fn health_loaded(&mut self, health: IndexHealthSnapshot) {
+        self.health = Some(health);
+    }
+
+    /// The health data the section renders, if a read has landed.
+    pub fn health(&self) -> Option<&IndexHealthSnapshot> {
+        self.health.as_ref()
+    }
+
+    /// The reindex action's state.
+    pub fn reindex(&self) -> &ReindexUiState {
+        &self.reindex
+    }
+
+    /// A reindex run started (the user pressed Rebuild).
+    pub fn reindex_started(&mut self) {
+        self.reindex = ReindexUiState::Running {
+            processed: 0,
+            total: 0,
+        };
+    }
+
+    /// A progress chunk landed: `processed` of `total`.
+    pub fn reindex_progress(&mut self, processed: u64, total: u64) {
+        self.reindex = ReindexUiState::Running { processed, total };
+    }
+
+    /// The run finished: completed or cancelled, with the count
+    /// actually built.
+    pub fn reindex_finished(&mut self, cancelled: bool, documents: u64) {
+        self.reindex = if cancelled {
+            ReindexUiState::Cancelled { documents }
+        } else {
+            ReindexUiState::Completed { documents }
+        };
+    }
+
+    /// The run failed typed; the reason renders and the live index is
+    /// untouched.
+    pub fn reindex_failed(&mut self, reason: String) {
+        self.reindex = ReindexUiState::Failed(reason);
+    }
 }
 
 #[cfg(test)]
@@ -523,17 +627,20 @@ mod tests {
     #[test]
     fn index_lists_every_section_in_order() {
         let sections = SettingsSection::ALL;
-        assert_eq!(sections.len(), 11);
+        assert_eq!(sections.len(), 12);
         assert_eq!(sections[0], SettingsSection::TierUpgrade);
         assert_eq!(sections[4], SettingsSection::Folders);
         // 0.4 D6.2: the capability-policy editor sits between the
         // folder scope and the lab endpoint.
         assert_eq!(sections[5], SettingsSection::Capabilities);
         assert_eq!(sections[6], SettingsSection::LabEndpoint);
-        assert_eq!(sections[7], SettingsSection::Backup);
-        assert_eq!(sections[8], SettingsSection::AutomationAudit);
-        assert_eq!(sections[9], SettingsSection::PermissionGrants);
-        assert_eq!(sections[10], SettingsSection::Privacy);
+        // D2.4: the index-health section sits between the lab
+        // endpoint and backup.
+        assert_eq!(sections[7], SettingsSection::IndexHealth);
+        assert_eq!(sections[8], SettingsSection::Backup);
+        assert_eq!(sections[9], SettingsSection::AutomationAudit);
+        assert_eq!(sections[10], SettingsSection::PermissionGrants);
+        assert_eq!(sections[11], SettingsSection::Privacy);
         // Index numbers are 1-based and complete.
         for (position, section) in sections.iter().enumerate() {
             assert_eq!(section.index_number(), position + 1);
@@ -706,5 +813,104 @@ mod tests {
             "audit log could not be deleted: permission denied".to_string(),
         ));
         assert!(matches!(view.privacy_clear(), PrivacyClearState::Failed(_)));
+    }
+
+    // D2.4 fixtures -------------------------------------------------------
+
+    fn health_snapshot() -> IndexHealthSnapshot {
+        IndexHealthSnapshot {
+            document_count: 42,
+            pending_count: 7,
+            last_update_unix: Some(1_700_000_000),
+            errors: vec![IndexErrorLine {
+                source: "~/docs/locked.txt".to_string(),
+                message: "read failed: permission denied".to_string(),
+                at_unix: 1_700_000_100,
+            }],
+        }
+    }
+
+    #[test]
+    fn index_health_section_is_in_the_index_with_metadata() {
+        // Eighth section, between Lab endpoint and Backup.
+        assert_eq!(SettingsSection::ALL.len(), 12);
+        assert_eq!(SettingsSection::ALL[7], SettingsSection::IndexHealth);
+        assert_eq!(SettingsSection::IndexHealth.title(), "Index health");
+        assert!(!SettingsSection::IndexHealth.env_override().is_empty());
+        assert!(SettingsSection::IndexHealth
+            .resolves_to()
+            .contains("reindex"));
+        // Deep link lands on it like any other section.
+        let mut view = SettingsView::new();
+        view.deep_link(SettingsSection::IndexHealth);
+        assert!(view.is_open());
+        assert_eq!(view.active_section(), SettingsSection::IndexHealth);
+    }
+
+    #[test]
+    fn health_rendering_waits_for_the_backend_read() {
+        let view = SettingsView::new();
+        assert!(
+            view.health().is_none(),
+            "no data guessed before the backend read lands"
+        );
+    }
+
+    /// The landed read is stored verbatim — the panel renders exactly
+    /// the indexer's counters it was handed, never a re-derivation.
+    #[test]
+    fn health_loaded_stores_the_read_verbatim() {
+        let mut view = SettingsView::new();
+        let fixture = health_snapshot();
+        view.health_loaded(fixture.clone());
+        assert_eq!(view.health(), Some(&fixture));
+    }
+
+    #[test]
+    fn reindex_action_lifecycle_round_trips() {
+        let mut view = SettingsView::new();
+        assert_eq!(view.reindex(), &ReindexUiState::Idle);
+
+        // Start: running at zero.
+        view.reindex_started();
+        assert!(matches!(
+            view.reindex(),
+            ReindexUiState::Running {
+                processed: 0,
+                total: 0
+            }
+        ));
+
+        // Progress lands: the panel shows the run's real counters.
+        view.reindex_progress(3, 12);
+        assert!(matches!(
+            view.reindex(),
+            ReindexUiState::Running {
+                processed: 3,
+                total: 12
+            }
+        ));
+
+        // Completion.
+        view.reindex_finished(false, 12);
+        assert!(matches!(
+            view.reindex(),
+            ReindexUiState::Completed { documents: 12 }
+        ));
+
+        // A new run, cancelled mid-build this time.
+        view.reindex_started();
+        view.reindex_progress(4, 12);
+        view.reindex_finished(true, 4);
+        assert!(matches!(
+            view.reindex(),
+            ReindexUiState::Cancelled { documents: 4 }
+        ));
+
+        // A typed failure carries its reason.
+        view.reindex_started();
+        view.reindex_failed("plan failed: no indexed folders".to_string());
+        assert!(matches!(view.reindex(), ReindexUiState::Failed(reason)
+            if reason.contains("no indexed folders")));
     }
 }
