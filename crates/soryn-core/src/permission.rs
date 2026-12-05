@@ -119,6 +119,30 @@ impl PermissionStore {
             crate::CoreError::InvalidPlan(format!("no pending grant with id {request_id}"))
         })
     }
+
+    /// The open pending requests for one principal, oldest first —
+    /// the prompt dedupe's "is one already filed?" read (D6.3). A
+    /// subject's grants all file under the subject's own principal, so
+    /// this is the subject's open prompt.
+    pub fn pending_for_principal(&self, principal: &Principal) -> Vec<PendingGrant> {
+        let mut open: Vec<PendingGrant> = self
+            .pending
+            .values()
+            .filter(|grant| &grant.principal == principal)
+            .cloned()
+            .collect();
+        open.sort_by_key(|grant| grant.id);
+        open
+    }
+
+    /// Every open pending request, oldest first — the settings
+    /// surface's prompt enumeration (D6.3): each open grant is a row
+    /// the user can approve or see waiting.
+    pub fn pending_all(&self) -> Vec<PendingGrant> {
+        let mut open: Vec<PendingGrant> = self.pending.values().cloned().collect();
+        open.sort_by_key(|grant| grant.id);
+        open
+    }
 }
 
 #[cfg(test)]

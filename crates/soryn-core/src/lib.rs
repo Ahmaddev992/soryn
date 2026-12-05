@@ -14,6 +14,7 @@ pub mod entitlement;
 pub mod error;
 pub mod license;
 pub mod permission;
+pub mod permission_prompts;
 pub mod planner;
 pub mod policy;
 pub mod registry;
@@ -38,6 +39,11 @@ pub use license::{
     LicenseValidator,
 };
 pub use permission::{PendingGrant, PermissionStore, Principal, Scope};
+pub use permission_prompts::{
+    decide_permission_prompt, enforce_permission_prompt, file_permission_prompts,
+    PermissionGrantRecord, PermissionPromptDecision, PermissionPromptError, PermissionSubject,
+    PermissionSubjectKind, PERMISSION_GRANTS_CAP,
+};
 pub use planner::{validate_plan, FallbackPlanner, Intent, Plan, PlanStep, Planner};
 pub use policy::{
     evaluate_policy_from_env, migrate_policy_payload, sign_policy, EnforcedPolicy, MigratedPolicy,

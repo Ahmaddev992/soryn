@@ -59,6 +59,7 @@ impl Default for Settings {
             indexed_folders: Vec::new(),
             quick_action_pins: Vec::new(),
             search_history: Vec::new(),
+            permission_grants: Vec::new(),
         }
     }
 }
@@ -149,6 +150,17 @@ pub struct Settings {
     /// unbounded; clearing wipes it in one user action.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     search_history: Vec<SearchHistoryEntry>,
+    /// Permission grants (D6.3): the approvals an automation or Rhai
+    /// plugin's permission set earned, one record per subject with the
+    /// approved scope set, the approval instant, and the revocation
+    /// tombstone. The gate (soryn-core::permission_prompts) compares
+    /// every run's declared set against this record: a match runs, a
+    /// difference re-prompts, a revocation blocks typed. Machine-local
+    /// like every setting here, and deliberately absent from the
+    /// signed export — another machine's grants must never authorize
+    /// code without that machine's own prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) permission_grants: Vec<crate::permission_prompts::PermissionGrantRecord>,
 }
 
 /// One recent search (D5.4): the query as submitted plus the wall-clock
@@ -373,6 +385,15 @@ impl Settings {
     /// exclusion (D9.2): a settings backup never carries tier state.
     pub(crate) fn reset_tier(&mut self) {
         self.tier = Tier::Free;
+    }
+
+    /// Clear the permission grant records — the export path's second
+    /// exclusion (D6.3): a settings backup never carries grants.
+    /// Another machine's remembered approvals must not authorize code
+    /// without that machine's own prompt; grants are machine-local by
+    /// construction and re-earned by prompt on every new machine.
+    pub(crate) fn clear_permission_grants(&mut self) {
+        self.permission_grants = Vec::new();
     }
 
     /// Set the catalog URL in memory; [`SettingsStore::save`] persists
@@ -1035,6 +1056,11 @@ pub enum SettingsError {
     /// A quick-action pin was invalid: a blank capability id.
     #[error("invalid quick-action pin: {0}")]
     InvalidQuickAction(String),
+    /// A permission-grant operation was invalid (D6.3): an empty
+    /// scope set, a full grant list, or a revoke naming a subject
+    /// with no record.
+    #[error("invalid permission grant: {0}")]
+    InvalidPermissionGrant(String),
 }
 
 #[cfg(test)]

@@ -103,6 +103,8 @@ impl CapabilityBridge for DryRunBridge {
 }
 
 /// In-process backend: everything through soryn-core's published API.
+/// Clone (all-shared state) so futures can own a handle across awaits.
+#[derive(Clone)]
 pub struct CoreBackend {
     registry: Arc<soryn_core::CapabilityRegistry>,
     executor: Arc<soryn_core::Executor>,
@@ -304,11 +306,280 @@ impl CoreBackend {
     /// stop's resolved state (file value, `SORYN_USAGE_OFF` applied),
     /// and whether a lab endpoint is configured (`SORYN_LAB_ENDPOINT`
     /// read at assembly; unset is the honest unavailable state).
+    /// D6.3 — the run gate every automation/plugin execution passes:
+    /// compare the subject's declared permission set against the
+    /// remembered grant. A matching grant runs; a first run or a
+    /// changed set files pending requests under the subject's
+    /// principal (exactly once) and denies typed with the prompt
+    /// reason; a revoked grant denies until a fresh approval.
+    pub async fn run_permission_gate(
+        &self,
+        subject: soryn_core::permission_prompts::PermissionSubject,
+        declared_scopes: Vec<String>,
+    ) -> Result<(), BackendError> {
+        let decision = self
+            .settings
+            .get()
+            .await
+            .permission_prompt_decision(&subject, &declared_scopes);
+        match decision {
+            soryn_core::permission_prompts::PermissionPromptDecision::Granted => Ok(()),
+            soryn_core::permission_prompts::PermissionPromptDecision::PromptFirst
+            | soryn_core::permission_prompts::PermissionPromptDecision::PromptChanged => {
+                let first = decision
+                    == soryn_core::permission_prompts::PermissionPromptDecision::PromptFirst;
+                let scopes: Vec<soryn_core::Scope> = declared_scopes
+                    .iter()
+                    .map(|scope| soryn_core::Scope::new(scope.clone()))
+                    .collect();
+                let permissions = self.registry.permissions();
+                let mut store = permissions.write().map_err(|_| BackendError::Unavailable {
+                    reason: "permission store poisoned".to_string(),
+                })?;
+                soryn_core::permission_prompts::file_permission_prompts(
+                    &mut store, &subject, &scopes,
+                );
+                Err(BackendError::PermissionPromptOpen {
+                    subject: subject.key(),
+                    scopes: declared_scopes,
+                    first,
+                })
+            }
+            soryn_core::permission_prompts::PermissionPromptDecision::Revoked => {
+                Err(BackendError::PermissionRevoked {
+                    subject: subject.key(),
+                })
+            }
+        }
+    }
+
+    /// D6.3 — the automation-run permission entry: maps the
+    /// automation's declared capabilities to scope names and runs the
+    /// gate. The run drivers call this before the first scripted
+    /// invocation; a denial propagates typed and nothing runs.
+    pub async fn automation_run_permission(
+        &self,
+        automation_name: String,
+        capabilities: Vec<soryn_automation::Capability>,
+    ) -> Result<(), BackendError> {
+        let subject =
+            soryn_core::permission_prompts::PermissionSubject::automation(&automation_name);
+        let declared = capabilities.iter().map(|cap| cap.scope_name()).collect();
+        self.run_permission_gate(subject, declared).await
+    }
+
+    /// D6.3 — the plugin invocation gate: a `plugin.<name>.run`
+    /// capability invocation first resolves the installed manifest
+    /// (manifest-first: no manifest, no run) and runs the D6.3 gate
+    /// over its declared scopes — the run scope plus everything the
+    /// manifest's capabilities request. Everything else passes
+    /// through.
+    async fn plugin_invocation_gate(&self, name: &str) -> Result<(), BackendError> {
+        let Some(plugin_name) = name
+            .strip_prefix("plugin.")
+            .and_then(|rest| rest.strip_suffix(".run"))
+        else {
+            return Ok(());
+        };
+        let manifest =
+            soryn_plugins::load_manifest(&soryn_plugins::default_plugin_dir().join(plugin_name))
+                .map_err(|e| BackendError::Unavailable {
+                    reason: format!(
+                        "plugin '{plugin_name}' has no readable manifest; denying invocation: {e}"
+                    ),
+                })?;
+        let subject = soryn_core::permission_prompts::PermissionSubject::plugin(plugin_name);
+        let mut declared = manifest.capabilities.requested_scope_names();
+        let run_scope = name.to_string();
+        if !declared.contains(&run_scope) {
+            declared.push(run_scope);
+        }
+        self.run_permission_gate(subject, declared).await
+    }
+
+    /// D6.3 — the grant-list snapshot: settings records plus open
+    /// prompts merged per subject. A subject with an open prompt
+    /// surfaces as `prompt-open` with the pending scopes (what the
+    /// user is being asked about); otherwise the record's own status
+    /// and scopes stand.
+    pub async fn permission_grant_rows(
+        &self,
+    ) -> Result<Vec<super::PermissionGrantRow>, BackendError> {
+        use soryn_core::permission_prompts::PermissionSubject;
+        let live = self.settings.get().await;
+        let mut rows: Vec<super::PermissionGrantRow> = live
+            .permission_grants()
+            .iter()
+            .map(|record| super::PermissionGrantRow {
+                subject: record.subject.clone(),
+                scopes: record.scopes.clone(),
+                status: if record.revoked {
+                    "revoked".to_string()
+                } else {
+                    "granted".to_string()
+                },
+                approved_at_ms: record.approved_at_ms,
+            })
+            .collect();
+
+        // Open prompts: group the pending queue by principal, parse
+        // the subject back out, and override (or add) the subject's row.
+        let permissions = self.registry.permissions();
+        let store = permissions.read().map_err(|_| BackendError::Unavailable {
+            reason: "permission store poisoned".to_string(),
+        })?;
+        let mut open_by_subject: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for pending in store.pending_all() {
+            if let Some(subject) = PermissionSubject::parse_key(pending.principal.as_str()) {
+                let entry = open_by_subject.entry(subject.key()).or_default();
+                if !entry.contains(&pending.scope.to_string()) {
+                    entry.push(pending.scope.to_string());
+                }
+            }
+        }
+        for (subject_key, scopes) in open_by_subject {
+            if let Some(row) = rows.iter_mut().find(|row| row.subject == subject_key) {
+                row.status = "prompt-open".to_string();
+                row.scopes = scopes;
+            } else {
+                rows.push(super::PermissionGrantRow {
+                    subject: subject_key,
+                    scopes,
+                    status: "prompt-open".to_string(),
+                    approved_at_ms: 0,
+                });
+            }
+        }
+        rows.sort_by(|a, b| a.subject.cmp(&b.subject));
+        Ok(rows)
+    }
+
+    /// D6.3 — approve a subject's open prompt: the pending grants are
+    /// approved through the existing permission bridge and the union
+    /// of their scopes is remembered in the settings. With no open
+    /// prompt this restores a revoked record's own scope set (the
+    /// re-approval path; a restored grant that no longer matches the
+    /// manifest simply re-prompts on the next run).
+    pub async fn permission_prompt_approve(
+        &self,
+        subject_key: String,
+    ) -> Result<Vec<super::PermissionGrantRow>, BackendError> {
+        use soryn_core::permission_prompts::PermissionSubject;
+        let subject = PermissionSubject::parse_key(&subject_key).ok_or_else(|| {
+            BackendError::InvalidPlan {
+                message: format!("'{subject_key}' is not an automation/plugin subject key"),
+            }
+        })?;
+        let permissions = self.registry.permissions();
+        let open_scopes: Vec<String> = {
+            let mut store = permissions.write().map_err(|_| BackendError::Unavailable {
+                reason: "permission store poisoned".to_string(),
+            })?;
+            let open = store.pending_for_principal(&subject.principal());
+            let scopes: Vec<String> = open.iter().map(|grant| grant.scope.to_string()).collect();
+            for grant in &open {
+                store.approve(grant.id).map_err(Self::map_core_error)?;
+            }
+            scopes
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or_default();
+        // With no open prompt the approval restores the record's own
+        // scopes; restoring a subject with neither is typed. The
+        // update closure is infallible, so the record outcome rides
+        // back through this cell (cap overflow lands here too).
+        let restore = self
+            .settings
+            .get()
+            .await
+            .permission_grant(&subject_key)
+            .map(|record| record.scopes.clone());
+        let record_error = std::sync::Mutex::new(None);
+        self.settings
+            .update(|live| {
+                let scopes = if open_scopes.is_empty() {
+                    match restore.clone() {
+                        Some(scopes) => scopes,
+                        None => {
+                            record_error
+                                .lock()
+                                .expect("record-error cell")
+                                .replace(format!(
+                                    "'{subject_key}' has no open prompt and no remembered grant to restore"
+                                ));
+                            return;
+                        }
+                    }
+                } else {
+                    open_scopes.clone()
+                };
+                if let Err(e) = live.record_permission_grant(&subject, scopes, now) {
+                    record_error
+                        .lock()
+                        .expect("record-error cell")
+                        .replace(e.to_string());
+                }
+            })
+            .await
+            .map_err(|e| BackendError::Unavailable {
+                reason: format!("permission grant could not be saved: {e}"),
+            })?;
+        if let Some(message) = record_error.into_inner().expect("record-error cell") {
+            return Err(BackendError::CapabilityFailed {
+                capability: "settings.permission_grants".to_string(),
+                message,
+            });
+        }
+        self.permission_grant_rows().await
+    }
+
+    /// D6.3 — revoke a subject's remembered grant: the record stays
+    /// as a tombstone, and the run gate blocks with a typed denial
+    /// until a fresh approval. Open prompts for the subject are left
+    /// pending — the next run attempt re-files cleanly, and revocation
+    /// wins at the gate regardless.
+    pub async fn permission_grant_revoke(
+        &self,
+        subject_key: String,
+    ) -> Result<Vec<super::PermissionGrantRow>, BackendError> {
+        // Unknown subjects fail typed before any write (the store's
+        // own rule; the infallible update closure cannot return it).
+        let known = self
+            .settings
+            .get()
+            .await
+            .permission_grant(&subject_key)
+            .is_some();
+        if !known {
+            return Err(BackendError::CapabilityFailed {
+                capability: "settings.permission_grants".to_string(),
+                message: format!("no permission grant for {subject_key:?}"),
+            });
+        }
+        self.settings
+            .update(|live| {
+                if let Err(e) = live.revoke_permission_grant(&subject_key) {
+                    // Unreachable after the pre-check; recorded rather
+                    // than unwrapped so the closure stays infallible.
+                    tracing::warn!("permission revocation failed: {e}");
+                }
+            })
+            .await
+            .map_err(|e| BackendError::Unavailable {
+                reason: format!("permission revocation could not be saved: {e}"),
+            })?;
+        self.permission_grant_rows().await
+    }
+
     pub fn settings_snapshot(&self) -> BackendFuture<crate::view::settings::SettingsSnapshot> {
         let settings = Arc::clone(&self.settings);
         // The audit log resolves synchronously from this store instance
         // — before the pin, so the future owns data, not borrows.
         let audit_log = self.automation_audit_log();
+        let this = self.clone();
         Box::pin(async move {
             let live = settings.get().await;
             Ok(crate::view::settings::SettingsSnapshot {
@@ -358,6 +629,23 @@ impl CoreBackend {
                             .collect(),
                         duration_ms: record.duration_ms,
                         recorded_at_unix: record.recorded_at_unix,
+                    })
+                    .collect(),
+                // D6.3: the grant list as the backend read it — records
+                // plus open prompts merged. A poisoned permission store
+                // degrades to the honest empty state, logged.
+                grants: this
+                    .permission_grant_rows()
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%error, "permission grant list read failed");
+                        Vec::new()
+                    })
+                    .into_iter()
+                    .map(|row| crate::view::settings::GrantRowSnapshot {
+                        subject: row.subject,
+                        scopes: row.scopes,
+                        status: row.status,
                     })
                     .collect(),
             })
@@ -1043,9 +1331,14 @@ impl CoreBackend {
     /// check, and the tier check all apply exactly as they do to a
     /// plan step. There is no second gate and no bypass.
     fn invoke_by_name(&self, name: String, input: Value) -> BackendFuture<Value> {
+        let this = self.clone();
         let registry = Arc::clone(&self.registry);
         let principal = self.principal.clone();
         Box::pin(async move {
+            // D6.3: plugin run capabilities pass the manifest-first
+            // permission gate before the registry's own scope/policy
+            // gates. Everything else invokes directly.
+            this.plugin_invocation_gate(&name).await?;
             registry
                 .invoke(&name, &principal, input)
                 .await
@@ -1535,6 +1828,27 @@ impl ShellBackend for CoreBackend {
 
     fn invoke_capability(&self, name: String, input: Value) -> BackendFuture<Value> {
         self.invoke_by_name(name, input)
+    }
+
+    fn permission_grants(&self) -> BackendFuture<Vec<super::PermissionGrantRow>> {
+        let this = self.clone();
+        Box::pin(async move { this.permission_grant_rows().await })
+    }
+
+    fn permission_prompt_approve(
+        &self,
+        subject: String,
+    ) -> BackendFuture<Vec<super::PermissionGrantRow>> {
+        let this = self.clone();
+        Box::pin(async move { this.permission_prompt_approve(subject).await })
+    }
+
+    fn permission_grant_revoke(
+        &self,
+        subject: String,
+    ) -> BackendFuture<Vec<super::PermissionGrantRow>> {
+        let this = self.clone();
+        Box::pin(async move { this.permission_grant_revoke(subject).await })
     }
 
     fn apply_theme(&self, theme: String) -> BackendFuture<String> {
@@ -3679,5 +3993,176 @@ mod tests {
         assert_eq!(restored.len(), 2, "the destination's own record stays");
         assert_eq!(restored[0].automation, "local-run");
         assert_eq!(restored[1].automation, "tidy-downloads");
+    }
+
+    /// The manifest-declared scopes for the gate tests below.
+    fn declared_scopes() -> Vec<String> {
+        vec!["automation.ai".to_string(), "automation.files".to_string()]
+    }
+
+    /// The open pending requests one subject currently has filed.
+    fn open_prompt_count(backend: &CoreBackend, subject_key: &str) -> usize {
+        let subject = soryn_core::permission_prompts::PermissionSubject::parse_key(subject_key)
+            .expect("parseable subject");
+        let permissions = backend.registry.permissions();
+        let store = permissions.read().expect("permission store");
+        store.pending_for_principal(&subject.principal()).len()
+    }
+
+    /// D6.3 acceptance, first gate: the first run prompts exactly
+    /// once, approval through the backend surface remembers the
+    /// grant (persisted to disk), and the remembered grant runs
+    /// without prompting again — including after a settings reload
+    /// from the same file (the restart path).
+    #[test]
+    fn first_run_prompts_once_the_grant_persists_and_reruns_stay_silent() {
+        let (backend, temp) = pollster::block_on(settings_backend());
+        let subject =
+            soryn_core::permission_prompts::PermissionSubject::automation("nightly-sweep");
+        let declared = declared_scopes();
+
+        // First run: typed prompt-open, marked as the first run.
+        let error =
+            pollster::block_on(backend.run_permission_gate(subject.clone(), declared.clone()))
+                .expect_err("first run prompts");
+        let crate::backend::BackendError::PermissionPromptOpen {
+            subject: reported,
+            scopes: requested,
+            first,
+        } = &error
+        else {
+            panic!("expected a prompt-open denial, got: {error}")
+        };
+        assert_eq!(reported, "automation:nightly-sweep");
+        assert!(*first);
+        assert!(requested.contains(&"automation.ai".to_string()));
+
+        // Exactly once: a second run attempt files nothing new (the
+        // prompt dedupe, not a growing queue).
+        let _ = pollster::block_on(backend.run_permission_gate(subject.clone(), declared.clone()));
+        assert_eq!(open_prompt_count(&backend, "automation:nightly-sweep"), 2);
+
+        // The open prompt is visible in the grant list.
+        let rows = pollster::block_on(backend.permission_grant_rows()).expect("rows");
+        let row = rows
+            .iter()
+            .find(|r| r.subject == "automation:nightly-sweep")
+            .expect("row");
+        assert_eq!(row.status, "prompt-open");
+
+        // Approval remembers the grant and clears the queue.
+        let rows =
+            pollster::block_on(backend.permission_prompt_approve(subject.key())).expect("approve");
+        let row = rows
+            .iter()
+            .find(|r| r.subject == "automation:nightly-sweep")
+            .expect("row");
+        assert_eq!(row.status, "granted");
+        assert_eq!(open_prompt_count(&backend, "automation:nightly-sweep"), 0);
+
+        // The remembered grant runs without prompting.
+        pollster::block_on(backend.run_permission_gate(subject.clone(), declared.clone()))
+            .expect("granted run passes");
+
+        // Persistence: a store reopened from the same file sees the
+        // grant (the restart path — no re-prompt after reboot).
+        let reloaded =
+            soryn_core::SettingsStore::open_at(&temp.path().join("soryn.toml")).expect("reload");
+        assert_eq!(
+            pollster::block_on(reloaded.get()).permission_prompt_decision(&subject, &declared),
+            soryn_core::permission_prompts::PermissionPromptDecision::Granted
+        );
+
+        // AC-2's first half: a changed declared set re-prompts, typed
+        // as the changed case (the record no longer matches).
+        let mut grown = declared.clone();
+        grown.push("automation.scene".to_string());
+        let error = pollster::block_on(backend.run_permission_gate(subject.clone(), grown))
+            .expect_err("changed set re-prompts");
+        let crate::backend::BackendError::PermissionPromptOpen { first, .. } = &error else {
+            panic!("expected a prompt-open denial, got: {error}")
+        };
+        assert!(!*first, "the changed case is not the first run");
+    }
+
+    /// D6.3 acceptance, second gate: revoking the remembered grant
+    /// blocks the run with the typed revocation denial — even when
+    /// the declared set would match — and the grant list shows the
+    /// tombstone until a fresh approval restores it.
+    #[test]
+    fn revoked_grant_blocks_invocation_with_typed_denial() {
+        let (backend, _temp) = pollster::block_on(settings_backend());
+        let subject = soryn_core::permission_prompts::PermissionSubject::plugin("invoice-demo");
+        let declared = vec!["plugin.fs.read".to_string()];
+
+        // Grant first: first run prompts, then approval remembers.
+        let _ = pollster::block_on(backend.run_permission_gate(subject.clone(), declared.clone()))
+            .expect_err("first run prompts");
+        pollster::block_on(backend.permission_prompt_approve(subject.key())).expect("approve");
+        pollster::block_on(backend.run_permission_gate(subject.clone(), declared.clone()))
+            .expect("granted run passes");
+
+        // Revoke through the settings surface: the row becomes a
+        // tombstone.
+        let rows =
+            pollster::block_on(backend.permission_grant_revoke(subject.key())).expect("revoke");
+        let row = rows
+            .iter()
+            .find(|r| r.subject == "plugin:invoice-demo")
+            .expect("row");
+        assert_eq!(row.status, "revoked");
+
+        // The invocation is blocked with the typed revocation denial.
+        let error =
+            pollster::block_on(backend.run_permission_gate(subject.clone(), declared.clone()))
+                .expect_err("revoked grant blocks");
+        let crate::backend::BackendError::PermissionRevoked { subject: reported } = &error else {
+            panic!("expected a typed revocation denial, got: {error}")
+        };
+        assert_eq!(reported, "plugin:invoice-demo");
+
+        // And a fresh approval (no open prompt — revocation wins
+        // before filing) restores the remembered set.
+        let rows = pollster::block_on(backend.permission_prompt_approve(subject.key()))
+            .expect("re-approve");
+        let row = rows
+            .iter()
+            .find(|r| r.subject == "plugin:invoice-demo")
+            .expect("row");
+        assert_eq!(row.status, "granted");
+        pollster::block_on(backend.run_permission_gate(subject, declared))
+            .expect("restored grant runs");
+    }
+
+    /// The plugin invocation gate rides `invoke_by_name`: a plugin
+    /// run capability with no installed manifest denies typed (the
+    /// manifest-first rule), a non-plugin capability passes through
+    /// untouched.
+    #[test]
+    fn plugin_invocations_gate_manifest_first_and_everything_else_passes() {
+        let (backend, _temp) = pollster::block_on(settings_backend());
+
+        // No installed manifest → typed unavailability, before the
+        // registry ever sees the name.
+        let error = pollster::block_on(
+            backend.invoke_by_name("plugin.ghost.run".to_string(), serde_json::json!({})),
+        )
+        .expect_err("missing manifest denies");
+        assert!(
+            error.to_string().contains("no readable manifest"),
+            "unexpected denial: {error}"
+        );
+
+        // A non-plugin capability passes the gate (the gate is silent
+        // for every name outside `plugin.<name>.run`); the registry's
+        // own missing-capability error surfaces instead.
+        let error = pollster::block_on(
+            backend.invoke_by_name("not.a.capability".to_string(), serde_json::json!({})),
+        )
+        .expect_err("unregistered capability fails typed");
+        assert!(
+            error.to_string().contains("not registered"),
+            "unexpected denial: {error}"
+        );
     }
 }

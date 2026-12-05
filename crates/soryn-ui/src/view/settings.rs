@@ -46,11 +46,15 @@ pub enum SettingsSection {
     /// Automation audit (D3.5) — every automation run's record:
     /// trigger, capabilities invoked, duration, outcome.
     AutomationAudit,
+    /// Permission grants (D6.3) — the remembered automation/plugin
+    /// approvals, their revocations, and every open prompt, each with
+    /// its approve/revoke action.
+    PermissionGrants,
 }
 
 impl SettingsSection {
     /// Every section, in display/index order.
-    pub const ALL: [SettingsSection; 8] = [
+    pub const ALL: [SettingsSection; 9] = [
         SettingsSection::TierUpgrade,
         SettingsSection::Catalog,
         SettingsSection::Presets,
@@ -59,9 +63,10 @@ impl SettingsSection {
         SettingsSection::LabEndpoint,
         SettingsSection::Backup,
         SettingsSection::AutomationAudit,
+        SettingsSection::PermissionGrants,
     ];
 
-    /// The section's index label as the view renders it (`1.` … `6.`).
+    /// The section's index label as the view renders it (`1.` … `9.`).
     pub fn index_number(self) -> usize {
         Self::ALL
             .iter()
@@ -81,6 +86,7 @@ impl SettingsSection {
             SettingsSection::LabEndpoint => "Lab endpoint",
             SettingsSection::Backup => "Backup & migration",
             SettingsSection::AutomationAudit => "Automation audit",
+            SettingsSection::PermissionGrants => "Permissions",
         }
     }
 
@@ -97,6 +103,7 @@ impl SettingsSection {
             SettingsSection::LabEndpoint => "SORYN_LAB_ENDPOINT configures the lab sidecar (unix socket path or host:port); unset is the honest unavailable state",
             SettingsSection::Backup => "SORYN_CONFIG moves the settings file and the machine-local export key together; SORYN_LICENSE_PUBKEY stays license-side and is never read here",
             SettingsSection::AutomationAudit => "SORYN_CONFIG moves the whole soryn.toml and the machine-local audit log beside it (the trail lives in automations/audit.jsonl)",
+            SettingsSection::PermissionGrants => "SORYN_CONFIG moves the whole soryn.toml (the grant list lives in its [settings] section); grants never ride the signed export",
         }
     }
 
@@ -122,6 +129,9 @@ impl SettingsSection {
             SettingsSection::Backup => "signed export/import of this machine's settings (no cloud)",
             SettingsSection::AutomationAudit => {
                 "the machine-local run log: every automation's trigger, capabilities, duration, outcome"
+            }
+            SettingsSection::PermissionGrants => {
+                "the grant list: each automation/plugin's remembered approval, open prompt, or revocation, with approve/revoke actions"
             }
         }
     }
@@ -155,6 +165,24 @@ pub struct SettingsSnapshot {
     /// newest last, as the backend read it from `audit.jsonl`. Empty
     /// is the honest no-runs-yet state — the section says so.
     pub audit: Vec<AuditRowSnapshot>,
+    /// The permission grant list (D6.3): one row per automation/plugin
+    /// subject — a remembered approval, an open prompt, or a
+    /// revocation tombstone. Empty is the honest no-grants state.
+    pub grants: Vec<GrantRowSnapshot>,
+}
+
+/// One permission grant as the permissions section renders it (D6.3).
+/// Mirrors the backend's `PermissionGrantRow`; the view renders the
+/// reported status, never re-decides it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantRowSnapshot {
+    /// The subject key (`automation:nightly-sweep`).
+    pub subject: String,
+    /// The remembered (or, on an open prompt, the requested) scope
+    /// set.
+    pub scopes: Vec<String>,
+    /// `granted`, `revoked`, or `prompt-open`.
+    pub status: String,
 }
 
 /// One automation run as the audit section renders it (D3.5). The
@@ -230,6 +258,9 @@ pub struct SettingsView {
     /// failure reason, or None after a clean op (the refreshed list is
     /// the success display).
     folder_notice: Option<String>,
+    /// The Permissions section's last operation outcome line (D6.3):
+    /// a typed failure reason, or None after a clean op.
+    grant_notice: Option<String>,
 }
 
 impl SettingsView {
@@ -332,6 +363,29 @@ impl SettingsView {
             snapshot.folders = folders;
         }
     }
+
+    /// The Permissions section's last operation outcome line, if any
+    /// (D6.3).
+    pub fn grant_notice(&self) -> Option<&str> {
+        self.grant_notice.as_deref()
+    }
+
+    /// Record a permission-grant operation outcome. A clean op clears
+    /// the notice — the refreshed list is the success display; a
+    /// failure renders its typed reason.
+    pub fn set_grant_notice(&mut self, notice: Option<String>) {
+        self.grant_notice = notice;
+    }
+
+    /// Patch the snapshot's grant list (D6.3): an approve/revoke's
+    /// fresh rows land here without a full snapshot reload. No
+    /// snapshot yet (the op raced the boot read) is a no-op — the
+    /// next settings open reads the full snapshot anyway.
+    pub fn grants_updated(&mut self, grants: Vec<GrantRowSnapshot>) {
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.grants = grants;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -341,11 +395,12 @@ mod tests {
     #[test]
     fn index_lists_every_section_in_order() {
         let sections = SettingsSection::ALL;
-        assert_eq!(sections.len(), 8);
+        assert_eq!(sections.len(), 9);
         assert_eq!(sections[0], SettingsSection::TierUpgrade);
         assert_eq!(sections[4], SettingsSection::Folders);
         assert_eq!(sections[6], SettingsSection::Backup);
         assert_eq!(sections[7], SettingsSection::AutomationAudit);
+        assert_eq!(sections[8], SettingsSection::PermissionGrants);
         // Index numbers are 1-based and complete.
         for (position, section) in sections.iter().enumerate() {
             assert_eq!(section.index_number(), position + 1);
@@ -395,6 +450,7 @@ mod tests {
             lab_endpoint_configured: false,
             folders: Vec::new(),
             audit: Vec::new(),
+            grants: Vec::new(),
         });
         let snapshot = view.snapshot().expect("snapshot loaded");
         assert_eq!(snapshot.theme.as_deref(), Some("calm"));
@@ -425,6 +481,7 @@ mod tests {
             lab_endpoint_configured: false,
             folders: Vec::new(),
             audit: rows.clone(),
+            grants: Vec::new(),
         });
         let snapshot = view.snapshot().expect("snapshot loaded");
         assert_eq!(snapshot.audit, rows);
