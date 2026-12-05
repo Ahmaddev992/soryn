@@ -13,6 +13,7 @@ use crate::backend::{
 use crate::scene::model::{AuroraScene, MotionPolicy};
 use crate::scene::renderer::SceneLoop;
 use crate::view::plan_strip::PlanStrip;
+use futures::StreamExt;
 
 /// Unique ring-name suffix per session in this process — mappings must
 /// not collide across repeated headless runs.
@@ -33,6 +34,11 @@ pub struct SessionSummary {
     /// the scripted session configures no model, so the typed failure
     /// is the expected outcome and its absence is the bug.
     pub vision_failure: Option<String>,
+    /// D4.3: the transcription round trip, same contract as the
+    /// vision leg — a typed degradation (no model in the scripted
+    /// environment) recorded, never a panic or a silent empty
+    /// transcript.
+    pub transcribe_failure: Option<String>,
     pub strip: PlanStrip,
     pub scene_frames: usize,
     pub scene_frames_rendered: bool,
@@ -168,6 +174,37 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
         .err()
         .map(|error| error.to_string());
 
+    // D4.3: the transcription round trip over the SAME
+    // registry-driven streaming path the UI surface uses — the file
+    // fixture is a real WAV on disk (decodable head of the pipeline;
+    // the scripted environment configures no model, so the run
+    // degrades typed after the typed gates pass). Draining to the
+    // end is the acceptance leg: every event is an Ok typed event or
+    // the run's typed failure — denial surfaces before any chunk.
+    let fixture_clip = write_fixture_clip().map_err(|error| format!("fixture clip: {error}"))?;
+    let transcribe_failure = {
+        let mut failure = None;
+        let mut stream = backend
+            .transcribe_file_streaming(fixture_clip.display().to_string())
+            .await
+            .map_err(|error| error.to_string())?;
+        while let Some(event) = stream.next().await {
+            match event {
+                Ok(soryn_core::streaming::StreamEvent::Chunk { .. }) => {}
+                Ok(soryn_core::streaming::StreamEvent::Failed { message }) => {
+                    failure = Some(message);
+                    break;
+                }
+                Err(error) => {
+                    failure = Some(error.to_string());
+                    break;
+                }
+                Ok(soryn_core::streaming::StreamEvent::Final { .. }) => {}
+            }
+        }
+        failure
+    };
+
     // Stage-1 integration: a kernel payload produced into a real shm ring,
     // then executed through plan/execute — the plan step carries the
     // mapping name and the kernel consumes the frame in place behind the
@@ -242,6 +279,7 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
         search_hits: search.hits.len(),
         chat_ok,
         vision_failure,
+        transcribe_failure,
         strip,
         scene_frames,
         scene_frames_rendered,
@@ -305,6 +343,41 @@ const FIXTURE_PNG: &[u8] = &[
     134, 1, 128, 90, 52, 125, 107, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
 ];
 
+/// D4.3 fixture clip: a real 8 kHz mono PCM WAV (the same builder the
+/// capability tests use) written under the process's temp dir — a
+/// decodable input for the transcription leg's typed gates.
+fn write_fixture_clip() -> std::io::Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("soryn-d43-headless-{}", std::process::id()));
+    let sample_rate = 8_000u32;
+    let count = 2 * sample_rate as usize; // 2 s — one chunk
+    let samples: Vec<f32> = (0..count)
+        .map(|n| std::f32::consts::TAU * 440.0 * n as f32 / sample_rate as f32)
+        .collect();
+    let mut bytes = Vec::new();
+    let data_len = (samples.len() * 2) as u32;
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for s in &samples {
+        let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("fixture.wav");
+    std::fs::write(&path, bytes)?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,6 +415,7 @@ mod tests {
                 crate::backend::scene_bridge::SCENE_PRESET_APPLY_CAPABILITY,
                 "search.query",
                 soryn_ai::TRANSCRIBE_CAPABILITY,
+                soryn_ai::TRANSCRIBE_FILE_CAPABILITY,
                 soryn_ai::VISION_ASK_CAPABILITY,
                 soryn_ai::VISION_EMBED_CAPABILITY,
                 soryn_ai::VISION_OCR_CAPABILITY,
@@ -358,6 +432,19 @@ mod tests {
         assert!(
             vision_failure.contains("vision.ask"),
             "the failure names the capability: {vision_failure}"
+        );
+        // D4.3: the transcription round trip degraded typed — the
+        // fixture clip is real and decodable, the typed gates (scope,
+        // tier, path) pass in this session, so the failure is the
+        // model-load step, named by the capability: the same
+        // question → typed answer OR typed failure contract.
+        let transcribe_failure = summary
+            .transcribe_failure
+            .as_ref()
+            .expect("typed transcription failure recorded");
+        assert!(
+            transcribe_failure.contains("transcribe"),
+            "the failure names the capability: {transcribe_failure}"
         );
         // Both seeded invoices contain "invoice"; BM25 is lexical —
         // no stemming — so the query uses the singular form.
