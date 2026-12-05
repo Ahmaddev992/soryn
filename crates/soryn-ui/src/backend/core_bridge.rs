@@ -303,6 +303,7 @@ impl CoreBackend {
                     .filter(|url| !url.trim().is_empty())
                     .map(str::to_string),
                 usage_recording: live.usage_recording(),
+                quick_action_pins: live.quick_action_pins().to_vec(),
                 lab_endpoint_configured: std::env::var_os(soryn_lab::capability::LAB_ENDPOINT_ENV)
                     .is_some_and(|v| !v.is_empty()),
                 folders: live
@@ -360,6 +361,38 @@ impl CoreBackend {
                 .map(|_| ())
                 .map_err(|e| BackendError::Unavailable {
                     reason: format!("usage-recording setting could not be saved: {e}"),
+                })
+        })
+    }
+
+    /// D4.4: persist the palette's pinned quick actions. The full list
+    /// replaces the store's list; an invalid row is a typed error
+    /// before any write (a blank pin could never be invoked).
+    pub fn set_quick_action_pins(&self, pins: Vec<String>) -> BackendFuture<()> {
+        let settings = Arc::clone(&self.settings);
+        Box::pin(async move {
+            // Validation first (blank ids are typed errors before any
+            // file write): input-derived, so the closure below cannot
+            // fail it — the save_search pattern.
+            let mut scratch = Vec::new();
+            for pin in &pins {
+                if pin.trim().is_empty() {
+                    return Err(BackendError::CapabilityFailed {
+                        capability: "settings.quick_action_pins".to_string(),
+                        message: "quick-action pin needs a capability id".to_string(),
+                    });
+                }
+                scratch.push(pin.trim().to_string());
+            }
+            settings
+                .update(|live| {
+                    live.set_quick_action_pins(scratch.clone())
+                        .expect("validated above: input-derived check");
+                })
+                .await
+                .map(|_| ())
+                .map_err(|e| BackendError::Unavailable {
+                    reason: format!("quick-action pins could not be saved: {e}"),
                 })
         })
     }
@@ -1170,6 +1203,10 @@ impl ShellBackend for CoreBackend {
 
     fn set_usage_recording(&self, enabled: bool) -> BackendFuture<()> {
         self.set_usage_recording(enabled)
+    }
+
+    fn set_quick_action_pins(&self, pins: Vec<String>) -> BackendFuture<()> {
+        self.set_quick_action_pins(pins)
     }
 
     fn export_settings(&self) -> BackendFuture<Vec<u8>> {

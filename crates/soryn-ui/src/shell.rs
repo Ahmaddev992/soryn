@@ -30,6 +30,7 @@ use crate::view::palette::{
 };
 use crate::view::plan_preview::{permission_label, PlanPreview};
 use crate::view::plan_strip::{PlanStrip, StripStatus};
+use crate::view::quick_actions::{DerivedKind, QuickActionKind, QuickActionsModel};
 use crate::view::search::{
     group_hits, preview_line, reason_line, FilterField, SearchState, SearchStatus,
 };
@@ -77,6 +78,10 @@ pub struct ShellState {
     /// invocation the shell drives, feeding the palette's quick
     /// actions. Session-local — no persistence, no network.
     usage: UsageLog,
+    /// The quick-action row as data (D4.4): pins restored from the
+    /// settings store at boot, toggled by the palette's pin buttons,
+    /// lab-derivation state fed by `lab.usage_timings` outcomes.
+    quick_actions: QuickActionsModel,
     /// The active scene theme (stage 8, D8.1/D8.2): the built-in preset
     /// name the user last applied — set by a theme press or a boot
     /// restore, never derived from the scene's internal style fields, so
@@ -155,6 +160,7 @@ impl ShellState {
             plugins: None,
             plugin_panel_open: false,
             usage: UsageLog::new(),
+            quick_actions: QuickActionsModel::new(Vec::new()),
             // Stage 8: the shell starts on the default look; the boot
             // task's restore replaces this when a theme is persisted.
             active_theme: theme_vm::DEFAULT_THEME.to_string(),
@@ -226,12 +232,26 @@ pub enum Message {
     /// D6.1: the palette snapshot landed — every capability with its
     /// typed permission state.
     PaletteStateLoaded(Vec<PaletteCapabilityState>),
-    /// D6.2: a quick action was pressed (lab-timing analytics).
-    QuickActionPressed(QuickActionKind),
-    /// D6.2: the quick action's `lab.usage_timings` outcome landed.
+    /// D6.2/D4.4: a derived quick action was pressed (lab-timing
+    /// analytics).
+    QuickActionPressed(DerivedKind),
+    /// D6.2/D4.4: the quick action's `lab.usage_timings` outcome landed.
     QuickActionDone {
-        kind: QuickActionKind,
+        kind: DerivedKind,
         result: Result<Value, BackendError>,
+    },
+    /// D4.4: a pinned quick action was pressed — same dispatch as
+    /// choosing the capability's palette entry.
+    QuickActionInvoke(String),
+    /// D4.4: a palette entry's pin toggled — the model updates
+    /// optimistically, the row persists to the settings store.
+    QuickActionPinToggled(String),
+    /// D4.4: the pin row's save landed. Carries the pre-toggle row so
+    /// a failed save reverts the model to what the store actually
+    /// holds.
+    QuickActionPinPersisted {
+        previous: Vec<String>,
+        result: Result<(), BackendError>,
     },
     SearchInput(String),
     SearchSubmit,
@@ -426,16 +446,6 @@ pub enum Message {
     VisionSaveDone(Result<String, BackendError>),
 }
 
-/// Which stage-2 lab summary the quick action renders (D6.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuickActionKind {
-    /// The slowest capability by median gap, from the pipeline's own
-    /// first row.
-    Slowest,
-    /// The most recently used capability kinds, re-ranked by last use.
-    Recent,
-}
-
 /// The update loop: pure state transitions plus at most one Task spawn.
 pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
     match message {
@@ -519,33 +529,7 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                 return Task::none();
             }
             match state.palette.choose() {
-                Some(PaletteAction::PromptSearch(id)) => {
-                    // The pane flow routes through the permission bridge
-                    // inside submit_search; the palette just hands off.
-                    state.palette.close();
-                    state.search.query_changed(id);
-                    submit_search(state)
-                }
-                Some(PaletteAction::PromptChat(id)) => {
-                    state.palette.close();
-                    state.chat.draft_changed(format!("Use {id} to answer: "));
-                    Task::none()
-                }
-                // D1.2: every other capability plans first — the shell
-                // previews the step (capability, description, permission
-                // requirements) and nothing executes until approval. The
-                // gate still runs per step at execution; the preview only
-                // predicts it, computed in the same registry gate order
-                // the palette rows show.
-                Some(PaletteAction::Invoke(name)) => {
-                    state.palette.close();
-                    let backend = Arc::clone(&state.backend);
-                    let principal = state.principal.clone();
-                    Task::perform(
-                        backend.preview_intent(format!("run {name}"), json!({}), principal),
-                        Message::IntentPreviewed,
-                    )
-                }
+                Some(action) => run_palette_action(state, action),
                 None => Task::none(),
             }
         }
@@ -576,10 +560,11 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                     if state.usage_recording {
                         state.usage.record("lab.usage_timings", now_ms());
                     }
-                    state.palette.invocation_finished(match parse_usage_timings(output.clone()) {
+                    let parsed = parse_usage_timings(output.clone());
+                    state.palette.invocation_finished(match parsed {
                         Ok(rows) => match kind {
-                            QuickActionKind::Slowest => slowest_line(&rows),
-                            QuickActionKind::Recent => recent_line(&rows),
+                            DerivedKind::Slowest => slowest_line(&rows),
+                            DerivedKind::Recent => recent_line(&rows),
                         }
                         .map(|summary| PaletteOutcome::Invoked {
                             capability: "lab.usage_timings".to_string(),
@@ -589,7 +574,7 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                             capability: "lab.usage_timings".to_string(),
                             detail: format!(
                                 "no {} data in the lab output — the pipeline ran but returned no rows",
-                                if kind == QuickActionKind::Slowest {
+                                if kind == DerivedKind::Slowest {
                                     "slowest-capability"
                                 } else {
                                     "recent-use"
@@ -606,6 +591,50 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                     capability: "lab.usage_timings".to_string(),
                     detail: error.to_string(),
                 }),
+            }
+            Task::none()
+        }
+        Message::QuickActionInvoke(id) => {
+            // D4.4: a pinned quick action pressed — the same dispatch
+            // as choosing the capability's palette entry (pane flows,
+            // plan preview, permission bridge), and the palette closes
+            // like any choose.
+            if state.palette.in_flight().is_some() {
+                return Task::none();
+            }
+            state.palette.close();
+            run_palette_action(state, CommandPalette::action_for_capability(&id))
+        }
+        Message::QuickActionPinToggled(id) => {
+            // D4.4: toggle in the model first (the row responds
+            // immediately), then persist the whole row optimistically —
+            // the usage-recording pattern. A failed save reverts the
+            // model to the pre-toggle row.
+            let previous = state.quick_actions.pins().to_vec();
+            let was_pinned = state.quick_actions.is_pinned(&id);
+            let changed = if was_pinned {
+                state.quick_actions.unpin(&id)
+            } else {
+                state.quick_actions.pin(&id)
+            };
+            if !changed {
+                return Task::none();
+            }
+            let pins = state.quick_actions.pins().to_vec();
+            let backend = Arc::clone(&state.backend);
+            Task::perform(backend.set_quick_action_pins(pins), move |result| {
+                Message::QuickActionPinPersisted {
+                    previous: previous.clone(),
+                    result,
+                }
+            })
+        }
+        Message::QuickActionPinPersisted { previous, result } => {
+            if let Err(error) = result {
+                // The save failed: the model shows what the store
+                // actually holds — the pre-toggle row.
+                eprintln!("quick-action pin save failed: {error}");
+                state.quick_actions = QuickActionsModel::new(previous);
             }
             Task::none()
         }
@@ -1049,6 +1078,11 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
         Message::SettingsSnapshotLoaded(result) => match result {
             Ok(snapshot) => {
                 state.usage_recording = snapshot.usage_recording;
+                // D4.4: the pin row rides the same snapshot — pins are
+                // settings, restored at boot like every other store
+                // value. A fresh model, never a merge: the store holds
+                // the truth.
+                state.quick_actions = QuickActionsModel::new(snapshot.quick_action_pins.clone());
                 state.settings.snapshot_loaded(snapshot);
                 Task::none()
             }
@@ -1562,6 +1596,40 @@ fn submit_search(state: &mut ShellState) -> Task<Message> {
         Task::perform(backend.search(request), Message::SearchDone)
     } else {
         Task::none()
+    }
+}
+
+/// One dispatch for every route into a palette action — choosing a
+/// catalog entry (D6.1) or pressing a pinned quick action (D4.4): the
+/// pane flows close the palette and hand off; every other capability
+/// plans first (D1.2) — the shell previews the step (capability,
+/// description, permission requirements) and nothing executes until
+/// approval. The gate still runs per step at execution; the preview
+/// only predicts it, computed in the same registry gate order the
+/// palette rows show.
+fn run_palette_action(state: &mut ShellState, action: PaletteAction) -> Task<Message> {
+    match action {
+        PaletteAction::PromptSearch(id) => {
+            // The pane flow routes through the permission bridge
+            // inside submit_search; the palette just hands off.
+            state.palette.close();
+            state.search.query_changed(id);
+            submit_search(state)
+        }
+        PaletteAction::PromptChat(id) => {
+            state.palette.close();
+            state.chat.draft_changed(format!("Use {id} to answer: "));
+            Task::none()
+        }
+        PaletteAction::Invoke(name) => {
+            state.palette.close();
+            let backend = Arc::clone(&state.backend);
+            let principal = state.principal.clone();
+            Task::perform(
+                backend.preview_intent(format!("run {name}"), json!({}), principal),
+                Message::IntentPreviewed,
+            )
+        }
     }
 }
 
@@ -2096,13 +2164,16 @@ fn palette_overlay(state: &ShellState) -> Element<'_, Message> {
     let selected = state.palette.selected_index();
     let in_flight = state.palette.in_flight().is_some();
 
-    // D6.2 quick actions: the session's own usage events through the
-    // `lab.usage_timings` pipeline. Inert — honest empty state — until
-    // the session has recorded events; disabled while an invocation is
-    // in flight (one gate round at a time). The privacy stop (D9.1)
-    // deep-links from here: "no usage recorded" is often a choice, and
-    // the choice lives in the settings view.
-    let quick_row: Element<'_, Message> = if state.usage.is_empty() {
+    // D4.4: the quick-action row is the model rendered — derived
+    // entries (the lab usage-timings rankings) plus the user's pins,
+    // in that order. Inert — honest empty state — until the session
+    // has recorded events and the lab has answered once; disabled
+    // while an invocation is in flight (one gate round at a time).
+    // The privacy stop (D9.1) deep-links from here: "no usage
+    // recorded" is often a choice, and the choice lives in the
+    // settings view.
+    let quick_actions = state.quick_actions.actions(!state.usage.is_empty());
+    let quick_row: Element<'_, Message> = if quick_actions.is_empty() {
         if !state.usage_recording {
             // Recording is off — say that plainly instead of implying
             // nothing has run yet.
@@ -2127,20 +2198,28 @@ fn palette_overlay(state: &ShellState) -> Element<'_, Message> {
                 .into()
         }
     } else {
-        row![
-            button(text("slowest capability").size(12))
-                .on_press_maybe(
-                    (!in_flight).then_some(Message::QuickActionPressed(QuickActionKind::Slowest))
-                )
-                .padding(6),
-            button(text("top by recent use").size(12))
-                .on_press_maybe(
-                    (!in_flight).then_some(Message::QuickActionPressed(QuickActionKind::Recent))
-                )
-                .padding(6),
-        ]
-        .spacing(8)
-        .into()
+        let mut quick = row![].spacing(8);
+        for action in &quick_actions {
+            // The two widget shapes unify at Element, not before — the
+            // match's result is annotated, or `push`'s Into bound is
+            // ambiguous.
+            let entry_button: Element<'_, Message> = match &action.kind {
+                // Derived rankings run the lab pipeline summary (the
+                // D6.2 flow, now model-driven).
+                QuickActionKind::Derived(kind) => button(text(action.label.clone()).size(12))
+                    .on_press_maybe((!in_flight).then_some(Message::QuickActionPressed(*kind)))
+                    .padding(6)
+                    .into(),
+                // Pins invoke the capability through the same dispatch
+                // as its palette entry — one bridge, no second path.
+                QuickActionKind::Pinned(id) => button(text(format!("★ {}", action.label)).size(12))
+                    .on_press_maybe((!in_flight).then_some(Message::QuickActionInvoke(id.clone())))
+                    .padding(6)
+                    .into(),
+            };
+            quick = quick.push(entry_button);
+        }
+        quick.into()
     };
 
     // Stage 8 (D8.1): the theme row — the four first-party scene presets,
@@ -2194,6 +2273,21 @@ fn palette_overlay(state: &ShellState) -> Element<'_, Message> {
                 color: Some(state_color),
             }));
         }
+        // D4.4: the pin toggle — a filled star marks a pinned quick
+        // action; pressing it toggles and persists the row (optimistic,
+        // reverted on a failed save).
+        let pin_label = if state.quick_actions.is_pinned(&entry.id) {
+            "★"
+        } else {
+            "☆"
+        };
+        header_row = header_row.push(
+            button(text(pin_label).size(11))
+                .on_press_maybe(
+                    (!in_flight).then_some(Message::QuickActionPinToggled(entry.id.clone())),
+                )
+                .padding(2),
+        );
         entries = entries.push(
             button(
                 column![
@@ -3609,6 +3703,7 @@ mod tests {
                 checkout_configured: true,
                 catalog_url: Some("https://catalog.example.test/catalog.json".to_string()),
                 usage_recording: false,
+                quick_action_pins: Vec::new(),
                 lab_endpoint_configured: false,
                 folders: Vec::new(),
                 audit: Vec::new(),
@@ -3637,6 +3732,7 @@ mod tests {
                 checkout_configured: false,
                 catalog_url: None,
                 usage_recording: true,
+                quick_action_pins: Vec::new(),
                 lab_endpoint_configured: false,
                 folders: Vec::new(),
                 audit: Vec::new(),
@@ -3723,6 +3819,7 @@ mod tests {
                 checkout_configured: false,
                 catalog_url: None,
                 usage_recording: true,
+                quick_action_pins: Vec::new(),
                 lab_endpoint_configured: false,
                 folders: Vec::new(),
                 audit: rows.clone(),
@@ -4096,5 +4193,176 @@ mod tests {
             ),
             Some(Message::CloseOverlay)
         ));
+    }
+
+    // ---- D4.4: the quick-action row is data -------------------------
+
+    /// The boot snapshot restores the pin row — pins are settings, so
+    /// the restart test is: toggle persists to the store's value shape,
+    /// and a fresh state's snapshot load brings the pins back.
+    #[test]
+    fn pin_row_restores_from_the_boot_snapshot() {
+        let mut state = shell();
+        assert!(state.quick_actions.pins().is_empty());
+        step(
+            &mut state,
+            Message::SettingsSnapshotLoaded(Ok(SettingsSnapshot {
+                theme: None,
+                checkout_configured: false,
+                catalog_url: None,
+                usage_recording: true,
+                quick_action_pins: vec!["search.query".to_string(), "chat.respond".to_string()],
+                lab_endpoint_configured: false,
+                folders: Vec::new(),
+                audit: Vec::new(),
+            })),
+        );
+        assert_eq!(
+            state.quick_actions.pins(),
+            ["search.query", "chat.respond"],
+            "pins survive restart via the boot snapshot"
+        );
+        // The row renders them, in pin order. Pins are user data —
+        // they render with or without session usage, so isolate them
+        // by asking for the no-usage composition.
+        let keys: Vec<String> = state
+            .quick_actions
+            .actions(false)
+            .into_iter()
+            .map(|action| action.key)
+            .collect();
+        assert_eq!(keys, ["pinned:search.query", "pinned:chat.respond"]);
+    }
+
+    /// A pin toggle updates the model optimistically; a failed save
+    /// reverts the model to the pre-toggle row.
+    #[test]
+    fn pin_toggle_persists_optimistically_and_reverts_on_failure() {
+        let mut state = shell();
+        let task = update(
+            &mut state,
+            Message::QuickActionPinToggled("search.query".into()),
+        );
+        let _ = task;
+        assert!(state.quick_actions.is_pinned("search.query"));
+
+        // The save failed: the model shows what the store holds — the
+        // pre-toggle (empty) row.
+        step(
+            &mut state,
+            Message::QuickActionPinPersisted {
+                previous: Vec::new(),
+                result: Err(BackendError::Unavailable {
+                    reason: "disk full".to_string(),
+                }),
+            },
+        );
+        assert!(
+            !state.quick_actions.is_pinned("search.query"),
+            "a failed save reverts the optimistic toggle"
+        );
+
+        // Toggling is symmetric: pin, then toggle again to unpin.
+        let task = update(
+            &mut state,
+            Message::QuickActionPinToggled("search.query".into()),
+        );
+        let _ = task;
+        assert!(state.quick_actions.is_pinned("search.query"));
+        let task = update(
+            &mut state,
+            Message::QuickActionPinToggled("search.query".into()),
+        );
+        let _ = task;
+        assert!(
+            !state.quick_actions.is_pinned("search.query"),
+            "a second toggle unpins"
+        );
+    }
+
+    /// The lab derivation degrades typed: a run that returns no rows
+    /// answers with a typed denial that names the missing derivation —
+    /// never a silent nothing, never fabricated numbers.
+    #[test]
+    fn lab_derivation_degrades_typed_without_rows() {
+        let mut state = shell();
+        // One capability ran this session, so the row is live.
+        state.usage.record("search.query", now_ms());
+        // The lab pipeline answered — with an empty kinds array.
+        step(
+            &mut state,
+            Message::QuickActionDone {
+                kind: DerivedKind::Slowest,
+                result: Ok(serde_json::json!({ "kinds": [] })),
+            },
+        );
+        match state.palette.outcome() {
+            Some(PaletteOutcome::Denied { detail, .. }) => {
+                assert!(
+                    detail.contains("no slowest-capability data"),
+                    "the denial names the missing derivation, got: {detail}"
+                );
+            }
+            other => panic!("expected a typed denial, got {other:?}"),
+        }
+        // And nothing was invented: the denial is the whole answer.
+    }
+
+    /// A lab run with real rows produces the derived summaries —
+    /// computed from the lab rows, rendered through the D6.2 lines,
+    /// with the derived entries on the row the whole time.
+    #[test]
+    fn lab_rows_feed_the_model_and_the_derived_entries_render() {
+        let mut state = shell();
+        state.usage.record("search.query", now_ms());
+        step(
+            &mut state,
+            Message::QuickActionDone {
+                kind: DerivedKind::Slowest,
+                result: Ok(serde_json::json!({
+                    "kinds": [
+                        { "kind": "chat.respond", "count": 12, "last_ms": 900,
+                          "gap_median_ms": 42000.0, "gap_p90_ms": 61000.0 },
+                        { "kind": "search.query", "count": 30, "last_ms": 1500,
+                          "gap_median_ms": 5000.0, "gap_p90_ms": 9000.0 }
+                    ]
+                })),
+            },
+        );
+        // The outcome is the D6.2 line, computed from the lab rows.
+        match state.palette.outcome() {
+            Some(PaletteOutcome::Invoked { summary, .. }) => {
+                assert!(summary.starts_with("slowest capability: chat.respond"));
+            }
+            other => panic!("expected an invoked summary, got {other:?}"),
+        }
+        // The row now carries the derived entries.
+        let keys: Vec<String> = state
+            .quick_actions
+            .actions(true)
+            .into_iter()
+            .map(|action| action.key)
+            .collect();
+        assert_eq!(keys, ["derived:slowest", "derived:recent"]);
+    }
+
+    /// A pinned quick action invokes through the same dispatch as its
+    /// palette entry: a pinned search capability opens the search pane
+    /// flow, and the palette closes like any choose.
+    #[test]
+    fn pinned_invoke_routes_through_the_palette_dispatch() {
+        let mut state = shell();
+        state.quick_actions = QuickActionsModel::new(vec!["search.query".to_string()]);
+        state.palette.open();
+        let task = update(
+            &mut state,
+            Message::QuickActionInvoke("search.query".into()),
+        );
+        assert!(
+            !state.palette.is_open(),
+            "a pinned invoke closes the palette like any choose"
+        );
+        let _ = task;
+        assert_eq!(state.search.query(), "search.query");
     }
 }

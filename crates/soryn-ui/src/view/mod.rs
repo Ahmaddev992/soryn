@@ -9,6 +9,7 @@ pub mod chat;
 pub mod palette;
 pub mod plan_preview;
 pub mod plan_strip;
+pub mod quick_actions;
 pub mod search;
 pub mod settings;
 pub mod theme;

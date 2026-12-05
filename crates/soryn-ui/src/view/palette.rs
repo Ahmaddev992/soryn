@@ -147,12 +147,20 @@ impl CommandPalette {
     /// panes route through the permission bridge themselves); every
     /// other capability invokes directly.
     fn action_for(entry: &PaletteEntry) -> PaletteAction {
-        if entry.id.starts_with("search.") {
-            PaletteAction::PromptSearch(entry.id.clone())
-        } else if entry.id.starts_with("chat.") {
-            PaletteAction::PromptChat(entry.id.clone())
+        Self::action_for_capability(&entry.id)
+    }
+
+    /// The action a capability id maps to, without an entry — the
+    /// quick-action pins route through the same dispatch (D4.4), so a
+    /// pinned `search.query` opens the search pane exactly like
+    /// choosing the catalog row does.
+    pub fn action_for_capability(id: &str) -> PaletteAction {
+        if id.starts_with("search.") {
+            PaletteAction::PromptSearch(id.to_string())
+        } else if id.starts_with("chat.") {
+            PaletteAction::PromptChat(id.to_string())
         } else {
-            PaletteAction::Invoke(entry.id.clone())
+            PaletteAction::Invoke(id.to_string())
         }
     }
 

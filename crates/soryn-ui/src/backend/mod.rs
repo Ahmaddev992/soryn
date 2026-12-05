@@ -453,6 +453,11 @@ pub trait ShellBackend: Send + Sync {
     /// store; it changes recording behavior only — no data is deleted.
     fn set_usage_recording(&self, enabled: bool) -> BackendFuture<()>;
 
+    /// D4.4: persist the palette's pinned quick actions (capability
+    /// ids, pin order). The full list replaces the store's list —
+    /// pin/unpin is a whole-row write.
+    fn set_quick_action_pins(&self, pins: Vec<String>) -> BackendFuture<()>;
+
     /// Export the settings (D9.2) as signed file bytes: the tier is
     /// dropped at the type level, the signature is Ed25519 over the
     /// canonical payload, and the machine-local signing key is created
