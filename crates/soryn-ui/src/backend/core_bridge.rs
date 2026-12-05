@@ -455,11 +455,12 @@ impl CoreBackend {
                     &soryn_automation::MemoryAuditTrail::new(),
                 )
             };
-            let outcome = tokio::task::spawn_blocking(run_automation)
-                .await
-                .map_err(|error| BackendError::Unavailable {
-                    reason: format!("dry-run task failed: {error}"),
-                })?;
+            // iced's executor polls backend futures outside any tokio
+            // runtime, so spawn_blocking panics here (the live dry-run
+            // press died exactly that way). The run is bounded by the
+            // same 2s budget every automation gets — run it inline,
+            // matching every other bridge method.
+            let outcome = run_automation();
             // A trigger mismatch cannot happen (Manual event against
             // any trigger passes the runner's match for Manual), but a
             // mismatch is still typed, never swallowed.

@@ -349,6 +349,9 @@ pub enum Message {
     /// D3.2: open the automation editor (palette entry / status-bar
     /// press) — blank drafts, or the last session's work in progress.
     AutomationEditorOpened,
+    /// D3.2: Tab inside the editor overlay — iced's built-in widgets
+    /// have no focus traversal, so the shell cycles focus itself.
+    AutomationFocusNext,
     /// D3.2: the editor's name draft changed.
     AutomationNameChanged(String),
     /// D3.2: cycle the trigger picker forward (`]`).
@@ -1123,7 +1126,16 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             // (drafts persist) shows the work in progress.
             state.automation_script_content =
                 iced::widget::text_editor::Content::with_text(editor.script());
-            Task::none()
+            // Keyboard-first: opening the editor lands focus in the
+            // name field, the first thing an author types.
+            text_input::focus::<Message>(AUTOMATION_NAME_INPUT_ID).map(|_| Message::Noop)
+        }
+        Message::AutomationFocusNext => {
+            // Tab anywhere in the shell cycles widget focus; the
+            // editor is where it matters — name field, trigger
+            // fields, permission checkboxes, script pane, actions —
+            // the full authoring loop without the pointer.
+            iced::widget::focus_next::<Message>()
         }
         Message::AutomationNameChanged(name) => {
             if let Some(editor) = &mut state.automation_editor {
@@ -1412,54 +1424,66 @@ fn submit_search(state: &mut ShellState) -> Task<Message> {
 /// palette or panels. With the preview open, Alt+↑/↓ reorder the
 /// selected step. Everything else passes through to focused widgets.
 pub fn keyboard_subscription() -> Subscription<Message> {
-    keyboard::on_key_press(|key, modifiers| {
-        if let keyboard::Key::Named(named) = &key {
-            return match named {
-                // D1.2 + D3.2: Alt+arrows move the selected thing —
-                // the previewed plan's step when the preview is open,
-                // the editor's permission-checklist cursor when the
-                // editor is open. The update loop routes by what is
-                // open; the two overlays never coexist.
-                keyboard::key::Named::ArrowUp if modifiers.alt() => Some(Message::PlanStepMove(-1)),
-                keyboard::key::Named::ArrowDown if modifiers.alt() => {
-                    Some(Message::PlanStepMove(1))
-                }
-                // D3.2: Alt+Left/Right cycle the editor's trigger
-                // picker (no character typed, so they are safe while
-                // a text field has focus).
-                keyboard::key::Named::ArrowLeft if modifiers.alt() => {
-                    Some(Message::AutomationTriggerCycledBack)
-                }
-                keyboard::key::Named::ArrowRight if modifiers.alt() => {
-                    Some(Message::AutomationTriggerCycled)
-                }
-                // D3.2: Alt+Space toggles the permission row under the
-                // checklist cursor — a modifier combo, so it cannot
-                // fire while the user is typing in a draft field.
-                keyboard::key::Named::Space if modifiers.alt() => {
-                    Some(Message::AutomationPermissionToggledAtCursor)
-                }
-                keyboard::key::Named::ArrowUp => Some(Message::PaletteMove(-1)),
-                keyboard::key::Named::ArrowDown => Some(Message::PaletteMove(1)),
-                keyboard::key::Named::Enter => Some(Message::PaletteChoose),
-                keyboard::key::Named::Escape => Some(Message::CloseOverlay),
+    keyboard::on_key_press(map_key_to_message)
+}
+
+/// The subscription's pure key map — one match, shared by the runtime
+/// subscription and the keyboard tests, so a binding and its test can
+/// never drift apart.
+fn map_key_to_message(key: keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Message> {
+    if let keyboard::Key::Named(named) = &key {
+        return match named {
+            // D1.2 + D3.2: Alt+arrows move the selected thing —
+            // the previewed plan's step when the preview is open,
+            // the editor's permission-checklist cursor when the
+            // editor is open. The update loop routes by what is
+            // open; the two overlays never coexist.
+            keyboard::key::Named::ArrowUp if modifiers.alt() => Some(Message::PlanStepMove(-1)),
+            keyboard::key::Named::ArrowDown if modifiers.alt() => Some(Message::PlanStepMove(1)),
+            // D3.2: Alt+Left/Right cycle the editor's trigger
+            // picker (no character typed, so they are safe while
+            // a text field has focus).
+            keyboard::key::Named::ArrowLeft if modifiers.alt() => {
+                Some(Message::AutomationTriggerCycledBack)
+            }
+            keyboard::key::Named::ArrowRight if modifiers.alt() => {
+                Some(Message::AutomationTriggerCycled)
+            }
+            // D3.2: Alt+Space toggles the permission row under the
+            // checklist cursor — a modifier combo, so it cannot
+            // fire while the user is typing in a draft field.
+            keyboard::key::Named::Space if modifiers.alt() => {
+                Some(Message::AutomationPermissionToggledAtCursor)
+            }
+            keyboard::key::Named::ArrowUp => Some(Message::PaletteMove(-1)),
+            keyboard::key::Named::ArrowDown => Some(Message::PaletteMove(1)),
+            keyboard::key::Named::Enter => Some(Message::PaletteChoose),
+            keyboard::key::Named::Escape => Some(Message::CloseOverlay),
+            // D3.2: Tab cycles widget focus — the editor's fields,
+            // checkboxes, script pane, and actions are all reachable
+            // without the pointer.
+            keyboard::key::Named::Tab => Some(Message::AutomationFocusNext),
+            _ => None,
+        };
+    }
+    if let keyboard::Key::Character(character) = &key {
+        if modifiers.control() {
+            return match character.as_str() {
+                "k" => Some(Message::TogglePalette),
+                // D3.2: Save (Ctrl+S) and Dry-run (Ctrl+D). The
+                // update arms are inert unless the editor is open.
+                "s" => Some(Message::AutomationSavePressed),
+                "d" => Some(Message::AutomationDryRunPressed),
+                // D3.2: the editor itself is keyboard-openable —
+                // Ctrl+Shift+A, a combo no text field consumes.
+                // Shift reports the character uppercase ("A"); match
+                // both spellings.
+                "a" | "A" if modifiers.shift() => Some(Message::AutomationEditorOpened),
                 _ => None,
             };
         }
-        if let keyboard::Key::Character(character) = &key {
-            if modifiers.control() {
-                return match character.as_str() {
-                    "k" => Some(Message::TogglePalette),
-                    // D3.2: Save (Ctrl+S) and Dry-run (Ctrl+D). The
-                    // update arms are inert unless the editor is open.
-                    "s" => Some(Message::AutomationSavePressed),
-                    "d" => Some(Message::AutomationDryRunPressed),
-                    _ => None,
-                };
-            }
-        }
-        None
-    })
+    }
+    None
 }
 
 /// The view: dark, restrained, panes over the (external) scene layer.
@@ -1864,6 +1888,9 @@ fn search_pane(state: &ShellState) -> Element<'_, Message> {
 /// The palette's command-input widget id — focused when the palette
 /// opens, so keystrokes land in the filter immediately.
 const PALETTE_INPUT_ID: &str = "palette-command-input";
+/// D3.2: the automation editor's name field — focused on open so
+/// authoring starts keyboard-first.
+const AUTOMATION_NAME_INPUT_ID: &str = "automation-name-input";
 
 /// Palette entry button style: quiet surface normally, a subtle
 /// accent highlight on the selected row — never the default filled
@@ -2531,13 +2558,16 @@ fn automation_editor_overlay(state: &ShellState) -> Element<'_, Message> {
             .style(|_| text::Style { color: Some(INK) }),
     );
 
-    // Name draft — the file stem the store saves under.
+    // Name draft — the file stem the store saves under. Its id lets
+    // the open arm focus it: opening the editor lands the keyboard in
+    // the first field, so authoring never needs the pointer.
     body = body.push(
         text_input(
             "Automation name (letters, digits, '-' or '_')",
             editor.name(),
         )
         .on_input(Message::AutomationNameChanged)
+        .id(text_input::Id::new(AUTOMATION_NAME_INPUT_ID))
         .size(14)
         .width(Length::Fill),
     );
@@ -3582,5 +3612,44 @@ mod tests {
             crate::view::automation_editor::TriggerKind::Manual,
             "Alt+Left cycled schedule -> manual"
         );
+    }
+
+    /// D3.2: the editor itself is keyboard-openable — Ctrl+Shift+A
+    /// opens it from the main shell, no pointer required.
+    #[test]
+    fn ctrl_shift_a_opens_the_editor() {
+        use keyboard::key;
+        let with_ctrl_shift = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+        let ctrl_only = keyboard::Modifiers::CTRL;
+
+        assert!(
+            matches!(
+                map_key_to_message(keyboard::Key::Character("a".into()), with_ctrl_shift),
+                Some(Message::AutomationEditorOpened)
+            ),
+            "Ctrl+Shift+A opens the editor"
+        );
+        // Shift reports the character uppercase — same binding.
+        assert!(
+            matches!(
+                map_key_to_message(keyboard::Key::Character("A".into()), with_ctrl_shift),
+                Some(Message::AutomationEditorOpened)
+            ),
+            "Ctrl+Shift+A opens the editor (uppercase spelling)"
+        );
+        // Without shift it is a plain Ctrl+A — no binding, so a text
+        // field's select-all is never shadowed by the editor open.
+        assert!(
+            map_key_to_message(keyboard::Key::Character("a".into()), ctrl_only).is_none(),
+            "plain Ctrl+A stays unbound"
+        );
+        // The named-key path still routes: Escape closes overlays.
+        assert!(matches!(
+            map_key_to_message(
+                keyboard::Key::Named(key::Named::Escape),
+                keyboard::Modifiers::empty()
+            ),
+            Some(Message::CloseOverlay)
+        ));
     }
 }
