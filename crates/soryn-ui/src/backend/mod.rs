@@ -45,6 +45,27 @@ pub struct SearchHit {
     pub content_type: String,
 }
 
+/// One semantic group of similar hits (D5.2), display-ready.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticGroup {
+    /// Locally derived group name (e.g. `invoices`).
+    pub label: String,
+    /// Member doc ids.
+    pub members: Vec<String>,
+    /// Group-level preview line.
+    pub preview: String,
+}
+
+/// The `grouping` field of a search response (D5.2): semantic groups
+/// over the result set's stored embeddings, or the typed reason there
+/// are none. `None` for older payloads without the field — the
+/// established additive-contract default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchGrouping {
+    Grouped { groups: Vec<SemanticGroup> },
+    Ungrouped { reason: String },
+}
+
 /// The result of a hybrid search call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchResponse {
@@ -54,6 +75,9 @@ pub struct SearchResponse {
     /// recorded for them at index time (D7.2 honesty counter). `0` for
     /// older payloads without the field.
     pub date_unknown_skipped: u64,
+    /// Semantic grouping of the result set (D5.2). `None` for older
+    /// payloads — the pane renders no band then, nothing invented.
+    pub grouping: Option<SearchGrouping>,
 }
 
 /// The palette's typed permission state for one capability (D6.1). The
@@ -656,6 +680,8 @@ pub fn parse_search_response(query: &str, value: Value) -> Result<SearchResponse
         });
     }
 
+    let grouping = parse_grouping(&value);
+
     Ok(SearchResponse {
         query: query.to_string(),
         hits: parsed,
@@ -663,7 +689,47 @@ pub fn parse_search_response(query: &str, value: Value) -> Result<SearchResponse
             .get("date_unknown_skipped")
             .and_then(Value::as_u64)
             .unwrap_or(0),
+        grouping,
     })
+}
+
+/// The optional `grouping` field (D5.2). Unknown statuses and
+/// malformed group entries degrade to `None`/defaults per the
+/// additive-contract convention — an unexpected grouping never fails
+/// the whole response.
+fn parse_grouping(value: &Value) -> Option<SearchGrouping> {
+    let field = value.get("grouping")?;
+    match field.get("status").and_then(Value::as_str)? {
+        "grouped" => {
+            let groups = field
+                .get("groups")
+                .and_then(Value::as_array)?
+                .iter()
+                .map(|group| SemanticGroup {
+                    label: group
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    members: string_list(group.get("members")),
+                    preview: group
+                        .get("preview")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                })
+                .collect();
+            Some(SearchGrouping::Grouped { groups })
+        }
+        "ungrouped" => Some(SearchGrouping::Ungrouped {
+            reason: field
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        }),
+        _ => None,
+    }
 }
 
 /// String-array field with a typed default: missing/null/non-array
@@ -800,6 +866,60 @@ mod tests {
         assert!(response.hits[0].sources.is_empty());
         assert_eq!(response.hits[0].content_type, "");
         assert_eq!(response.date_unknown_skipped, 0);
+        // D5.2: no grouping field at all — the additive default.
+        assert!(response.grouping.is_none());
+    }
+
+    /// D5.2: the grouping field parses into typed groups, and an
+    /// unknown grouping status degrades to `None` rather than failing
+    /// the whole response.
+    #[test]
+    fn search_response_parses_grouping_additively() {
+        let payload = json!({
+            "hits": [{"path": "~/scans/invoice-1.pdf", "score": 0.9}],
+            "grouping": {
+                "status": "grouped",
+                "groups": [
+                    {"label": "invoice", "members": ["~/scans/invoice-1.pdf", "~/scans/invoice-2.pdf"],
+                     "preview": "2 results · invoice-1.pdf, invoice-2.pdf"}
+                ]
+            }
+        });
+        let response = parse_search_response("invoice", payload).unwrap();
+        match response.grouping {
+            Some(SearchGrouping::Grouped { groups }) => {
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0].label, "invoice");
+                assert_eq!(
+                    groups[0].members,
+                    vec!["~/scans/invoice-1.pdf", "~/scans/invoice-2.pdf"]
+                );
+                assert_eq!(
+                    groups[0].preview,
+                    "2 results · invoice-1.pdf, invoice-2.pdf"
+                );
+            }
+            other => panic!("expected grouped, got {other:?}"),
+        }
+
+        let degraded = parse_search_response(
+            "q",
+            json!({"hits": [], "grouping": {"status": "ungrouped", "reason": "no embedded documents in the result set"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            degraded.grouping,
+            Some(SearchGrouping::Ungrouped {
+                reason: "no embedded documents in the result set".to_string()
+            })
+        );
+
+        let unknown = parse_search_response(
+            "q",
+            json!({"hits": [], "grouping": {"status": "something-new"}}),
+        )
+        .unwrap();
+        assert!(unknown.grouping.is_none());
     }
 
     #[test]
