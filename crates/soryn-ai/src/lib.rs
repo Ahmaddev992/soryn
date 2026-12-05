@@ -19,6 +19,10 @@
 pub mod acquire;
 pub mod backend;
 pub mod bm25;
+/// The incremental embedding budget (D2.5): idle-first scheduling and a
+/// rolling-hour CPU ceiling for background embedding work — the same
+/// contract for the ONNX encoder and the stub fallback.
+pub mod budget;
 pub mod capability;
 pub mod chat;
 /// Model-directory configuration (D5.4): `soryn.toml` `[models]` table
@@ -64,6 +68,10 @@ pub use backend::{
     OcrBackend, Transcript, TranscriptionBackend, UnavailableBackend,
 };
 pub use bm25::{Bm25Index, ScoredMatch, DEFAULT_B, DEFAULT_K1};
+pub use budget::{
+    BudgetedEmbeddingBackend, DeferReason, EmbeddingBudget, EmbeddingBudgetConfig, ForegroundGuard,
+    DEFAULT_MAX_CPU_MINUTES_PER_HOUR,
+};
 pub use capability::{
     chat_backend_from_dirs, embedding_backend_from_dirs, ocr_backend_from_dirs,
     register_chat_capability, register_embed_text_capability, register_search_capability,
