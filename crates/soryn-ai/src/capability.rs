@@ -32,6 +32,7 @@ use crate::backend::{
     OcrBackend, StopFlag, TranscriptionBackend, UnavailableBackend,
 };
 use crate::bm25::{Bm25Index, ScoredMatch};
+use crate::budget::{BudgetedEmbeddingBackend, EmbeddingBudget, EmbeddingBudgetConfig};
 use crate::config::ModelDirs;
 use crate::content_type::{content_type, ContentType};
 use crate::embeddings::StubEmbeddingBackend;
@@ -700,18 +701,41 @@ pub fn ocr_backend_from_dirs(dirs: &ModelDirs) -> SharedOcrBackend {
 /// reports `Unavailable` unless a file exists at its model path, so a
 /// configured-but-absent model still degrades with a typed reason
 /// (never a fake embedding pretending to be the real thing).
-pub fn embedding_backend_from_dirs(dirs: &ModelDirs) -> SharedEmbeddingBackend {
+/// Assemble the text-embedding backend under the D2.5 embedding budget:
+/// whichever concrete backend is chosen — the ONNX encoder when the
+/// feature and a model directory are configured, the stub fallback
+/// otherwise — is wrapped so background embedding work yields to
+/// foreground load and respects the hourly CPU ceiling.
+pub fn assemble_embedding_backend(
+    dirs: &ModelDirs,
+    budget: &EmbeddingBudget,
+) -> SharedEmbeddingBackend {
     #[cfg(feature = "embeddings")]
     {
         if let Some(dir) = &dirs.embedding {
-            return Arc::new(crate::encoder::OnnxEmbeddingBackend::new(dir.clone()));
+            return Arc::new(BudgetedEmbeddingBackend::new(
+                crate::encoder::OnnxEmbeddingBackend::new(dir.clone()),
+                budget.clone(),
+            ));
         }
     }
     let model_path = match &dirs.embedding {
         Some(dir) => dir.join("model.onnx"),
         None => std::path::PathBuf::from("models/embeddings/model.onnx"),
     };
-    Arc::new(StubEmbeddingBackend::new(model_path))
+    Arc::new(BudgetedEmbeddingBackend::new(
+        StubEmbeddingBackend::new(model_path),
+        budget.clone(),
+    ))
+}
+
+/// Text-embedding backend for assembly (stage 5): the D2.5-budgeted
+/// backend with the default hourly ceiling.
+pub fn embedding_backend_from_dirs(dirs: &ModelDirs) -> SharedEmbeddingBackend {
+    assemble_embedding_backend(
+        dirs,
+        &EmbeddingBudget::new(EmbeddingBudgetConfig::default()),
+    )
 }
 
 /// Register `embed.text` — text into vector, using whichever embedding
