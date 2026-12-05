@@ -6964,4 +6964,67 @@ mod tests {
         ));
         assert!(state.reindex_stream_handle.is_none());
     }
+
+    /// The IndexHealth section renders offscreen for QA evidence —
+    /// the same convention as the first-run capture: the tiny-skia
+    /// backend drives the real `view`, and the PNGs are written only
+    /// when `SORYN_INDEX_HEALTH_CAPTURE` points at a directory (the
+    /// render still runs in CI; only the write is capture-run-only).
+    #[test]
+    fn index_health_section_renders_offscreen() {
+        // tc-1: the panel with a landed health read — the indexer's
+        // own counters, one error line. The boot snapshot lands first
+        // (the section body renders from it); the tour is marked
+        // complete so the settings overlay is the topmost surface.
+        let mut state = shell();
+        step(&mut state, first_run_snapshot(true));
+        step(
+            &mut state,
+            Message::SettingsDeepLink(SettingsSection::IndexHealth),
+        );
+        step(&mut state, Message::IndexHealthLoaded(Ok(health_fixture())));
+
+        // tc-2: a reindex run in progress — the live progress line.
+        let mut running = shell();
+        step(&mut running, first_run_snapshot(true));
+        step(
+            &mut running,
+            Message::SettingsDeepLink(SettingsSection::IndexHealth),
+        );
+        step(
+            &mut running,
+            Message::IndexHealthLoaded(Ok(health_fixture())),
+        );
+        step(&mut running, Message::IndexReindexStarted);
+        step(
+            &mut running,
+            Message::IndexReindexEvent(Ok(StreamEvent::Chunk {
+                data: json!({ "processed": 3, "total": 12 }),
+            })),
+        );
+        assert!(
+            matches!(
+                running.settings.reindex(),
+                ReindexUiState::Running {
+                    processed: 3,
+                    total: 12
+                }
+            ),
+            "the progress capture must show the running state"
+        );
+
+        if let Some(dir) = std::env::var("SORYN_INDEX_HEALTH_CAPTURE").ok() {
+            std::fs::create_dir_all(&dir).expect("create capture dir");
+            std::fs::write(
+                format!("{dir}/tc-1-index-health-panel.png"),
+                first_run_capture_frame(&state),
+            )
+            .expect("write capture PNG");
+            std::fs::write(
+                format!("{dir}/tc-2-reindex-progress.png"),
+                first_run_capture_frame(&running),
+            )
+            .expect("write capture PNG");
+        }
+    }
 }
