@@ -7,15 +7,21 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use iced::widget::{button, column, container, row, scrollable, stack, text, text_input};
+use iced::widget::{
+    button, checkbox, column, container, row, scrollable, stack, text, text_editor, text_input,
+};
 use iced::{
     keyboard, theme, Background, Border, Color, Element, Length, Subscription, Task, Theme,
 };
 
 use crate::backend::{
-    parse_chat_response, parse_usage_timings, BackendError, ChatResponse, PaletteCapabilityState,
-    PermissionState, PlanPreviewSnapshot, PluginCatalogSnapshot, PluginInstallOutcome,
-    SearchResponse, ShellBackend, TierStateSnapshot,
+    parse_chat_response, parse_usage_timings, AutomationDryRun, BackendError, ChatResponse,
+    PaletteCapabilityState, PermissionState, PlanPreviewSnapshot, PluginCatalogSnapshot,
+    PluginInstallOutcome, SearchResponse, ShellBackend, TierStateSnapshot,
+};
+use crate::view::automation_editor::{
+    invocation_line, AutomationEditor, DryRunReport, EditorError, FileEventKindDraft, TriggerField,
+    TriggerKind,
 };
 use crate::view::catalog::{CatalogPanel, InstallState};
 use crate::view::chat::ChatSession;
@@ -96,6 +102,14 @@ pub struct ShellState {
     /// button aborts it, dropping the event stream and cancelling
     /// generation structurally.
     chat_stream_handle: Option<iced::task::Handle>,
+    /// D3.2: the automation editor (overlay + drafts). `None` until
+    /// the editor opens; drafts persist for the next open.
+    automation_editor: Option<crate::view::automation_editor::AutomationEditor>,
+    /// D3.2: the script pane's buffer. The text_editor widget owns
+    /// its own edit state; this is the projection the widget reads
+    /// and the edit actions mutate, synced to the view-model's
+    /// script draft on every action.
+    automation_script_content: iced::widget::text_editor::Content,
 }
 
 impl ShellState {
@@ -142,6 +156,8 @@ impl ShellState {
             settings: SettingsView::new(),
             usage_recording: true,
             chat_stream_handle: None,
+            automation_editor: None,
+            automation_script_content: iced::widget::text_editor::Content::new(),
         }
     }
 
@@ -330,6 +346,46 @@ pub enum Message {
     /// D2.3: a folder operation's outcome landed — the fresh folder
     /// list on success, the typed rejection otherwise.
     FolderOpDone(Result<Vec<crate::view::settings::FolderSnapshot>, BackendError>),
+    /// D3.2: open the automation editor (palette entry / status-bar
+    /// press) — blank drafts, or the last session's work in progress.
+    AutomationEditorOpened,
+    /// D3.2: the editor's name draft changed.
+    AutomationNameChanged(String),
+    /// D3.2: cycle the trigger picker forward (`]`).
+    AutomationTriggerCycled,
+    /// D3.2: cycle the trigger picker backward (`[`).
+    AutomationTriggerCycledBack,
+    /// D3.2: a trigger field draft changed (schedule expression,
+    /// watched path, capability-event subscription).
+    AutomationTriggerFieldChanged(crate::view::automation_editor::TriggerField, String),
+    /// D3.2: toggle a file-event kind checkbox (file-event trigger).
+    AutomationEventKindToggled(crate::view::automation_editor::FileEventKindDraft),
+    /// D3.2: move the permission-checklist cursor (Alt+↑/↓ in the
+    /// editor) or toggle the row under it (Space).
+    AutomationPermissionCursorMoved(isize),
+    AutomationPermissionToggledAtCursor,
+    AutomationPermissionToggled(soryn_automation::Capability),
+    /// D3.2: the script pane's content changed (the TextEditor's
+    /// action stream, coalesced to the full draft).
+    AutomationScriptChanged(String),
+    /// D3.2: Save (Ctrl+S) — build + persist; the outcome lands as
+    /// the notice line.
+    AutomationSavePressed,
+    /// D3.2: the save's outcome landed.
+    AutomationSaveDone(Result<(), BackendError>),
+    /// D3.2: Dry-run (Ctrl+D) — build + execute against the stubbed
+    /// capability environment; the report lands as the report panel.
+    AutomationDryRunPressed,
+    /// D3.2: the dry run's report landed.
+    AutomationDryRunDone(Result<AutomationDryRun, BackendError>),
+    /// D3.2: close the editor (Escape) — drafts persist.
+    AutomationEditorClosed,
+    /// D3.2: the script pane's edit action (the text_editor's action
+    /// stream). The buffer performs it, then the view-model's script
+    /// draft syncs from the buffer.
+    AutomationScriptEdited(iced::widget::text_editor::Action),
+    /// D3.2: New — reset every draft to the blank automation.
+    AutomationNewPressed,
 }
 
 /// Which stage-2 lab summary the quick action renders (D6.2).
@@ -364,6 +420,14 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             // the preview, Escape is a rejection — nothing executed.
             if state.plan_preview.is_some() {
                 state.plan_preview = None;
+            } else if state.automation_editor.is_some() {
+                // The editor is an overlay like the others: Escape
+                // closes it without saving, but the drafts survive —
+                // a re-open shows the work in progress, matching the
+                // view-model's keep-drafts contract.
+                if let Some(editor) = state.automation_editor.as_mut() {
+                    editor.close();
+                }
             } else if state.palette.is_open() {
                 state.palette.close();
             } else if state.tier_panel_open {
@@ -394,7 +458,14 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::PlanStepMove(delta) => {
-            if let Some(preview) = state.plan_preview.as_mut() {
+            // Alt+arrows belong to the topmost overlay that consumes
+            // them: the editor's permission-checklist cursor when the
+            // editor is open, otherwise the previewed plan's step.
+            // Modifier combos only — unmodified arrows must keep
+            // reaching the script pane's text cursor.
+            if let Some(editor) = state.automation_editor.as_mut() {
+                editor.move_permission_cursor(delta);
+            } else if let Some(preview) = state.plan_preview.as_mut() {
                 preview.move_step(delta);
             }
             Task::none()
@@ -1039,6 +1110,182 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                 Task::none()
             }
         },
+        // D3.2: the automation editor. Every arm is a pure state
+        // transition plus at most one Task; the editor's own
+        // validation runs before the backend ever sees a draft.
+        Message::AutomationEditorOpened => {
+            let editor = state
+                .automation_editor
+                .get_or_insert_with(AutomationEditor::new);
+            editor.open();
+            // The script buffer is the widget's projection of the
+            // draft: reloaded on every open, so a re-opened editor
+            // (drafts persist) shows the work in progress.
+            state.automation_script_content =
+                iced::widget::text_editor::Content::with_text(editor.script());
+            Task::none()
+        }
+        Message::AutomationNameChanged(name) => {
+            if let Some(editor) = &mut state.automation_editor {
+                editor.set_name(name);
+            }
+            Task::none()
+        }
+        Message::AutomationTriggerCycled => {
+            if let Some(editor) = &mut state.automation_editor {
+                editor.cycle_trigger();
+            }
+            Task::none()
+        }
+        Message::AutomationTriggerCycledBack => {
+            if let Some(editor) = &mut state.automation_editor {
+                editor.cycle_trigger_back();
+            }
+            Task::none()
+        }
+        Message::AutomationTriggerFieldChanged(field, value) => {
+            if let Some(editor) = &mut state.automation_editor {
+                editor.set_trigger_field(field, value);
+            }
+            Task::none()
+        }
+        Message::AutomationEventKindToggled(kind) => {
+            if let Some(editor) = &mut state.automation_editor {
+                editor.toggle_event_kind(kind);
+            }
+            Task::none()
+        }
+        Message::AutomationPermissionCursorMoved(delta) => {
+            if let Some(editor) = &mut state.automation_editor {
+                editor.move_permission_cursor(delta);
+            }
+            Task::none()
+        }
+        Message::AutomationPermissionToggledAtCursor => {
+            if let Some(editor) = &mut state.automation_editor {
+                editor.toggle_permission_at_cursor();
+            }
+            Task::none()
+        }
+        Message::AutomationPermissionToggled(capability) => {
+            if let Some(editor) = &mut state.automation_editor {
+                editor.toggle_permission(capability);
+            }
+            Task::none()
+        }
+        Message::AutomationScriptChanged(script) => {
+            if let Some(editor) = &mut state.automation_editor {
+                editor.set_script(script);
+            }
+            Task::none()
+        }
+        Message::AutomationSavePressed => {
+            let Some(editor) = &mut state.automation_editor else {
+                return Task::none();
+            };
+            match editor.build() {
+                Ok(automation) => {
+                    let backend = Arc::clone(&state.backend);
+                    Task::perform(
+                        backend.automation_save(automation),
+                        Message::AutomationSaveDone,
+                    )
+                }
+                Err(error) => {
+                    editor.save_finished(Err(error));
+                    Task::none()
+                }
+            }
+        }
+        Message::AutomationSaveDone(result) => {
+            if let Some(editor) = &mut state.automation_editor {
+                // One outcome, one landing: success carries the name
+                // the automation saved under; failure carries the
+                // backend's typed reason.
+                let outcome = match result {
+                    Ok(()) => Ok(editor.name().to_string()),
+                    Err(error) => Err(EditorError::SaveRejected(error.to_string())),
+                };
+                editor.save_finished(outcome);
+            }
+            Task::none()
+        }
+        Message::AutomationDryRunPressed => {
+            let Some(editor) = &mut state.automation_editor else {
+                return Task::none();
+            };
+            match editor.build() {
+                Ok(automation) => {
+                    let backend = Arc::clone(&state.backend);
+                    Task::perform(
+                        backend.automation_dry_run(automation),
+                        |result| match result {
+                            Ok(run) => Message::AutomationDryRunDone(Ok(run)),
+                            Err(error) => Message::AutomationDryRunDone(Err(error)),
+                        },
+                    )
+                }
+                Err(error) => {
+                    editor.dry_run_finished(Err(error));
+                    Task::none()
+                }
+            }
+        }
+        Message::AutomationDryRunDone(result) => {
+            if let Some(editor) = &mut state.automation_editor {
+                // Map the backend error into the editor's typed one
+                // first, so the report lands in exactly one shape.
+                let report = result
+                    .map_err(|error| EditorError::DryRunFailed(error.to_string()))
+                    .map(|run| {
+                        let invocations = run
+                            .invocations
+                            .iter()
+                            .map(|(capability, action, outcome)| {
+                                invocation_line(capability, action, outcome)
+                            })
+                            .collect();
+                        if run.completed {
+                            DryRunReport::Completed {
+                                invocations,
+                                result: run.result.clone(),
+                            }
+                        } else {
+                            DryRunReport::Failed {
+                                reason: run.result.clone(),
+                            }
+                        }
+                    });
+                editor.dry_run_finished(report);
+            }
+            Task::none()
+        }
+        Message::AutomationEditorClosed => {
+            if let Some(editor) = &mut state.automation_editor {
+                editor.close();
+            }
+            Task::none()
+        }
+        Message::AutomationScriptEdited(action) => {
+            // The buffer performs the edit, then the view-model's
+            // draft syncs from it — one source of truth per direction:
+            // the widget owns the buffer while typing, the draft owns
+            // it everywhere else (build, tests, persistence).
+            state.automation_script_content.perform(action);
+            if let Some(editor) = &mut state.automation_editor {
+                let script = script_from_buffer(&state.automation_script_content);
+                editor.set_script(script);
+            }
+            Task::none()
+        }
+        Message::AutomationNewPressed => {
+            if let Some(editor) = &mut state.automation_editor {
+                editor.reset();
+                state.automation_script_content =
+                    iced::widget::text_editor::Content::with_text(editor.script());
+            }
+            Task::none()
+        }
         // Stage 9 (D9.2): the export press — the backend produces the
         // signed bytes, then a save dialog picks the destination.
         Message::SettingsExportRequested => {
@@ -1133,6 +1380,20 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
     }
 }
 
+/// The script buffer's projection into the view-model's draft.
+/// iced's document model renders terminator artifacts the draft must
+/// not inherit: an empty document reads as `"\n"` and typed lines
+/// carry a trailing `"\n"`. Normalize both back to plain script text
+/// so persistence and comparison never embed widget conventions.
+fn script_from_buffer(content: &iced::widget::text_editor::Content) -> String {
+    let text = content.text();
+    if text.trim().is_empty() {
+        String::new()
+    } else {
+        text.trim_end_matches(['\n', '\r']).to_string()
+    }
+}
+
 fn submit_search(state: &mut ShellState) -> Task<Message> {
     if state.search.submit().is_some() {
         // The request carries the query plus the current scoped filters
@@ -1154,12 +1415,29 @@ pub fn keyboard_subscription() -> Subscription<Message> {
     keyboard::on_key_press(|key, modifiers| {
         if let keyboard::Key::Named(named) = &key {
             return match named {
-                // D1.2: Alt+arrows reorder the previewed plan's steps;
-                // plain arrows move the cursor. The update loop routes
-                // by what is open, so these double as palette keys.
+                // D1.2 + D3.2: Alt+arrows move the selected thing —
+                // the previewed plan's step when the preview is open,
+                // the editor's permission-checklist cursor when the
+                // editor is open. The update loop routes by what is
+                // open; the two overlays never coexist.
                 keyboard::key::Named::ArrowUp if modifiers.alt() => Some(Message::PlanStepMove(-1)),
                 keyboard::key::Named::ArrowDown if modifiers.alt() => {
                     Some(Message::PlanStepMove(1))
+                }
+                // D3.2: Alt+Left/Right cycle the editor's trigger
+                // picker (no character typed, so they are safe while
+                // a text field has focus).
+                keyboard::key::Named::ArrowLeft if modifiers.alt() => {
+                    Some(Message::AutomationTriggerCycledBack)
+                }
+                keyboard::key::Named::ArrowRight if modifiers.alt() => {
+                    Some(Message::AutomationTriggerCycled)
+                }
+                // D3.2: Alt+Space toggles the permission row under the
+                // checklist cursor — a modifier combo, so it cannot
+                // fire while the user is typing in a draft field.
+                keyboard::key::Named::Space if modifiers.alt() => {
+                    Some(Message::AutomationPermissionToggledAtCursor)
                 }
                 keyboard::key::Named::ArrowUp => Some(Message::PaletteMove(-1)),
                 keyboard::key::Named::ArrowDown => Some(Message::PaletteMove(1)),
@@ -1169,8 +1447,15 @@ pub fn keyboard_subscription() -> Subscription<Message> {
             };
         }
         if let keyboard::Key::Character(character) = &key {
-            if modifiers.control() && character.as_str() == "k" {
-                return Some(Message::TogglePalette);
+            if modifiers.control() {
+                return match character.as_str() {
+                    "k" => Some(Message::TogglePalette),
+                    // D3.2: Save (Ctrl+S) and Dry-run (Ctrl+D). The
+                    // update arms are inert unless the editor is open.
+                    "s" => Some(Message::AutomationSavePressed),
+                    "d" => Some(Message::AutomationDryRunPressed),
+                    _ => None,
+                };
             }
         }
         None
@@ -1203,6 +1488,12 @@ pub fn view(state: &ShellState) -> Element<'_, Message> {
         // The plan preview is the topmost overlay: nothing executes
         // behind it, and it owns the keyboard.
         let overlay: Element<Message> = plan_preview_overlay(state);
+        stack![base, overlay].into()
+    } else if state.automation_editor.is_some() {
+        // D3.2: the automation editor is an overlay like the others —
+        // it owns the keyboard while open (Escape closes, Alt+arrows
+        // walk the permission checklist, Ctrl+S saves, Ctrl+D dry-runs).
+        let overlay: Element<Message> = automation_editor_overlay(state);
         stack![base, overlay].into()
     } else if state.palette.is_open() {
         let overlay: Element<Message> = palette_overlay(state);
@@ -1278,6 +1569,17 @@ fn status_bar(state: &ShellState) -> Element<'_, Message> {
                 .style(|_| text::Style { color: Some(MUTED) }),
         )
         .on_press(Message::PluginPanelToggled)
+        .padding(6),
+    );
+    // D3.2: the Automations badge — a press opens the automation
+    // editor (blank drafts, or the last session's work in progress).
+    bar = bar.push(
+        button(
+            text("Automations")
+                .size(13)
+                .style(|_| text::Style { color: Some(MUTED) }),
+        )
+        .on_press(Message::AutomationEditorOpened)
         .padding(6),
     );
     // Stage 9 (D9.1): the Settings badge — a press opens the indexed
@@ -2204,6 +2506,304 @@ fn plugin_panel_overlay(state: &ShellState) -> Element<'_, Message> {
 /// snapshot is a backend read, actions route through the same backend
 /// bridge as every other pane, and the transfer states render what
 /// soryn-core's verify/apply path reported.
+/// D3.2: the automation editor overlay — script pane with Lua syntax
+/// highlighting, the trigger picker, the permission checklist mapped
+/// to the real policy model, and the dry-run report. Every value
+/// rendered comes from the view-model's drafts or outcomes; nothing
+/// here decides anything. Keyboard-first: the checklist is
+/// cursor-navigable (Alt+↑/↓ + Alt+Space), the trigger cycles
+/// (Alt+←/→), Save is Ctrl+S, Dry-run Ctrl+D, Escape closes.
+fn automation_editor_overlay(state: &ShellState) -> Element<'_, Message> {
+    // The overlay only renders while the editor is open; the view
+    // stack guarantees the Some, never guesses it.
+    let Some(editor) = state.automation_editor.as_ref() else {
+        return container(text(""))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    };
+
+    let mut body = column![].spacing(10).max_width(860);
+
+    body = body.push(
+        text("Automation editor")
+            .size(24)
+            .style(|_| text::Style { color: Some(INK) }),
+    );
+
+    // Name draft — the file stem the store saves under.
+    body = body.push(
+        text_input(
+            "Automation name (letters, digits, '-' or '_')",
+            editor.name(),
+        )
+        .on_input(Message::AutomationNameChanged)
+        .size(14)
+        .width(Length::Fill),
+    );
+
+    // The trigger picker: the selected kind, its hint, the kind's
+    // fields, and the cycle keys. The picker is a button row — press
+    // cycles forward, the keyboard cycles both directions.
+    let trigger = editor.trigger();
+    let mut trigger_row = row![].spacing(8).align_y(iced::Alignment::Center);
+    for kind in TriggerKind::ALL {
+        let selected = trigger.kind == kind;
+        trigger_row = trigger_row.push(
+            button(text(kind.label()).size(13).style(move |_| text::Style {
+                color: Some(if selected { ACCENT } else { MUTED }),
+            }))
+            .on_press_maybe(selected.then_some(Message::AutomationTriggerCycled))
+            .padding(4),
+        );
+    }
+    body = body.push(
+        column![
+            row![
+                text("Trigger")
+                    .size(14)
+                    .style(|_| text::Style { color: Some(INK) }),
+                trigger_row,
+            ]
+            .spacing(12),
+            text(
+                TriggerKind::ALL
+                    .iter()
+                    .find(|k| **k == trigger.kind)
+                    .map(|k| k.hint())
+                    .unwrap_or("")
+            )
+            .size(12)
+            .style(|_| text::Style { color: Some(MUTED) }),
+        ]
+        .spacing(4),
+    );
+    match trigger.kind {
+        TriggerKind::Manual => {}
+        TriggerKind::Schedule => {
+            body = body.push(
+                text_input("Schedule expression, e.g. 0 9 * * *", &trigger.schedule)
+                    .on_input(|value| {
+                        Message::AutomationTriggerFieldChanged(TriggerField::Schedule, value)
+                    })
+                    .size(14)
+                    .width(Length::Fill),
+            );
+        }
+        TriggerKind::FileEvent => {
+            body = body.push(
+                text_input("Watched path", &trigger.path)
+                    .on_input(|value| {
+                        Message::AutomationTriggerFieldChanged(TriggerField::Path, value)
+                    })
+                    .size(14)
+                    .width(Length::Fill),
+            );
+            let mut kinds = row![].spacing(12);
+            for kind in FileEventKindDraft::ALL {
+                let checked = trigger.event_kinds.contains(&kind);
+                kinds = kinds.push(
+                    checkbox(kind.label(), checked)
+                        .on_toggle(move |_| Message::AutomationEventKindToggled(kind)),
+                );
+            }
+            body = body.push(kinds);
+        }
+        TriggerKind::CapabilityEvent => {
+            body = body.push(
+                row![
+                    text_input("Capability", &trigger.capability)
+                        .on_input(|value| Message::AutomationTriggerFieldChanged(
+                            TriggerField::CapabilityEventCapability,
+                            value
+                        ))
+                        .size(14),
+                    text_input("Action", &trigger.action)
+                        .on_input(|value| Message::AutomationTriggerFieldChanged(
+                            TriggerField::CapabilityEventAction,
+                            value
+                        ))
+                        .size(14),
+                ]
+                .spacing(8)
+                .width(Length::Fill),
+            );
+        }
+    }
+
+    // The permission checklist — the policy model's surface. A checked
+    // row is a declared capability in the manifest; the bridge denies
+    // any call outside the grant at run time. The cursor row renders
+    // highlighted; Space toggles it.
+    let mut permissions = column![].spacing(2);
+    for (index, row) in editor.permissions().iter().enumerate() {
+        let cursor = index == editor.permission_cursor();
+        let capability = row.capability;
+        permissions = permissions.push(
+            container(
+                checkbox(format!("{capability}"), row.checked)
+                    .on_toggle(move |_| Message::AutomationPermissionToggled(capability)),
+            )
+            .style(move |_| container::Style {
+                background: cursor
+                    .then_some(Background::Color(Color::from_rgba(0.45, 0.62, 0.98, 0.15))),
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            })
+            .padding(2),
+        );
+    }
+    body = body.push(
+        column![
+            text("Permissions (Alt+↑/↓ move the cursor, Alt+Space toggles)")
+                .size(14)
+                .style(|_| text::Style { color: Some(INK) }),
+            scrollable(permissions).height(Length::Shrink),
+        ]
+        .spacing(4),
+    );
+
+    // The script pane: a real text editor with Lua syntax
+    // highlighting (the built-in highlighter, dark theme to match
+    // the shell's fixed dark look).
+    body = body.push(
+        column![
+            text("Script (Lua)")
+                .size(14)
+                .style(|_| text::Style { color: Some(INK) }),
+            text_editor(&state.automation_script_content)
+                .highlight("lua", iced::highlighter::Theme::Base16Mocha)
+                .on_action(Message::AutomationScriptEdited)
+                .height(Length::FillPortion(2))
+                .padding(8)
+                .style(|_theme, _status| text_editor::Style {
+                    background: Background::Color(Color::from_rgb(0.05, 0.06, 0.09)),
+                    border: Border::default(),
+                    icon: Color::TRANSPARENT,
+                    placeholder: MUTED,
+                    value: INK,
+                    selection: Color::from_rgba(0.45, 0.62, 0.98, 0.35),
+                }),
+        ]
+        .spacing(4)
+        .height(Length::Fill),
+    );
+
+    // The dry-run report — what WOULD run, never what did.
+    if let Some(report) = editor.dry_run() {
+        let report_body =
+            match report {
+                DryRunReport::Completed {
+                    invocations,
+                    result,
+                } => {
+                    let mut lines = column![].spacing(2);
+                    for line in invocations {
+                        lines = lines.push(
+                            text(line.clone())
+                                .size(12)
+                                .style(|_| text::Style { color: Some(MUTED) }),
+                        );
+                    }
+                    lines = lines.push(text(format!("result: {result}")).size(12).style(|_| {
+                        text::Style {
+                            color: Some(ACCENT),
+                        }
+                    }));
+                    lines
+                }
+                DryRunReport::Failed { reason } => column![text(format!("failed: {reason}"))
+                    .size(12)
+                    .style(|_| text::Style { color: Some(ERROR) })],
+            };
+        body = body.push(
+            column![
+                text("Dry run (stubbed environment — nothing executed)")
+                    .size(13)
+                    .style(|_| text::Style { color: Some(INK) }),
+                scrollable(report_body).height(Length::Shrink),
+            ]
+            .spacing(4),
+        );
+    }
+
+    // The notice line: the last save's outcome, typed.
+    if let Some(outcome) = editor.last_save() {
+        let (label, color) = match outcome {
+            Ok(name) => (format!("saved {name}"), ACCENT),
+            Err(error) => (error.to_string(), ERROR),
+        };
+        body = body.push(
+            text(label)
+                .size(12)
+                .style(move |_| text::Style { color: Some(color) }),
+        );
+    }
+
+    // The action row: New, Save, Dry-run. Every one is also
+    // keyboard-reachable (Ctrl+S / Ctrl+D); the buttons are the
+    // pointer path, not the only path.
+    body = body.push(
+        row![
+            button(
+                text("New")
+                    .size(13)
+                    .style(|_| text::Style { color: Some(MUTED) })
+            )
+            .on_press(Message::AutomationNewPressed)
+            .padding(6),
+            button(
+                text("Save (Ctrl+S)")
+                    .size(13)
+                    .style(|_| text::Style { color: Some(INK) })
+            )
+            .on_press_maybe(
+                editor
+                    .last_save()
+                    .map(|outcome| outcome.is_err())
+                    .unwrap_or(true)
+                    .then_some(Message::AutomationSavePressed),
+            )
+            .padding(6),
+            button(
+                text("Dry run (Ctrl+D)")
+                    .size(13)
+                    .style(|_| text::Style { color: Some(INK) })
+            )
+            .on_press(Message::AutomationDryRunPressed)
+            .padding(6),
+        ]
+        .spacing(8),
+    );
+
+    body = body.push(
+        text("Escape to close — drafts persist")
+            .size(11)
+            .style(|_| text::Style { color: Some(MUTED) }),
+    );
+
+    container(container(body).padding(16).style(|_| container::Style {
+        background: Some(Background::Color(SURFACE_RAISED)),
+        border: Border {
+            radius: 10.0.into(),
+            width: 1.0,
+            color: ACCENT,
+        },
+        ..container::Style::default()
+    }))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+        ..container::Style::default()
+    })
+    .into()
+}
+
 fn settings_overlay(state: &ShellState) -> Element<'_, Message> {
     let mut body = column![].spacing(10).max_width(720);
 
@@ -2882,5 +3482,105 @@ mod tests {
         assert!(state.plan_preview.is_none());
         let strip = state.strip.as_ref().expect("typed failure rendered");
         assert!(matches!(strip.status, StripStatus::Interrupted(_)));
+    }
+
+    /// D3.2: opening the editor loads the script buffer from the
+    /// draft; closing via Escape (CloseOverlay) closes the editor and
+    /// keeps the drafts — a re-open shows the work in progress.
+    #[test]
+    fn editor_open_close_keeps_drafts_and_syncs_the_buffer() {
+        let mut state = shell();
+        step(&mut state, Message::AutomationEditorOpened);
+        let editor = state.automation_editor.as_ref().expect("editor opened");
+        assert!(editor.is_open());
+        // The buffer is read through the same projection the update
+        // loop uses: iced renders an empty document as one empty line.
+        assert_eq!(
+            script_from_buffer(&state.automation_script_content),
+            editor.script(),
+            "the buffer starts as the draft's projection"
+        );
+
+        // Type into the script pane: the buffer performs the edit and
+        // the draft syncs from it.
+        for character in "return 1".chars() {
+            step(
+                &mut state,
+                Message::AutomationScriptEdited(text_editor::Action::Edit(
+                    text_editor::Edit::Insert(character),
+                )),
+            );
+        }
+        let editor = state.automation_editor.as_ref().expect("still open");
+        assert_eq!(editor.script(), "return 1");
+        assert_eq!(
+            script_from_buffer(&state.automation_script_content),
+            "return 1"
+        );
+
+        // Escape closes; drafts persist.
+        step(&mut state, Message::CloseOverlay);
+        assert!(
+            !state
+                .automation_editor
+                .as_ref()
+                .expect("kept for re-open")
+                .is_open(),
+            "Escape closed the overlay"
+        );
+
+        // Re-open: the draft (and the buffer) show the work in
+        // progress.
+        step(&mut state, Message::AutomationEditorOpened);
+        let editor = state.automation_editor.as_ref().expect("re-opened");
+        assert!(editor.is_open());
+        assert_eq!(editor.script(), "return 1", "drafts persist");
+        assert_eq!(
+            script_from_buffer(&state.automation_script_content),
+            "return 1"
+        );
+    }
+
+    /// D3.2: the editor's keyboard path — Alt+arrows walk the
+    /// permission checklist (the PlanStepMove arm routes to the
+    /// editor when it is open), Alt+Space toggles the row under the
+    /// cursor, Alt+Left/Right cycle the trigger picker.
+    #[test]
+    fn editor_keyboard_routing_moves_cursor_and_cycles_trigger() {
+        let mut state = shell();
+        step(&mut state, Message::AutomationEditorOpened);
+
+        // Alt+Up from row 0 wraps to the last checklist row.
+        step(&mut state, Message::PlanStepMove(-1));
+        let editor = state.automation_editor.as_ref().expect("open");
+        assert_eq!(
+            editor.permission_cursor(),
+            soryn_automation::Capability::ALL.len() - 1,
+            "Alt+Up from the top wraps to the last row"
+        );
+
+        // Alt+Space toggles the row under the cursor.
+        step(&mut state, Message::AutomationPermissionToggledAtCursor);
+        let editor = state.automation_editor.as_ref().expect("open");
+        let last = editor.permissions().last().expect("non-empty checklist");
+        assert!(last.checked, "Alt+Space checked the row under the cursor");
+
+        // Alt+Right cycles the trigger picker forward.
+        step(&mut state, Message::AutomationTriggerCycled);
+        let editor = state.automation_editor.as_ref().expect("open");
+        assert_eq!(
+            editor.trigger().kind,
+            crate::view::automation_editor::TriggerKind::Schedule,
+            "Alt+Right cycled manual -> schedule"
+        );
+
+        // Alt+Left cycles it back.
+        step(&mut state, Message::AutomationTriggerCycledBack);
+        let editor = state.automation_editor.as_ref().expect("open");
+        assert_eq!(
+            editor.trigger().kind,
+            crate::view::automation_editor::TriggerKind::Manual,
+            "Alt+Left cycled schedule -> manual"
+        );
     }
 }

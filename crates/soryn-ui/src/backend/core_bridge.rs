@@ -28,6 +28,11 @@ use crate::scene::model::AuroraScene;
 use crate::scene::preset::ScenePresetState;
 use crate::view::theme::motion_for_theme;
 
+use soryn_automation::{
+    Automation, Capability as AutomationCapability, CapabilityBridge, TimeoutConfig,
+};
+use std::path::PathBuf;
+
 /// The scope a capability must require for the shell principal to invoke
 /// it, and the one the shell's own session is granted at startup.
 pub const SHELL_SCOPE: &str = "shell.ui";
@@ -36,6 +41,66 @@ pub const SHELL_SCOPE: &str = "shell.ui";
 /// (single source of truth).
 pub const SEARCH_CAPABILITY: &str = soryn_ai::SEARCH_CAPABILITY;
 pub const CHAT_CAPABILITY: &str = soryn_ai::CHAT_CAPABILITY;
+
+/// The automation editor's backend surfaces (D3.2) — named for the
+/// typed errors they carry, the same convention the other capability
+/// constants follow.
+pub const AUTOMATION_STORE_CAPABILITY: &str = "automation.store";
+pub const AUTOMATION_DRY_RUN_CAPABILITY: &str = "automation.dry_run";
+
+/// What a dry run reported (D3.2): the outcome of executing the
+/// authored script against the stubbed capability environment —
+/// invocations and result, nothing executed for real.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutomationDryRun {
+    /// The automation that was dry-run.
+    pub automation: String,
+    /// `true` when the script ran to completion; `false` on compile
+    /// error, Lua error, timeout, or surfaced denial.
+    pub completed: bool,
+    /// The script's return value rendered (completed), or the typed
+    /// failure reason (failed).
+    pub result: String,
+    /// Capability invocations in order, as
+    /// `(capability, action, outcome)` — the same vocabulary the plan
+    /// strip and audit log use.
+    pub invocations: Vec<(String, String, String)>,
+    /// Wall-clock duration in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// The dry-run bridge (D3.2): the stubbed capability environment. It
+/// grants exactly the automation's declared capabilities and answers
+/// every call with a canned echo — the same stub contract the D3.1
+/// lifecycle tests pin. Nothing here touches the registry, the
+/// filesystem, or the network: a dry run is a rehearsal, and its
+/// report is what WOULD run.
+struct DryRunBridge {
+    grants: Vec<AutomationCapability>,
+}
+
+impl CapabilityBridge for DryRunBridge {
+    fn granted(&self, _script: &str) -> Vec<AutomationCapability> {
+        self.grants.clone()
+    }
+
+    fn invoke(
+        &self,
+        _script: &str,
+        capability: AutomationCapability,
+        action: &str,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, soryn_automation::BridgeError> {
+        if !self.grants.contains(&capability) {
+            return Err(soryn_automation::BridgeError::Denied(capability));
+        }
+        Ok(json!({
+            "stubbed": true,
+            "capability": capability.as_str(),
+            "action": action,
+        }))
+    }
+}
 
 /// In-process backend: everything through soryn-core's published API.
 pub struct CoreBackend {
@@ -319,6 +384,133 @@ impl CoreBackend {
             self.principal.clone(),
             json!({ "operation": operation, "path": path }),
         )
+    }
+
+    /// D3.2: every stored automation, validated, in name order. A
+    /// store read failure is typed, never an empty list pretending
+    /// nothing is saved.
+    pub fn automations_list(&self) -> BackendFuture<Vec<Automation>> {
+        Box::pin(async move {
+            let store =
+                Self::automation_store().map_err(|reason| BackendError::Unavailable { reason })?;
+            let loaded = store
+                .load_all()
+                .map_err(|error| BackendError::Unavailable {
+                    reason: error.to_string(),
+                })?;
+            let mut automations = Vec::new();
+            for result in loaded {
+                automations.push(result.map_err(|error| BackendError::CapabilityFailed {
+                    capability: AUTOMATION_STORE_CAPABILITY.to_string(),
+                    message: error.to_string(),
+                })?);
+            }
+            automations.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(automations)
+        })
+    }
+
+    /// D3.2: persist an authored automation (the editor's Save). The
+    /// store validates before writing — an invalid automation is
+    /// rejected typed and nothing touches the disk.
+    pub fn automation_save(&self, automation: Automation) -> BackendFuture<()> {
+        Box::pin(async move {
+            let store =
+                Self::automation_store().map_err(|reason| BackendError::Unavailable { reason })?;
+            store
+                .save(&automation)
+                .map_err(|error| BackendError::CapabilityFailed {
+                    capability: AUTOMATION_STORE_CAPABILITY.to_string(),
+                    message: error.to_string(),
+                })
+        })
+    }
+
+    /// D3.2: the dry run — the authored script executes against a
+    /// stubbed capability environment ([`DryRunBridge`]): every granted
+    /// capability call answers a canned output and is recorded; an
+    /// ungranted call is denied exactly as the real bridge would deny
+    /// it. Nothing real runs: no registry, no filesystem, no network.
+    /// The report is what WOULD happen.
+    pub fn automation_dry_run(&self, automation: Automation) -> BackendFuture<AutomationDryRun> {
+        let name = automation.name.clone();
+        Box::pin(async move {
+            // Blocking LuaJIT work off the async runtime: the run is
+            // bounded by the same 2s budget every automation gets.
+            // The fired event is synthetic but agrees with the
+            // declared trigger — a schedule automation is dry-run
+            // against its own schedule, a file-event one against its
+            // own path and first declared kind — so the runner's
+            // trigger match admits every kind, not just Manual.
+            let event = automation.trigger.synthetic_event();
+            let run_automation = move || {
+                let bridge = Arc::new(DryRunBridge {
+                    grants: automation.capabilities.clone(),
+                });
+                soryn_automation::run(
+                    &automation,
+                    &event,
+                    Arc::clone(&bridge) as Arc<dyn CapabilityBridge>,
+                    TimeoutConfig::default(),
+                    &soryn_automation::MemoryAuditTrail::new(),
+                )
+            };
+            let outcome = tokio::task::spawn_blocking(run_automation)
+                .await
+                .map_err(|error| BackendError::Unavailable {
+                    reason: format!("dry-run task failed: {error}"),
+                })?;
+            // A trigger mismatch cannot happen (Manual event against
+            // any trigger passes the runner's match for Manual), but a
+            // mismatch is still typed, never swallowed.
+            let outcome = outcome.map_err(|mismatch| BackendError::CapabilityFailed {
+                capability: AUTOMATION_DRY_RUN_CAPABILITY.to_string(),
+                message: mismatch.to_string(),
+            })?;
+            let (completed, result) = match outcome.status {
+                soryn_automation::RunStatus::Completed { result } => (
+                    true,
+                    serde_json::to_string_pretty(&result).unwrap_or_default(),
+                ),
+                soryn_automation::RunStatus::Failed { kind, message } => {
+                    (false, format!("{kind}: {message}"))
+                }
+            };
+            Ok(AutomationDryRun {
+                automation: name,
+                completed,
+                result,
+                invocations: outcome
+                    .invocations
+                    .iter()
+                    .map(|record| {
+                        (
+                            record.capability.clone(),
+                            record.action.clone(),
+                            record.outcome.clone(),
+                        )
+                    })
+                    .collect(),
+                duration_ms: outcome.duration_ms,
+            })
+        })
+    }
+
+    /// The automation store, rooted next to the settings file — the
+    /// same machine-local data directory convention the settings
+    /// store uses. An unresolvable parent is a typed error.
+    fn automation_store() -> Result<soryn_automation::AutomationStore, String> {
+        let parent = soryn_core::SettingsStore::open()
+            .map_err(|error| error.to_string())?
+            .path()
+            .to_path_buf();
+        let dir = parent
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        Ok(soryn_automation::AutomationStore::new(
+            dir.join("automations"),
+        ))
     }
 
     /// Stage 9 (D9.2): signed export bytes for the settings backup
@@ -814,6 +1006,18 @@ impl ShellBackend for CoreBackend {
         paused: bool,
     ) -> BackendFuture<Vec<crate::view::settings::FolderSnapshot>> {
         Self::set_folder_paused(self, path, paused)
+    }
+
+    fn automations_list(&self) -> BackendFuture<Vec<Automation>> {
+        Self::automations_list(self)
+    }
+
+    fn automation_save(&self, automation: Automation) -> BackendFuture<()> {
+        Self::automation_save(self, automation)
+    }
+
+    fn automation_dry_run(&self, automation: Automation) -> BackendFuture<AutomationDryRun> {
+        Self::automation_dry_run(self, automation)
     }
 
     fn tier_state(&self) -> BackendFuture<TierStateSnapshot> {
@@ -2114,5 +2318,77 @@ mod tests {
             }
             other => panic!("expected CapabilityFailed, got {other:?}"),
         }
+    }
+
+    /// D3.2 acceptance (2): the dry run executes the authored script
+    /// against the stubbed capability environment and reports what
+    /// WOULD run — the granted call is answered by the stub and
+    /// recorded as an invocation line; nothing real executes.
+    #[tokio::test]
+    async fn dry_run_reports_what_would_run() {
+        let backend = backend();
+        let automation = Automation {
+            name: "on-request".into(),
+            trigger: soryn_automation::Trigger::Manual,
+            capabilities: vec![AutomationCapability::Ui],
+            script: r#"return automation.call("ui", "notify", { text = "done" })"#.into(),
+        };
+        let report = CoreBackend::automation_dry_run(&backend, automation)
+            .await
+            .unwrap();
+        assert!(report.completed, "{:?}", report.result);
+        assert_eq!(report.invocations.len(), 1);
+        assert_eq!(report.invocations[0].0, "ui");
+        assert_eq!(report.invocations[0].1, "notify");
+        assert_eq!(report.invocations[0].2, "ok");
+        // The stub's canned answer is visible in the result — the
+        // report is what would run, honestly labeled as stubbed.
+        assert!(report.result.contains("stubbed"), "{}", report.result);
+    }
+
+    /// D3.2: an ungranted capability call is denied exactly as the
+    /// real bridge would deny it — the report is Failed with the
+    /// typed denial, never a fake success.
+    #[tokio::test]
+    async fn dry_run_denies_ungranted_calls_like_the_real_bridge() {
+        let backend = backend();
+        let automation = Automation {
+            name: "overreach".into(),
+            trigger: soryn_automation::Trigger::Manual,
+            // Only Ui is granted; the script calls files.
+            capabilities: vec![AutomationCapability::Ui],
+            script: r#"return automation.call("files", "list", {})"#.into(),
+        };
+        let report = CoreBackend::automation_dry_run(&backend, automation)
+            .await
+            .unwrap();
+        assert!(!report.completed, "a denial is not a completion");
+        assert!(report.result.contains("denied"), "{}", report.result);
+    }
+
+    /// D3.2: the dry run fires a synthetic event agreeing with the
+    /// declared trigger — a schedule automation dry-runs against its
+    /// own schedule instead of mismatching on a hardcoded Manual
+    /// event. Every trigger kind passes this shape of test.
+    #[tokio::test]
+    async fn dry_run_fires_a_trigger_agreeing_with_the_declaration() {
+        let backend = backend();
+        let automation = Automation {
+            name: "morning-brief".into(),
+            trigger: soryn_automation::Trigger::Schedule {
+                schedule: "0 9 * * *".into(),
+            },
+            capabilities: vec![AutomationCapability::Timers],
+            script: r#"return automation.call("timers", "schedule", { every = 300 })"#.into(),
+        };
+        let report = CoreBackend::automation_dry_run(&backend, automation)
+            .await
+            .unwrap();
+        assert!(
+            report.completed,
+            "schedule dry run must complete: {:?}",
+            report.result
+        );
+        assert_eq!(report.invocations[0].0, "timers");
     }
 }

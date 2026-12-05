@@ -68,6 +68,18 @@ pub enum Capability {
 }
 
 impl Capability {
+    /// Every capability, in stable display order — the editor's
+    /// permission checklist and any surface that offers the full
+    /// grant vocabulary render from this, never a hand-copied list.
+    pub const ALL: [Capability; 6] = [
+        Capability::Files,
+        Capability::Events,
+        Capability::Timers,
+        Capability::Ui,
+        Capability::Ai,
+        Capability::Scene,
+    ];
+
     /// Stable wire name, used on the Lua side as the namespace table key
     /// (`automation.files`, `automation.ai`, ...).
     pub fn as_str(&self) -> &'static str {

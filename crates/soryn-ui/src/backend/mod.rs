@@ -17,6 +17,11 @@ pub mod bridges;
 pub mod core_bridge;
 pub mod scene_bridge;
 
+pub use crate::backend::core_bridge::{
+    AutomationDryRun, AUTOMATION_DRY_RUN_CAPABILITY, AUTOMATION_STORE_CAPABILITY,
+};
+pub use soryn_automation::Automation;
+
 /// One search result from the local index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchHit {
@@ -461,6 +466,22 @@ pub trait ShellBackend: Send + Sync {
         path: String,
         paused: bool,
     ) -> BackendFuture<Vec<crate::view::settings::FolderSnapshot>>;
+
+    /// D3.2 — the automation editor's persistence surface. Every
+    /// stored automation, validated, in name order. A store read
+    /// failure is typed, never an empty list pretending nothing is
+    /// saved.
+    fn automations_list(&self) -> BackendFuture<Vec<Automation>>;
+
+    /// D3.2 — persist an authored automation (the editor's Save). The
+    /// store validates before writing; an invalid automation is
+    /// rejected typed and nothing touches the disk.
+    fn automation_save(&self, automation: Automation) -> BackendFuture<()>;
+
+    /// D3.2 — the dry run: execute the authored script against a
+    /// stubbed capability environment and report what would run —
+    /// invocations and outcome, nothing real executed.
+    fn automation_dry_run(&self, automation: Automation) -> BackendFuture<AutomationDryRun>;
 }
 
 /// Parse a capability's JSON output into [`SearchResponse`].

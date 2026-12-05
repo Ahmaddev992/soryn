@@ -62,6 +62,28 @@ impl Trigger {
             Trigger::CapabilityEvent { .. } => "capability-event",
         }
     }
+
+    /// D3.2: the dry-run fires this instead of a hardcoded Manual
+    /// event — a synthetic event whose payload agrees with the
+    /// declared trigger, so [`crate::runner`]'s match admits it for
+    /// every trigger kind. For a file-event trigger the first
+    /// declared kind fires (build() refuses an empty set).
+    pub fn synthetic_event(&self) -> TriggerEvent {
+        match self {
+            Trigger::Manual => TriggerEvent::Manual,
+            Trigger::Schedule { schedule } => TriggerEvent::Schedule {
+                schedule: schedule.clone(),
+            },
+            Trigger::FileEvent { path, events } => TriggerEvent::FileEvent {
+                path: path.clone(),
+                kind: events.first().copied().unwrap_or(FileEventKind::Created),
+            },
+            Trigger::CapabilityEvent { capability, action } => TriggerEvent::CapabilityEvent {
+                capability: capability.clone(),
+                action: action.clone(),
+            },
+        }
+    }
 }
 
 /// The filesystem event kinds a file-event trigger can declare.
@@ -527,5 +549,62 @@ mod tests {
                 .map(|e| e.kind()),
             Some("invalid-trigger")
         );
+    }
+
+    /// D3.2: the dry-run's synthetic event agrees with the declared
+    /// trigger for every kind — the same payload agreement
+    /// `ensure_trigger_matches` enforces, so a dry run of any
+    /// automation is admitted by the runner's trigger gate.
+    #[test]
+    fn synthetic_events_agree_with_their_declared_triggers() {
+        let triggers = vec![
+            Trigger::Manual,
+            Trigger::Schedule {
+                schedule: "0 9 * * *".into(),
+            },
+            Trigger::FileEvent {
+                path: "~/Downloads".into(),
+                events: vec![FileEventKind::Modified, FileEventKind::Created],
+            },
+            Trigger::CapabilityEvent {
+                capability: "ocr".into(),
+                action: "finished".into(),
+            },
+        ];
+        for trigger in triggers {
+            let event = trigger.synthetic_event();
+            assert_eq!(event.kind(), trigger.kind(), "{} trigger", trigger.kind());
+            // Payload agreement, field by field: the fired schedule is
+            // the declared one, the file event is a declared kind under
+            // the declared path, the capability event names the
+            // declared subscription.
+            match (&trigger, &event) {
+                (Trigger::Manual, TriggerEvent::Manual) => {}
+                (Trigger::Schedule { schedule }, TriggerEvent::Schedule { schedule: fired }) => {
+                    assert_eq!(fired, schedule);
+                }
+                (
+                    Trigger::FileEvent { path, events },
+                    TriggerEvent::FileEvent {
+                        path: fired_path,
+                        kind,
+                    },
+                ) => {
+                    assert_eq!(fired_path, path);
+                    assert!(events.contains(kind), "fired kind must be declared");
+                }
+                (
+                    Trigger::CapabilityEvent { capability, action },
+                    TriggerEvent::CapabilityEvent {
+                        capability: fired_capability,
+                        action: fired_action,
+                    },
+                ) => {
+                    assert_eq!(fired_capability, capability);
+                    assert_eq!(fired_action, action);
+                }
+                _ => panic!("synthetic event kind diverged from the trigger"),
+            }
+        }
     }
 }
