@@ -6816,7 +6816,10 @@ mod tests {
             Message::NoteAnchorPanelStartMsChanged("90_000".into()),
         );
 
-        for (name, state) in [("tc-1-repair-banner", &moved), ("tc-2-reanchor-panel", &panel)] {
+        for (name, state) in [
+            ("tc-1-repair-banner", &moved),
+            ("tc-2-reanchor-panel", &panel),
+        ] {
             let png = first_run_capture_frame(state);
             if let Some(dir) = &capture_dir {
                 std::fs::create_dir_all(dir).expect("create capture dir");
