@@ -106,6 +106,41 @@ jobs:
           cargo test -p soryn-ai --features transcribe --lib transcribe_file
           cargo test -p soryn-ai --features transcribe --lib dropping_the_stream
 
+  # D6.5: the egress audit as a first-class CI gate. The registry-wide
+  # suite drives every registered capability (chat, planner, search,
+  # vision, OCR, transcribe, automation paths) under the armed guard —
+  # zero network egress or the job fails; the deliberate-violation
+  # fixture proves the audit can fail; the guard and funnel suites
+  # cover the transport layer; the structural check proves no general
+  # HTTP client is linked in the default build.
+  egress-audit:
+    name: egress audit (D6.5)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (pinned)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Guard unit tests (classification, funnel, suspension)
+        run: cargo test -p soryn-egress
+
+      - name: Transport funnel audit (lab + broker dials)
+        run: cargo test -p soryn-lab --test egress_funnel
+
+      - name: Registry-wide capability audit (armed)
+        run: cargo test -p soryn-ui --test egress_audit
+
+      - name: Structural check — no HTTP client in the default tree
+        run: ./ci/egress_no_http_client.sh
+
   soryn-windows:
     name: windows ${{ matrix.family }} — NASM + ABI family
     runs-on: windows-latest

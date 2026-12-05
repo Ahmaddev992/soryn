@@ -5922,6 +5922,7 @@ dependencies = [
  "soryn-ai",
  "soryn-automation",
  "soryn-core",
+ "soryn-egress",
  "soryn-fsevents",
  "soryn-lab",
  "soryn-native",
