@@ -52,11 +52,49 @@ pub struct SessionSummary {
     /// D1.2: the steps the final intent's preview showed before
     /// approval — the preview ran without executing anything.
     pub preview_steps: usize,
+    /// D5.4: `true` when the scripted search left a persisted history
+    /// entry (the settings store the assembly owns) — the persistence
+    /// half of the analytics loop.
+    pub history_recorded: bool,
+    /// D5.4: the lab usage-timings leg over the persisted events.
+    /// `Some(rows)` when the pipeline answered with per-kind rows (the
+    /// count of rows, the `search.query` row included); `None` when it
+    /// degraded typed — no sidecar configured is the scripted
+    /// environment's expected state, recorded not aborted.
+    pub lab_query_events: Option<usize>,
 }
 
 /// Drive one scripted session: catalog → search → chat → intent, with the
 /// scene loop ticking alongside. Returns the summary or a typed failure.
 pub async fn run_session(particles: usize, scene_frames: usize) -> Result<SessionSummary, String> {
+    run_session_with_lab(
+        particles,
+        scene_frames,
+        soryn_lab::lab_backend_from_env(),
+        // The production path: the real config discovery — exe-adjacent
+        // or `SORYN_CONFIG` — exactly as the shell boots with.
+        Arc::new(
+            soryn_core::SettingsStore::open().expect("soryn.toml [settings] section must parse"),
+        ),
+    )
+    .await
+}
+
+/// D5.4: [`run_session`] with the lab backend pinned by the caller. The
+/// headless smoke test passes a real sidecar backend over an in-process
+/// mock server, so the analytics loop's lab leg crosses the actual gRPC
+/// sidecar contract (`soryn.lab.v1`) — not a shortcut around it. The
+/// production `run_session` keeps env-based selection (the unavailable
+/// stub without `SORYN_LAB_ENDPOINT`; degradation is the design).
+/// The settings store is explicit for the same hermeticity: the test
+/// points it at a private temp file rather than the `SORYN_CONFIG`
+/// the env-guard tests race on (the env is process-global).
+pub async fn run_session_with_lab(
+    particles: usize,
+    scene_frames: usize,
+    lab_backend: Arc<dyn soryn_lab::LabBackend>,
+    settings: Arc<soryn_core::SettingsStore>,
+) -> Result<SessionSummary, String> {
     // A small seeded corpus, so the scripted loop exercises the real
     // soryn-ai search rather than an empty index.
     let search_service = Arc::new(soryn_ai::SearchService::new());
@@ -71,14 +109,13 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
     // One assembly: the registry (with scene.preset.apply registered) and
     // the live scene state — the scripted loop below pumps the SAME scene
     // the capability would apply presets to (the D4.2 wiring). The
-    // assembly's settings store is the instance folders.manage (D2.3) is
-    // registered against; the backend shares it via with_settings.
-    let assembly = core_bridge::assemble_shell(
+    // caller-supplied settings store is the instance folders.manage (D2.3)
+    // is registered against; the backend shares it via with_settings.
+    let assembly = core_bridge::assemble_shell_with_lab(
         search_service,
-        Arc::new(
-            soryn_core::SettingsStore::open().expect("soryn.toml [settings] section must parse"),
-        ),
+        settings,
         AuroraScene::new(particles, 42, MotionPolicy::Animated),
+        lab_backend,
     );
     let registry = Arc::clone(&assembly.registry);
     let mut backend = CoreBackend::with_settings(
@@ -269,6 +306,51 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
         .map_err(|error| error.to_string())?;
     let strip = PlanStrip::from_report(&report);
 
+    // D5.4: the search leg above persisted its query (recording on by
+    // default). Read the store-backed history back, seed the in-memory
+    // log the way the shell's boot does, and feed the lab
+    // usage-timings pipeline through the registry — the loop's lab
+    // leg in the same session. A missing lab sidecar degrades typed
+    // (recorded as None in the summary, not a session failure): the
+    // scripted environment configures no sidecar, the same
+    // degradation-is-the-design contract every other optional
+    // backend follows here.
+    let history = backend
+        .search_history()
+        .await
+        .map_err(|error| error.to_string())?;
+    let history_recorded = history.iter().any(|entry| entry.query == "invoice");
+    let mut usage = crate::view::usage::UsageLog::new();
+    for entry in &history {
+        usage.record("search.query", entry.timestamp_ms);
+    }
+    soryn_core::grant_scope(
+        &registry,
+        backend.principal().clone(),
+        soryn_core::Scope::new(soryn_lab::USAGE_TIMINGS_CAPABILITY),
+    );
+    let lab_now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let lab_query_events = match backend
+        .invoke_capability(
+            soryn_lab::USAGE_TIMINGS_CAPABILITY.to_string(),
+            usage.request_input(lab_now_ms, 0),
+        )
+        .await
+    {
+        Ok(output) => {
+            let rows = output["kinds"].as_array().cloned().unwrap_or_default();
+            let query_rows = rows
+                .iter()
+                .filter(|row| row["kind"] == "search.query")
+                .count();
+            Some(query_rows)
+        }
+        Err(_) => None,
+    };
+
     let scene_frames_rendered = scene_handle
         .await
         .map_err(|error| format!("scene loop panicked: {error}"))?
@@ -287,6 +369,8 @@ pub async fn run_session(particles: usize, scene_frames: usize) -> Result<Sessio
         kernel_hash: kernel_hash["hash"].as_u64().unwrap_or(u64::MAX),
         kernel_tokens: kernel_tokens["count"].as_u64().unwrap_or(0) as usize,
         preview_steps,
+        history_recorded,
+        lab_query_events,
     })
 }
 
@@ -384,7 +468,29 @@ mod tests {
 
     #[tokio::test]
     async fn headless_session_completes_end_to_end() {
-        let summary = run_session(16, 3).await.unwrap();
+        // D5.4: the lab leg runs against a real in-process mock sidecar
+        // over the `soryn.lab.v1` gRPC contract (the same double the lab
+        // contract tests use) — the session's usage-timings call crosses
+        // the actual wire, not a Rust-side shortcut. The settings store
+        // points at a private temp file: `SORYN_CONFIG` is process-global
+        // and the env-guard tests in the backend suite repoint it while
+        // this suite runs in parallel — a shared file there is a lost
+        // history record. The mock serves on a UDS, cleaned below.
+        let config_dir = tempfile::tempdir().expect("config tempdir");
+        let store = Arc::new(
+            soryn_core::SettingsStore::open_at(&config_dir.path().join("soryn.toml"))
+                .expect("settings store opens at the temp config"),
+        );
+        let endpoint = soryn_lab::mock::serve_mock(std::time::Duration::from_millis(0)).await;
+        let host = soryn_lab::SidecarHost::new(soryn_lab::SidecarConfig::new(endpoint.clone()));
+        let summary = run_session_with_lab(
+            16,
+            3,
+            Arc::new(soryn_lab::SidecarLab::new(Arc::new(host))),
+            store,
+        )
+        .await
+        .unwrap();
         // Stage-1 registry plus stage-2 (D5/D6): search from soryn-ai,
         // kernels from soryn-native, the model-backed transcribe/vision
         // capabilities behind their unavailable stubs (no model directory
@@ -480,5 +586,23 @@ mod tests {
         );
         assert_eq!(summary.kernel_hash, soryn_native::chunk_hash64(scan_text));
         assert_eq!(summary.kernel_tokens, 8);
+
+        // D5.4: the search leg's query persisted to the settings store
+        // and the lab usage-timings leg received it over the gRPC
+        // sidecar contract — the analytics loop's headless record.
+        // `Some(1)`: one `search.query` row for the one recorded query,
+        // served by the in-process mock sidecar over the real wire.
+        assert!(summary.history_recorded, "the search query persisted");
+        assert_eq!(
+            summary.lab_query_events,
+            Some(1),
+            "the lab pipeline received the query event"
+        );
+
+        // The mock serves on a UDS — clean it up like the lab contract
+        // tests do (a leaked socket path is a next-run hazard).
+        if let soryn_lab::SidecarEndpoint::UnixSocket(path) = endpoint {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

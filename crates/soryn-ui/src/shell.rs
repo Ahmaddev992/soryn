@@ -224,6 +224,14 @@ impl ShellState {
             Ok(saved) => Message::SavedSearchesLoaded(saved),
             Err(_) => Message::SavedSearchesLoaded(Vec::new()),
         });
+        // D5.4: the recent searches ride the boot batch too — one local
+        // settings read; the affordance and the usage-log seeding (the
+        // analytics persistence gap, closed) both draw on it.
+        let history_backend = Arc::clone(&self.backend);
+        let history = Task::perform(history_backend.search_history(), |result| match result {
+            Ok(history) => Message::SearchHistoryLoaded(history),
+            Err(_) => Message::SearchHistoryLoaded(Vec::new()),
+        });
         // Stage 9 (D9.1): the settings view's snapshot rides the boot
         // batch too — one local file/env read; a failure leaves the
         // sections on their honest loading state, never a wrong value.
@@ -241,7 +249,7 @@ impl ShellState {
             Err(error) => Message::CatalogFailed(error.to_string()),
         });
         let theme = Task::perform(theme_backend.restore_theme(), Message::ThemeRestored);
-        Task::batch([catalog, tier, palette, theme, saved, settings])
+        Task::batch([catalog, tier, palette, theme, saved, history, settings])
     }
 }
 
@@ -292,6 +300,18 @@ pub enum Message {
     /// D7.2: the saved searches loaded from the local settings store
     /// (pane start, and after each save).
     SavedSearchesLoaded(Vec<soryn_core::SavedSearch>),
+    /// D5.4: the recent searches loaded from the local settings store
+    /// (boot batch) — populates the affordance and seeds the usage log
+    /// so the analytics loop sees prior sessions' queries.
+    SearchHistoryLoaded(Vec<soryn_core::SearchHistoryEntry>),
+    /// D5.4: run a recent search — refill the query and submit (the
+    /// saved-search flow's shape).
+    RecentSearchPressed(String),
+    /// D5.4: clear the whole search history — the store, the in-memory
+    /// usage log, and the affordance, in one user action.
+    SearchHistoryClear,
+    /// D5.4: the clear's outcome landed from the store.
+    SearchHistoryCleared(Result<Vec<soryn_core::SearchHistoryEntry>, BackendError>),
     /// D7.2: run the named saved search — restores query + filters and
     /// submits.
     SavedSearchRun(String),
@@ -744,6 +764,44 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
             state.search.saved_searches_loaded(saved);
             Task::none()
         }
+        Message::SearchHistoryLoaded(history) => {
+            state.search.recent_searches_loaded(history.clone());
+            // D5.4, the analytics gap closed: the in-memory usage log
+            // starts from the persisted history, so quick actions and
+            // the lab's usage-timing pipeline see prior sessions'
+            // queries — never an amnesiac first session. Seeded
+            // entries carry the recorded timestamps verbatim.
+            for entry in &history {
+                state.usage.record("search.query", entry.timestamp_ms);
+            }
+            Task::none()
+        }
+        Message::RecentSearchPressed(query) => {
+            state.search.query_changed(query);
+            update(state, Message::SearchSubmit)
+        }
+        Message::SearchHistoryClear => {
+            let backend = Arc::clone(&state.backend);
+            Task::perform(
+                backend.clear_search_history(),
+                Message::SearchHistoryCleared,
+            )
+        }
+        Message::SearchHistoryCleared(result) => match result {
+            Ok(cleared) => {
+                state.search.recent_searches_loaded(cleared);
+                // Honored by analytics: the in-memory log empties too,
+                // so a lab usage-timings request built afterwards
+                // carries no search.query events — the pipeline's view
+                // of history agrees with the user's clear.
+                state.usage = crate::view::usage::UsageLog::new();
+                Task::none()
+            }
+            Err(error) => {
+                state.search.failed(format!("clear failed: {error}"));
+                Task::none()
+            }
+        },
         Message::SavedSearchRun(name) => {
             // Restores query + filters, then the normal submit path —
             // one permission bridge, no second search path.
@@ -783,6 +841,20 @@ pub fn update(state: &mut ShellState, message: Message) -> Task<Message> {
                     if state.usage_recording {
                         state.usage.record("search.query", now_ms());
                     }
+                    // D5.4: the affordance refreshes from the store —
+                    // the backend recorded this query; the pane shows
+                    // it on the next render.
+                    let history_backend = Arc::clone(&state.backend);
+                    return Task::perform(
+                        history_backend.search_history(),
+                        |result| match result {
+                            Ok(history) => Message::SearchHistoryLoaded(history),
+                            // The recording already happened (or
+                            // already failed, logged); a read failure
+                            // here never erases pane results.
+                            Err(_) => Message::Noop,
+                        },
+                    );
                 }
                 Err(error) => state.search.failed(error.to_string()),
             }
@@ -2538,6 +2610,27 @@ fn search_pane(state: &ShellState) -> Element<'_, Message> {
         );
     }
 
+    // D5.4 recent searches: one button per recent query, newest first,
+    // capped at RECENT_ROW_CAP; a press refills the query and submits.
+    // Renders nothing when history is empty — no fake entries. The
+    // clear button wipes the store, the affordance, and the in-memory
+    // usage log in one action.
+    let mut recent_row = row![].spacing(6);
+    for query in state.search.recent_query_buttons() {
+        recent_row = recent_row.push(
+            button(text(query.clone()).size(12))
+                .on_press(Message::RecentSearchPressed(query))
+                .padding(6),
+        );
+    }
+    if !state.search.recent_searches().is_empty() {
+        recent_row = recent_row.push(
+            button(text("Clear history").size(12))
+                .on_press(Message::SearchHistoryClear)
+                .padding(6),
+        );
+    }
+
     column![
         pane_title("Search"),
         scrollable(body).height(Length::Fill),
@@ -2546,6 +2639,7 @@ fn search_pane(state: &ShellState) -> Element<'_, Message> {
             .on_submit(Message::SearchSubmit),
         filter_row,
         saved_row,
+        recent_row,
     ]
     .spacing(8)
     .into()
@@ -4700,6 +4794,79 @@ mod tests {
             })),
         );
         assert_eq!(state.usage.len(), 1);
+    }
+
+    // D5.4 fixtures ------------------------------------------------------
+
+    fn history_fixture() -> Vec<soryn_core::SearchHistoryEntry> {
+        vec![
+            soryn_core::SearchHistoryEntry {
+                query: "invoice total".to_string(),
+                timestamp_ms: 1_000,
+            },
+            soryn_core::SearchHistoryEntry {
+                query: "ocr notes".to_string(),
+                timestamp_ms: 2_000,
+            },
+        ]
+    }
+
+    /// D5.4 acceptance: the boot-loaded history populates the
+    /// affordance AND seeds the in-memory usage log — the stage-2
+    /// analytics persistence gap, closed. A fresh session's lab
+    /// requests carry prior sessions' query events.
+    #[test]
+    fn search_history_load_seeds_the_usage_log_and_the_row() {
+        let mut state = shell();
+        step(&mut state, Message::SearchHistoryLoaded(history_fixture()));
+        // The affordance: newest first.
+        let buttons = state.search.recent_query_buttons();
+        assert_eq!(
+            buttons,
+            vec!["ocr notes".to_string(), "invoice total".to_string()]
+        );
+        // The log: one search.query event per persisted entry, with the
+        // recorded timestamps verbatim.
+        assert_eq!(state.usage.len(), 2);
+        let input = state.usage.request_input(10_000, 0);
+        let events = input["events"].as_array().expect("events array");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["kind"], "search.query");
+        assert_eq!(events[0]["timestamp_ms"], 1_000);
+        assert_eq!(events[1]["timestamp_ms"], 2_000);
+    }
+
+    /// D5.4 acceptance: clear-history is honored by analytics — after
+    /// the clear lands, the usage log is empty and a lab request built
+    /// from it carries no search.query events; the affordance row is
+    /// empty too.
+    #[test]
+    fn clearing_history_empties_the_log_and_is_honored_by_analytics() {
+        let mut state = shell();
+        step(&mut state, Message::SearchHistoryLoaded(history_fixture()));
+        step(&mut state, Message::SearchHistoryCleared(Ok(Vec::new())));
+        assert!(state.search.recent_query_buttons().is_empty());
+        assert!(state.usage.is_empty());
+        let input = state.usage.request_input(10_000, 0);
+        let events = input["events"].as_array().expect("events array");
+        assert!(
+            !events.iter().any(|e| e["kind"] == "search.query"),
+            "cleared history must not reach the lab pipeline"
+        );
+    }
+
+    /// D5.4: pressing a recent entry refills the query and stages the
+    /// submit — the saved-search flow's shape, no second search path.
+    #[test]
+    fn pressing_a_recent_entry_refills_and_stages_the_submit() {
+        let mut state = shell();
+        step(&mut state, Message::SearchHistoryLoaded(history_fixture()));
+        step(
+            &mut state,
+            Message::RecentSearchPressed("invoice total".to_string()),
+        );
+        assert_eq!(state.search.query(), "invoice total");
+        assert!(matches!(state.search.status(), SearchStatus::Loading));
     }
 
     /// A rejected import renders the typed reason and nothing else
